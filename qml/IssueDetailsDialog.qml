@@ -10,6 +10,8 @@ Dialog {
     property var draftIssue: ({})
     property bool dirty: false
     property bool saving: false
+    readonly property int fieldLabelHeight: 22
+    readonly property int fieldControlHeight: 40
 
     function setDraftField(id, value) {
         const updated = Object.assign({}, draftIssue)
@@ -27,6 +29,14 @@ Dialog {
     function reload() {
         reloadTrackedDuration()
         dirty = false
+    }
+    function progressEntries() {
+        const result = []
+        for (let i = 0; i < controller.timeline.length; ++i) {
+            if (controller.timeline[i].type === "progress")
+                result.push(controller.timeline[i])
+        }
+        return result
     }
     function save() {
         if (!dirty || controller.selectedIssue.id === undefined) return true
@@ -94,6 +104,7 @@ Dialog {
 
             EventFormFields {
                 Layout.fillWidth: true
+                Layout.minimumWidth: 0
                 controller: root.controller
                 values: root.draftIssue
                 enableDescriptionImages: true
@@ -162,28 +173,93 @@ Dialog {
             Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: palette.midlight }
 
             GridLayout {
+                id: progressGrid
                 Layout.fillWidth: true
+                Layout.minimumWidth: 0
                 columns: width >= 620 ? 2 : 1
+                uniformCellWidths: true
                 columnSpacing: 14
                 rowSpacing: 10
 
                 ColumnLayout {
                     Layout.fillWidth: true
-                    Label { text: "事件进展"; font.bold: true }
+                    Layout.minimumWidth: 0
+                    Layout.alignment: Qt.AlignTop
                     Label {
+                        text: "事件进展"
+                        font.bold: true
+                        Layout.preferredHeight: root.fieldLabelHeight
+                        verticalAlignment: Text.AlignVCenter
+                    }
+                    ListView {
+                        id: progressHistory
+                        objectName: "issueProgressHistory"
                         Layout.fillWidth: true
-                        text: root.draftIssue.progress || "尚未记录进展"
-                        color: root.draftIssue.progress ? palette.text : palette.mid
-                        wrapMode: Text.Wrap
-                        padding: 7
+                        Layout.minimumWidth: 0
+                        Layout.preferredHeight: 150
+                        Layout.minimumHeight: 150
+                        Layout.maximumHeight: 150
+                        clip: true
+                        spacing: 6
+                        model: root.progressEntries()
+                        delegate: Frame {
+                            id: progressFrame
+                            required property var modelData
+                            width: progressHistory.width
+                            height: progressItem.implicitHeight + 14
+                            ColumnLayout {
+                                id: progressItem
+                                anchors.fill: parent
+                                anchors.margins: 7
+                                Label {
+                                    Layout.fillWidth: true
+                                    text: modelData.occurredAt
+                                    color: palette.mid
+                                    font.pixelSize: 11
+                                }
+                                TextEdit {
+                                    Layout.fillWidth: true
+                                    Layout.minimumWidth: 0
+                                    Layout.preferredHeight: contentHeight
+                                    text: modelData.content
+                                    readOnly: true
+                                    textFormat: TextEdit.MarkdownText
+                                    wrapMode: TextEdit.Wrap
+                                    selectByMouse: true
+                                    activeFocusOnPress: true
+                                    persistentSelection: true
+                                    color: progressFrame.palette.text
+                                    selectedTextColor: progressFrame.palette.highlightedText
+                                    selectionColor: progressFrame.palette.highlight
+                                    onLinkActivated: link => Qt.openUrlExternally(link)
+                                }
+                            }
+                        }
+                        Label {
+                            anchors.centerIn: parent
+                            visible: progressHistory.count === 0
+                            text: "尚未记录进展"
+                            color: palette.mid
+                        }
                     }
                 }
                 ColumnLayout {
                     Layout.fillWidth: true
-                    Label { text: "事件结论"; font.bold: true }
+                    Layout.minimumWidth: 0
+                    Layout.alignment: Qt.AlignTop
+                    Label {
+                        text: "事件结论"
+                        font.bold: true
+                        Layout.preferredHeight: root.fieldLabelHeight
+                        verticalAlignment: Text.AlignVCenter
+                    }
                     TextArea {
+                        objectName: "issueConclusionEditor"
                         Layout.fillWidth: true
-                        Layout.preferredHeight: 92
+                        Layout.minimumWidth: 0
+                        Layout.preferredHeight: 150
+                        Layout.minimumHeight: 150
+                        Layout.maximumHeight: 150
                         text: root.draftIssue.conclusion || ""
                         wrapMode: TextEdit.Wrap
                         placeholderText: "根因、解决结果或最终结论"
@@ -193,9 +269,20 @@ Dialog {
                 }
                 ColumnLayout {
                     Layout.fillWidth: true
-                    Label { text: "创建时间"; font.bold: true }
+                    Layout.minimumWidth: 0
+                    Layout.alignment: Qt.AlignTop
+                    Label {
+                        text: "事件时间"
+                        font.bold: true
+                        Layout.preferredHeight: root.fieldLabelHeight
+                        verticalAlignment: Text.AlignVCenter
+                    }
                     TextField {
+                        objectName: "issueCreatedAtEditor"
                         Layout.fillWidth: true
+                        Layout.preferredHeight: root.fieldControlHeight
+                        Layout.minimumHeight: root.fieldControlHeight
+                        Layout.maximumHeight: root.fieldControlHeight
                         text: root.draftIssue.created_at || ""
                         placeholderText: "yyyy-MM-dd HH:mm"
                         selectByMouse: true
@@ -209,13 +296,24 @@ Dialog {
                 }
                 ColumnLayout {
                     Layout.fillWidth: true
-                    Label { text: "提出时间"; font.bold: true }
-                    Label { text: root.draftIssue.reported_at || "—"; color: palette.mid; padding: 7 }
-                }
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    Label { text: "解决时间"; font.bold: true }
-                    Label { text: root.draftIssue.resolved_at || "—"; color: palette.mid; padding: 7 }
+                    Layout.minimumWidth: 0
+                    Layout.alignment: Qt.AlignTop
+                    Label {
+                        text: "解决时间"
+                        font.bold: true
+                        Layout.preferredHeight: root.fieldLabelHeight
+                        verticalAlignment: Text.AlignVCenter
+                    }
+                    TextField {
+                        objectName: "issueResolvedAtDisplay"
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: root.fieldControlHeight
+                        Layout.minimumHeight: root.fieldControlHeight
+                        Layout.maximumHeight: root.fieldControlHeight
+                        text: root.draftIssue.resolved_at || "—"
+                        readOnly: true
+                        selectByMouse: true
+                    }
                 }
             }
 

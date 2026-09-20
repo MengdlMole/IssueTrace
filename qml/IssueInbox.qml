@@ -671,7 +671,7 @@ Pane {
                         ComboBox {
                             id: sortFilter
                             model: [{value:"updated_desc",label:"最后修改时间"},
-                                {value:"created_desc",label:"创建时间"},
+                                {value:"created_desc",label:"事件时间"},
                                 {value:"priority_desc",label:"优先级"},
                                 {value:"title_asc",label:"事件名称"},
                                 {value:"tracked_desc",label:"事件处理时间"}]

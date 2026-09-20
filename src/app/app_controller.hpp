@@ -110,6 +110,7 @@ public:
     Q_INVOKABLE bool setSelectedIssueTrackedDuration(int hours, int minutes);
     Q_INVOKABLE void checkReminders();
     Q_INVOKABLE bool clipboardHasImage() const;
+    Q_INVOKABLE QString clipboardText() const;
     Q_INVOKABLE QString loadTimelineDraft(const QString& issueId) const;
     Q_INVOKABLE QString loadTimelineDraftType(const QString& issueId) const;
     Q_INVOKABLE void saveTimelineDraft(const QString& issueId,

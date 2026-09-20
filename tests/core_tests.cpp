@@ -259,6 +259,8 @@ void testIssueStoreCrudAndPersistence() {
         assert(health.attachmentCount == 1);
         backupPath = store.createBackup(backupDestination);
         assert(issuetrace::IssueStore::verifyBackup(backupPath).ok);
+        const auto workspaceBackup = store.createBackup(root / "backups");
+        assert(issuetrace::IssueStore::verifyBackup(workspaceBackup).ok);
         bool rejectedNestedBackup = false;
         try {
             static_cast<void>(store.createBackup(root / "attachments" / "backup"));

@@ -62,6 +62,10 @@ int main() {
 
     const auto timeline = store.createTimelineEntry(
         issue.id, "log", "发现连接池等待时间明显升高。");
+    const auto earlierTimeline = store.createTimelineEntry(
+        issue.id, "progress", "先确认问题复现时间。");
+    store.updateTimelineEntry(earlierTimeline.id, earlierTimeline.type,
+        earlierTimeline.contentMarkdown, timeline.occurredAt - 3'600'000);
     const std::array<unsigned char, 8> pngHeader{
         0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a};
     const auto attachment = store.addAttachment(
@@ -70,7 +74,7 @@ int main() {
         issue.id, "_description_attachment", "事件描述图片");
     const auto descriptionAttachment = store.addAttachment(
         descriptionEntry.id, "原始反馈.png", "image/png", "description-sha256", pngHeader);
-    assert(store.listTimelineEntries(issue.id).size() == 1);
+    assert(store.listTimelineEntries(issue.id).size() == 2);
 
     QFile formFile(QStringLiteral(ISSUETRACE_DEFAULT_FORM_PATH));
     QFile summaryFile(QStringLiteral(ISSUETRACE_DEFAULT_SUMMARY_PATH));
@@ -102,6 +106,8 @@ int main() {
     assert(record.find("支付/回调超时") != std::string::npos);
     assert(record.find("状态：处理中") != std::string::npos);
     assert(record.find("发现连接池等待时间明显升高") != std::string::npos);
+    assert(record.find("先确认问题复现时间") <
+           record.find("发现连接池等待时间明显升高"));
     assert(record.find("![现场截图.png](图片/" +
                        exportedAttachmentName.generic_string() + ")") !=
            std::string::npos);

@@ -78,7 +78,7 @@ Pane {
             Label { text: "事件日历"; font.pixelSize: 23; font.bold: true }
             Label {
                 text: root.displayMode === "received"
-                    ? "按接收日期回顾每天的事件"
+                    ? "按事件时间回顾每天的事件"
                     : "查看事件从创建到完成的持续区间"
                 color: palette.mid
             }
@@ -86,7 +86,7 @@ Pane {
             ComboBox {
                 id: calendarMode
                 objectName: "calendarDisplayMode"
-                model: [{value:"received",label:"按接收日"},
+                model: [{value:"received",label:"按事件日"},
                         {value:"active_range",label:"按处理区间"}]
                 textRole: "label"
                 valueRole: "value"

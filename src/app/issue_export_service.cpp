@@ -7,6 +7,7 @@
 #include <QHash>
 #include <QSaveFile>
 
+#include <algorithm>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
@@ -77,7 +78,7 @@ issuetrace::XlsxCell xlsxCell(const QVariantMap& field,
                               const issuetrace::StoredIssue& issue,
                               const issuetrace::IssueStore& store) {
     const auto id = field.value(QStringLiteral("id")).toString();
-    if (id == QStringLiteral("reported_at")) return {{}, issue.reportedAt};
+    if (id == QStringLiteral("reported_at")) return {{}, issue.createdAt};
     if (id == QStringLiteral("resolved_at")) {
         return issue.resolvedAt ? issuetrace::XlsxCell{{}, *issue.resolvedAt}
                                 : issuetrace::XlsxCell{};
@@ -134,7 +135,7 @@ std::string renderSummary(issuetrace::IssueStore&,
         {"reporter", issue.reporter},
         {"original_problem", issue.originalProblem},
         {"conclusion", issue.conclusion}};
-    context.issueFields["reported_at"] = formatTime(issue.reportedAt);
+    context.issueFields["reported_at"] = formatTime(issue.createdAt);
     context.issueFields["resolved_at"] =
         issue.resolvedAt ? formatTime(*issue.resolvedAt) : std::string{};
     const auto generatedAt = QDateTime::currentMSecsSinceEpoch();
@@ -216,12 +217,19 @@ std::filesystem::path IssueExportService::exportMarkdown(
                    << relative.filename().generic_string() << ")\n\n";
         }
         record << "## 事件记录\n\n";
-        const auto entries = store.listTimelineEntries(issue.id);
-        for (auto iterator = entries.rbegin(); iterator != entries.rend(); ++iterator) {
-            record << "### " << formatTime(iterator->occurredAt) << " · "
-                   << timelineTypeLabel(iterator->type).toUtf8().toStdString()
-                   << "\n\n" << iterator->contentMarkdown << "\n\n";
-            for (const auto& attachment : store.listAttachments(iterator->id)) {
+        auto entries = store.listTimelineEntries(issue.id);
+        std::stable_sort(entries.begin(), entries.end(),
+            [](const auto& left, const auto& right) {
+                if (left.occurredAt != right.occurredAt) {
+                    return left.occurredAt < right.occurredAt;
+                }
+                return left.createdAt < right.createdAt;
+            });
+        for (const auto& entry : entries) {
+            record << "### " << formatTime(entry.occurredAt) << " · "
+                   << timelineTypeLabel(entry.type).toUtf8().toStdString()
+                   << "\n\n" << entry.contentMarkdown << "\n\n";
+            for (const auto& attachment : store.listAttachments(entry.id)) {
                 const auto relative = std::filesystem::path(attachment.relativePath);
                 const auto category = attachment.mimeType.starts_with("image/")
                     ? std::filesystem::path("图片") : std::filesystem::path("附件");

@@ -85,7 +85,7 @@ Pane {
                     id: sortFilter
                     Layout.fillWidth: true
                     model: [{value:"updated_desc",label:"最近修改"},
-                        {value:"created_desc",label:"创建时间"},
+                        {value:"created_desc",label:"事件时间"},
                         {value:"priority_desc",label:"优先级"}]
                     textRole: "label"; valueRole: "value"
                     onActivated: root.applyFilter()

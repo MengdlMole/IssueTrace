@@ -24,6 +24,8 @@ IssueTraceWorkspace/
 
 `progress` 不单独存储，始终取最新一条有效 `type=progress` 的记录。`status_changed_at` 只在状态改变时更新；`remind_at` 可空，设置提醒不算一次问题活动。
 
+界面只暴露一个“事件时间”，以 `created_at` 为准。`reported_at` 为旧工作区、固定表单模板和导出字段兼容而保留；新建事件时两者相同，详情保存时也会重新同步。读取旧数据时所有用户可见投影和导出均使用 `created_at`。
+
 移动分组使用前缀事务批量改写 `group_name`：移动父分组时全部后代路径一起更新，同时重建受影响事件的全文索引，但不修改 `updated_at`，避免整理分组改变“最后修改时间”排序。
 
 ## 迁移

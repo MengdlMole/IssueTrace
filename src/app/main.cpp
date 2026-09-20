@@ -6,6 +6,7 @@
 #include <QFileInfo>
 #include <QQmlApplicationEngine>
 #include <QQmlComponent>
+#include <QQuickItem>
 #include <QQuickWindow>
 #include <QSaveFile>
 #include <QTextStream>
@@ -16,6 +17,7 @@
 #include <QPainter>
 #include <qqml.h>
 
+#include <cmath>
 #include <memory>
 
 int main(int argc, char* argv[]) {
@@ -291,10 +293,16 @@ int main(int argc, char* argv[]) {
         const auto opened = details && QMetaObject::invokeMethod(details, "open");
         QTimer::singleShot(150, &app,
             [&app, window, &controller, details, opened, targetId] {
-                auto* reporter = window->findChild<QObject*>(
+                auto* reporter = details->findChild<QObject*>(
                     QStringLiteral("metadata-reporter"));
-                auto* assignee = window->findChild<QObject*>(
+                auto* assignee = details->findChild<QObject*>(
                     QStringLiteral("metadata-assignee"));
+                auto* priority = details->findChild<QObject*>(
+                    QStringLiteral("metadata-priority"));
+                auto* createdAt = details->findChild<QObject*>(
+                    QStringLiteral("issueCreatedAtEditor"));
+                auto* resolvedAt = details->findChild<QObject*>(
+                    QStringLiteral("issueResolvedAtDisplay"));
                 auto* save = window->findChild<QObject*>(
                     QStringLiteral("saveIssueDetailsButton"));
                 const auto reporterIndex = controller.reporterOptions().indexOf(
@@ -309,6 +317,65 @@ int main(int argc, char* argv[]) {
                     assignee->setProperty("currentIndex", assigneeIndex) &&
                     QMetaObject::invokeMethod(assignee, "activated",
                                               Q_ARG(int, assigneeIndex));
+                const auto* titleEditor = details->findChild<QObject*>(
+                    QStringLiteral("event-form-title"));
+                const auto* descriptionEditor = details->findChild<QObject*>(
+                    QStringLiteral("event-form-description-container"));
+                const auto* conclusionEditor = details->findChild<QObject*>(
+                    QStringLiteral("issueConclusionEditor"));
+                const auto widthOf = [](const QObject* editor) {
+                    return editor ? editor->property("width").toDouble() : 0.0;
+                };
+                const auto initialTitleWidth = widthOf(titleEditor);
+                const auto initialDescriptionWidth = widthOf(descriptionEditor);
+                const auto initialConclusionWidth = widthOf(conclusionEditor);
+                const auto longText = QString(4096, QLatin1Char('W'));
+                const auto longFieldsEdited = details &&
+                    QMetaObject::invokeMethod(
+                        details, "setDraftField",
+                        Q_ARG(QVariant, QVariant(QStringLiteral("title"))),
+                        Q_ARG(QVariant, QVariant(longText))) &&
+                    QMetaObject::invokeMethod(
+                        details, "setDraftField",
+                        Q_ARG(QVariant, QVariant(QStringLiteral("original_problem"))),
+                        Q_ARG(QVariant, QVariant(longText))) &&
+                    QMetaObject::invokeMethod(
+                        details, "setDraftField",
+                        Q_ARG(QVariant, QVariant(QStringLiteral("conclusion"))),
+                        Q_ARG(QVariant, QVariant(longText)));
+                QApplication::processEvents();
+                const auto dialogWidth = details
+                    ? details->property("width").toDouble() : 0.0;
+                const auto widthIsStable = [dialogWidth, &widthOf](
+                        const QObject* editor, double initialWidth) {
+                    const auto width = widthOf(editor);
+                    return initialWidth > 0.0 && width > 0.0 &&
+                        width <= dialogWidth &&
+                        std::abs(width - initialWidth) < 0.5;
+                };
+                const auto longTextLayoutBounded = longFieldsEdited &&
+                    widthIsStable(titleEditor, initialTitleWidth) &&
+                    widthIsStable(descriptionEditor, initialDescriptionWidth) &&
+                    widthIsStable(conclusionEditor, initialConclusionWidth) &&
+                    initialTitleWidth >= dialogWidth * 0.75 &&
+                    initialDescriptionWidth >= dialogWidth * 0.75 &&
+                    initialConclusionWidth >= dialogWidth * 0.35;
+                const auto finalTitleWidth = widthOf(titleEditor);
+                const auto finalDescriptionWidth = widthOf(descriptionEditor);
+                const auto finalConclusionWidth = widthOf(conclusionEditor);
+                const auto fieldsAreAligned = [](QObject* left, QObject* right) {
+                    const auto* leftItem = qobject_cast<QQuickItem*>(left);
+                    const auto* rightItem = qobject_cast<QQuickItem*>(right);
+                    if (!leftItem || !rightItem) return false;
+                    const auto leftPosition = leftItem->mapToScene(QPointF{});
+                    const auto rightPosition = rightItem->mapToScene(QPointF{});
+                    return std::abs(leftPosition.y() - rightPosition.y()) < 0.5 &&
+                        std::abs(leftItem->width() - rightItem->width()) < 0.5 &&
+                        std::abs(leftItem->height() - rightItem->height()) < 0.5;
+                };
+                const auto twoColumnFieldsAligned =
+                    fieldsAreAligned(reporter, priority) &&
+                    fieldsAreAligned(createdAt, resolvedAt);
                 const auto editTitle = details && QMetaObject::invokeMethod(
                     details, "setDraftField",
                     Q_ARG(QVariant, QVariant(QStringLiteral("title"))),
@@ -333,11 +400,16 @@ int main(int argc, char* argv[]) {
                 QTimer::singleShot(100, &app,
                     [&app, &controller, opened, reporter, assignee, save,
                      selectReporter, selectAssignee, editTitle, backendUnchanged,
-                     draftPreserved, saveInvoked] {
+                     draftPreserved, saveInvoked, longTextLayoutBounded,
+                     twoColumnFieldsAligned,
+                     initialTitleWidth, initialDescriptionWidth,
+                     initialConclusionWidth, finalTitleWidth,
+                     finalDescriptionWidth, finalConclusionWidth] {
                         const auto saved = controller.selectedIssue();
                         const auto valid = opened && reporter && assignee && save &&
                             selectReporter && selectAssignee && editTitle &&
                             backendUnchanged && draftPreserved && saveInvoked &&
+                            longTextLayoutBounded && twoColumnFieldsAligned &&
                             saved.value(QStringLiteral("reporter")).toString() ==
                                 QStringLiteral("张三 111") &&
                             saved.value(QStringLiteral("assignee")).toString() ==
@@ -350,6 +422,14 @@ int main(int argc, char* argv[]) {
                                 << opened << ", selectReporter=" << selectReporter
                                 << ", selectAssignee=" << selectAssignee
                                 << ", editTitle=" << editTitle
+                                << ", longTextLayoutBounded=" << longTextLayoutBounded
+                                << ", twoColumnFieldsAligned=" << twoColumnFieldsAligned
+                                << ", titleWidth=" << initialTitleWidth << "->"
+                                << finalTitleWidth
+                                << ", descriptionWidth=" << initialDescriptionWidth << "->"
+                                << finalDescriptionWidth
+                                << ", conclusionWidth=" << initialConclusionWidth << "->"
+                                << finalConclusionWidth
                                 << ", backendUnchanged=" << backendUnchanged
                                 << ", draftPreserved=" << draftPreserved
                                 << ", saveInvoked=" << saveInvoked
@@ -377,10 +457,12 @@ int main(int argc, char* argv[]) {
             QStringLiteral("yyyy-MM-dd HH:mm")));
         const auto creationSaved = controller.saveIssue(edited);
         const auto progressAdded = controller.addTimelineEntry(
-            QStringLiteral("progress"), QStringLiteral("已完成第一步定位"));
+            QStringLiteral("progress"), QStringLiteral("已完成第一步定位")) &&
+            controller.addTimelineEntry(
+                QStringLiteral("progress"), QStringLiteral("已完成第二步验证"));
         const auto progressFresh = controller.selectedIssue()
             .value(QStringLiteral("progress")).toString() ==
-            QStringLiteral("已完成第一步定位");
+            QStringLiteral("已完成第二步验证");
         auto* details = window->findChild<QObject*>(
             QStringLiteral("eventDetailsDialog"));
         const auto detailsOpened = details &&
@@ -392,9 +474,16 @@ int main(int argc, char* argv[]) {
                     ? details->property("draftIssue").toMap() : QVariantMap{};
                 const auto detailsFresh =
                     draft.value(QStringLiteral("progress")).toString() ==
-                        QStringLiteral("已完成第一步定位") &&
+                        QStringLiteral("已完成第二步验证") &&
                     draft.value(QStringLiteral("created_at")).toString() ==
+                        correctedCreated.toString(QStringLiteral("yyyy-MM-dd HH:mm")) &&
+                    draft.value(QStringLiteral("reported_at")).toString() ==
                         correctedCreated.toString(QStringLiteral("yyyy-MM-dd HH:mm"));
+                const auto* progressHistory = details
+                    ? details->findChild<QObject*>(QStringLiteral("issueProgressHistory"))
+                    : nullptr;
+                const auto progressHistoryComplete = progressHistory &&
+                    progressHistory->property("count").toInt() == 2;
                 if (details) {
                     QMetaObject::invokeMethod(details, "discard");
                     QMetaObject::invokeMethod(details, "close");
@@ -417,18 +506,18 @@ int main(int argc, char* argv[]) {
                 const auto timelineConfirmRequested = QMetaObject::invokeMethod(
                     window, "requestTimelineDeletion",
                     Q_ARG(QVariant, QVariant(entryId)),
-                    Q_ARG(QVariant, QVariant(QStringLiteral("已完成第一步定位"))));
+                    Q_ARG(QVariant, QVariant(QStringLiteral("已完成第二步验证"))));
                 auto* timelineConfirm = window->findChild<QObject*>(
                     QStringLiteral("deleteTimelineConfirmDialog"));
                 const auto timelineProtected = timelineConfirmRequested && timelineConfirm &&
                     timelineConfirm->property("visible").toBool() &&
-                    controller.timeline().size() == 1;
+                    controller.timeline().size() == 2;
                 if (timelineConfirm) QMetaObject::invokeMethod(timelineConfirm, "reject");
 
                 const auto correctedOccurred = QDateTime::currentDateTime().addSecs(-3600);
                 const auto timelineTimeSaved = controller.saveTimelineEntry(
                     entryId, QStringLiteral("progress"),
-                    QStringLiteral("已完成第一步定位"),
+                    QStringLiteral("已完成第二步验证"),
                     correctedOccurred.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss")));
                 controller.deleteTimelineEntry(entryId);
                 bool deletedEntryFound = false;
@@ -438,13 +527,22 @@ int main(int argc, char* argv[]) {
                         break;
                     }
                 }
-                const auto timelineInTrash = controller.timeline().isEmpty() &&
+                const auto timelineInTrash = controller.timeline().size() == 1 &&
                     deletedEntryFound;
-                const auto timelineRestored = controller.restoreTimelineEntry(entryId) &&
-                    controller.timeline().size() == 1 &&
-                    controller.timeline().front().toMap()
-                        .value(QStringLiteral("occurredAt")).toString() ==
-                    correctedOccurred.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+                const auto restoredEntry = controller.restoreTimelineEntry(entryId);
+                bool restoredEntryTimeMatches = false;
+                for (const auto& value : controller.timeline()) {
+                    const auto item = value.toMap();
+                    if (item.value(QStringLiteral("id")).toString() == entryId &&
+                        item.value(QStringLiteral("occurredAt")).toString() ==
+                            correctedOccurred.toString(
+                                QStringLiteral("yyyy-MM-dd HH:mm:ss"))) {
+                        restoredEntryTimeMatches = true;
+                        break;
+                    }
+                }
+                const auto timelineRestored = restoredEntry &&
+                    controller.timeline().size() == 2 && restoredEntryTimeMatches;
 
                 auto* calendar = window->findChild<QObject*>(
                     QStringLiteral("issueCalendar"));
@@ -455,7 +553,7 @@ int main(int argc, char* argv[]) {
                 QTimer::singleShot(100, &app,
                     [&app, window, &controller, issueId, creationSaved,
                      progressAdded, progressFresh, detailsOpened, detailsFresh,
-                     issueProtected, timelineProtected, timelineTimeSaved,
+                     progressHistoryComplete, issueProtected, timelineProtected, timelineTimeSaved,
                      timelineInTrash, timelineRestored, calendarConfigured] {
                         const auto* dayList = window->findChild<QObject*>(
                             QStringLiteral("calendarDayEventList"));
@@ -503,7 +601,7 @@ int main(int argc, char* argv[]) {
                         const auto purged = controller.permanentlyDeleteIssue(issueId);
                         const auto trashEmpty = !trashContainsIssue();
                         const auto valid = creationSaved && progressAdded && progressFresh &&
-                            detailsOpened && detailsFresh && issueProtected &&
+                            detailsOpened && detailsFresh && progressHistoryComplete && issueProtected &&
                             timelineProtected && timelineTimeSaved && timelineInTrash &&
                             timelineRestored && rangeVisible && deleted && issueInTrash &&
                             !stillListed && trashOpened && restoredVisible && deletedAgain &&
@@ -516,6 +614,7 @@ int main(int argc, char* argv[]) {
                                 << ", progressFresh=" << progressFresh
                                 << ", detailsOpened=" << detailsOpened
                                 << ", detailsFresh=" << detailsFresh
+                                << ", progressHistoryComplete=" << progressHistoryComplete
                                 << ", issueProtected=" << issueProtected
                                 << ", timelineProtected=" << timelineProtected
                                 << ", timelineTimeSaved=" << timelineTimeSaved

@@ -9,6 +9,7 @@
 #include <random>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 namespace issuetrace {
@@ -1661,6 +1662,7 @@ std::filesystem::path IssueStore::createBackup(
     if (std::filesystem::exists(target) || std::filesystem::exists(temporary)) {
         throw std::runtime_error("备份目录已存在");
     }
+    bool copyFallbackCreatedTarget = false;
     try {
         std::filesystem::create_directories(temporary);
         backupDatabase(impl_->db_, temporary / "issuetrace.db");
@@ -1682,11 +1684,39 @@ std::filesystem::path IssueStore::createBackup(
                  << "}\n";
         if (!manifest) throw std::runtime_error("无法写入备份清单");
         manifest.close();
-        std::filesystem::rename(temporary, target);
+        std::error_code renameError;
+        for (int attempt = 0; attempt < 10; ++attempt) {
+            std::filesystem::rename(temporary, target, renameError);
+            if (!renameError) break;
+            if (std::filesystem::exists(target)) {
+                throw std::runtime_error("备份目标目录意外存在");
+            }
+            std::this_thread::sleep_for(
+                std::chrono::milliseconds(50 * (attempt + 1)));
+        }
+        if (renameError) {
+            // Windows Defender and file indexers can briefly retain a handle
+            // after SQLite verification. Publishing by verified copy avoids
+            // making a transient directory-rename lock fatal to an upgrade.
+            std::filesystem::create_directories(target);
+            copyFallbackCreatedTarget = true;
+            copyTree(temporary, target);
+            const auto published = verifyBackup(target);
+            if (!published.ok) {
+                throw std::runtime_error("备份复制发布验证失败：" +
+                    (published.errors.empty() ? std::string("未知错误")
+                                              : published.errors.front()));
+            }
+            std::error_code ignored;
+            std::filesystem::remove_all(temporary, ignored);
+        }
         return target;
     } catch (...) {
         std::error_code ignored;
         std::filesystem::remove_all(temporary, ignored);
+        if (copyFallbackCreatedTarget) {
+            std::filesystem::remove_all(target, ignored);
+        }
         throw;
     }
 }

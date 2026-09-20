@@ -24,6 +24,7 @@ ListView {
     model: controller.timeline
 
     delegate: Frame {
+        id: timelineFrame
         required property var modelData
         property bool editing: false
         width: root.width
@@ -59,12 +60,22 @@ ListView {
                     onClicked: root.deleteRequested(modelData.id, modelData.content)
                 }
             }
-            Label {
+            TextEdit {
                 visible: !editing
                 Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                Layout.preferredHeight: contentHeight
                 text: modelData.content
-                wrapMode: Text.Wrap
-                textFormat: Text.MarkdownText
+                readOnly: true
+                wrapMode: TextEdit.Wrap
+                textFormat: TextEdit.MarkdownText
+                selectByMouse: true
+                activeFocusOnPress: true
+                persistentSelection: true
+                color: timelineFrame.palette.text
+                selectedTextColor: timelineFrame.palette.highlightedText
+                selectionColor: timelineFrame.palette.highlight
+                onLinkActivated: link => Qt.openUrlExternally(link)
             }
             TextArea {
                 id: editContent
