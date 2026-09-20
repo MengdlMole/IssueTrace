@@ -15,7 +15,7 @@
 namespace issuetrace {
 namespace {
 
-constexpr int kSchemaVersion = 8;
+constexpr int kSchemaVersion = 9;
 
 class Statement final {
 public:
@@ -108,24 +108,23 @@ StoredIssue readIssue(sqlite3_stmt* statement) {
     issue.status = columnText(statement, 8);
     issue.priority = columnText(statement, 9);
     issue.conclusion = columnText(statement, 10);
-    issue.reportedAt = sqlite3_column_int64(statement, 11);
-    if (sqlite3_column_type(statement, 12) != SQLITE_NULL) {
-        issue.resolvedAt = sqlite3_column_int64(statement, 12);
+    if (sqlite3_column_type(statement, 11) != SQLITE_NULL) {
+        issue.resolvedAt = sqlite3_column_int64(statement, 11);
     }
-    issue.createdAt = sqlite3_column_int64(statement, 13);
-    issue.updatedAt = sqlite3_column_int64(statement, 14);
-    issue.statusChangedAt = sqlite3_column_int64(statement, 15);
-    if (sqlite3_column_type(statement, 16) != SQLITE_NULL) {
-        issue.remindAt = sqlite3_column_int64(statement, 16);
+    issue.createdAt = sqlite3_column_int64(statement, 12);
+    issue.updatedAt = sqlite3_column_int64(statement, 13);
+    issue.statusChangedAt = sqlite3_column_int64(statement, 14);
+    if (sqlite3_column_type(statement, 15) != SQLITE_NULL) {
+        issue.remindAt = sqlite3_column_int64(statement, 15);
     }
-    issue.groupName = columnText(statement, 17);
-    issue.tags = columnText(statement, 18);
-    issue.trackedMilliseconds = sqlite3_column_int64(statement, 19);
+    issue.groupName = columnText(statement, 16);
+    issue.tags = columnText(statement, 17);
+    issue.trackedMilliseconds = sqlite3_column_int64(statement, 18);
+    if (sqlite3_column_type(statement, 19) != SQLITE_NULL) {
+        issue.timerStartedAt = sqlite3_column_int64(statement, 19);
+    }
     if (sqlite3_column_type(statement, 20) != SQLITE_NULL) {
-        issue.timerStartedAt = sqlite3_column_int64(statement, 20);
-    }
-    if (sqlite3_column_type(statement, 21) != SQLITE_NULL) {
-        issue.deletedAt = sqlite3_column_int64(statement, 21);
+        issue.deletedAt = sqlite3_column_int64(statement, 20);
     }
     return issue;
 }
@@ -147,7 +146,7 @@ TimelineEntry readTimelineEntry(sqlite3_stmt* statement) {
 
 constexpr const char* issueColumns =
     "id,title,original_problem,reporter,assignee,service,version,ticket,status,"
-    "priority,conclusion,reported_at,resolved_at,created_at,updated_at,"
+    "priority,conclusion,resolved_at,created_at,updated_at,"
     "status_changed_at,remind_at,group_name,tags,tracked_milliseconds,timer_started_at,"
     "deleted_at";
 
@@ -479,8 +478,8 @@ public:
                     "assignee TEXT NOT NULL DEFAULT '',service TEXT NOT NULL DEFAULT '',"
                     "version TEXT NOT NULL DEFAULT '',ticket TEXT NOT NULL DEFAULT '',"
                     "status TEXT NOT NULL DEFAULT 'pending',priority TEXT NOT NULL DEFAULT 'normal',"
-                    "conclusion TEXT NOT NULL DEFAULT '',reported_at INTEGER NOT NULL,"
-                    "resolved_at INTEGER,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,"
+                    "conclusion TEXT NOT NULL DEFAULT '',resolved_at INTEGER,"
+                    "created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,"
                     "status_changed_at INTEGER NOT NULL,remind_at INTEGER,"
                     "group_name TEXT NOT NULL DEFAULT '',tags TEXT NOT NULL DEFAULT '',"
                     "tracked_milliseconds INTEGER NOT NULL DEFAULT 0,timer_started_at INTEGER,"
@@ -541,7 +540,20 @@ public:
                     "UPDATE issues SET status='completed' "
                     "WHERE status IN('resolved','closed');");
             }
-            execute(db_, "UPDATE metadata SET value='8' WHERE key='schema_version';");
+            execute(db_, "BEGIN IMMEDIATE");
+            try {
+                if (columnExists(db_, "issues", "reported_at")) {
+                    // Schema 9 exposes only created_at as the event time. Older
+                    // workspaces already have created_at, so dropping the
+                    // duplicate column preserves every visible value.
+                    execute(db_, "ALTER TABLE issues DROP COLUMN reported_at;");
+                }
+                execute(db_, "UPDATE metadata SET value='9' WHERE key='schema_version';");
+                execute(db_, "COMMIT");
+            } catch (...) {
+                execute(db_, "ROLLBACK");
+                throw;
+            }
             execute(db_, "CREATE VIRTUAL TABLE IF NOT EXISTS issue_search USING "
                          "fts5(issue_id UNINDEXED,content,tokenize='trigram');");
             bool rebuildSearch = true;
@@ -614,24 +626,22 @@ StoredIssue IssueStore::createIssue(std::string title, std::string reporter) {
     issue.id = createUuid();
     issue.title = std::move(title);
     issue.reporter = std::move(reporter);
-    issue.reportedAt = now;
     issue.createdAt = now;
     issue.updatedAt = now;
     issue.statusChangedAt = now;
     execute(impl_->db_, "BEGIN IMMEDIATE");
     try {
         Statement statement(impl_->db_,
-            "INSERT INTO issues(id,title,reporter,status,priority,reported_at,created_at,"
-            "updated_at,status_changed_at) VALUES(?,?,?,?,?,?,?,?,?)");
+            "INSERT INTO issues(id,title,reporter,status,priority,created_at,"
+            "updated_at,status_changed_at) VALUES(?,?,?,?,?,?,?,?)");
         bindText(statement.get(), 1, issue.id);
         bindText(statement.get(), 2, issue.title);
         bindText(statement.get(), 3, issue.reporter);
         bindText(statement.get(), 4, issue.status);
         bindText(statement.get(), 5, issue.priority);
-        sqlite3_bind_int64(statement.get(), 6, issue.reportedAt);
-        sqlite3_bind_int64(statement.get(), 7, issue.createdAt);
-        sqlite3_bind_int64(statement.get(), 8, issue.updatedAt);
-        sqlite3_bind_int64(statement.get(), 9, issue.statusChangedAt);
+        sqlite3_bind_int64(statement.get(), 6, issue.createdAt);
+        sqlite3_bind_int64(statement.get(), 7, issue.updatedAt);
+        sqlite3_bind_int64(statement.get(), 8, issue.statusChangedAt);
         if (sqlite3_step(statement.get()) != SQLITE_DONE) {
             throw std::runtime_error(sqlite3_errmsg(impl_->db_));
         }
@@ -670,8 +680,7 @@ std::vector<StoredIssue> IssueStore::listDeletedIssues() const {
 
 std::vector<StoredIssue> IssueStore::searchIssues(const IssueQuery& query) const {
     std::string orderBy = "i.updated_at DESC,i.id ASC";
-    if (query.sort == "reported_desc") orderBy = "i.reported_at DESC,i.id ASC";
-    else if (query.sort == "created_desc") orderBy = "i.created_at DESC,i.id ASC";
+    if (query.sort == "created_desc") orderBy = "i.created_at DESC,i.id ASC";
     else if (query.sort == "priority_desc") {
         orderBy = "CASE i.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 "
                   "WHEN 'normal' THEN 2 ELSE 3 END,i.updated_at DESC,i.id ASC";
@@ -831,7 +840,7 @@ void IssueStore::updateIssue(const StoredIssue& issue) {
     try {
     Statement statement(impl_->db_,
         "UPDATE issues SET title=?,original_problem=?,reporter=?,assignee=?,service=?,"
-        "version=?,ticket=?,status=?,priority=?,group_name=?,tags=?,conclusion=?,reported_at=?,resolved_at=?,"
+        "version=?,ticket=?,status=?,priority=?,group_name=?,tags=?,conclusion=?,resolved_at=?,"
         "created_at=?,updated_at=?,status_changed_at=?,remind_at=? "
         "WHERE id=? AND deleted_at IS NULL");
     const std::array<const std::string*, 12> values{
@@ -840,7 +849,6 @@ void IssueStore::updateIssue(const StoredIssue& issue) {
         &issue.priority, &issue.groupName, &issue.tags, &issue.conclusion};
     int index = 1;
     for (const auto* value : values) bindText(statement.get(), index++, *value);
-    sqlite3_bind_int64(statement.get(), index++, issue.reportedAt);
     if (issue.resolvedAt) sqlite3_bind_int64(statement.get(), index++, *issue.resolvedAt);
     else sqlite3_bind_null(statement.get(), index++);
     sqlite3_bind_int64(statement.get(), index++, issue.createdAt);

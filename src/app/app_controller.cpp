@@ -235,10 +235,6 @@ bool AppController::saveIssue(const QVariantMap& values) {
             }
             issue->createdAt = created.toMSecsSinceEpoch();
         }
-        // `reported_at` is retained in the storage schema for workspace and
-        // template compatibility, but the product now exposes one canonical
-        // event time. Keep both persisted columns synchronized on every edit.
-        issue->reportedAt = issue->createdAt;
         const auto isResolved = issue->status == "completed";
         const auto wasResolved = oldStatus == "completed";
         if (issue->status != oldStatus) {
@@ -810,10 +806,6 @@ void AppController::refreshIssues() {
                 {QStringLiteral("title"), fromUtf8(issue.title)},
                 {QStringLiteral("status"), fromUtf8(issue.status)},
                 {QStringLiteral("group_name"), fromUtf8(issue.groupName)},
-                {QStringLiteral("reportedAt"),
-                 QDateTime::fromMSecsSinceEpoch(issue.reportedAt).toString(
-                     QStringLiteral("yyyy-MM-dd HH:mm"))},
-                {QStringLiteral("reportedAtMs"), issue.reportedAt},
                 {QStringLiteral("createdAt"),
                  QDateTime::fromMSecsSinceEpoch(issue.createdAt).toString(
                      QStringLiteral("yyyy-MM-dd HH:mm"))},
@@ -1596,11 +1588,6 @@ QVariantMap AppController::toVariantMap(const issuetrace::StoredIssue& issue) co
     result.insert(QStringLiteral("conclusion"), fromUtf8(issue.conclusion));
     result.insert(QStringLiteral("progress"),
                   store_ ? fromUtf8(store_->currentProgress(issue.id)) : QString{});
-    result.insert(QStringLiteral("reportedAt"),
-                  QDateTime::fromMSecsSinceEpoch(issue.createdAt).toString(
-                      QStringLiteral("yyyy-MM-dd HH:mm")));
-    result.insert(QStringLiteral("reported_at"), result.value(QStringLiteral("reportedAt")));
-    result.insert(QStringLiteral("reportedAtMs"), issue.createdAt);
     result.insert(QStringLiteral("resolved_at"),
                   issue.resolvedAt
                       ? QDateTime::fromMSecsSinceEpoch(*issue.resolvedAt).toString(

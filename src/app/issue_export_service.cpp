@@ -78,7 +78,7 @@ issuetrace::XlsxCell xlsxCell(const QVariantMap& field,
                               const issuetrace::StoredIssue& issue,
                               const issuetrace::IssueStore& store) {
     const auto id = field.value(QStringLiteral("id")).toString();
-    if (id == QStringLiteral("reported_at")) return {{}, issue.createdAt};
+    if (id == QStringLiteral("created_at")) return {{}, issue.createdAt};
     if (id == QStringLiteral("resolved_at")) {
         return issue.resolvedAt ? issuetrace::XlsxCell{{}, *issue.resolvedAt}
                                 : issuetrace::XlsxCell{};
@@ -135,7 +135,7 @@ std::string renderSummary(issuetrace::IssueStore&,
         {"reporter", issue.reporter},
         {"original_problem", issue.originalProblem},
         {"conclusion", issue.conclusion}};
-    context.issueFields["reported_at"] = formatTime(issue.createdAt);
+    context.issueFields["created_at"] = formatTime(issue.createdAt);
     context.issueFields["resolved_at"] =
         issue.resolvedAt ? formatTime(*issue.resolvedAt) : std::string{};
     const auto generatedAt = QDateTime::currentMSecsSinceEpoch();

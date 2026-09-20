@@ -422,7 +422,7 @@ void testSchemaMigrationSafety() {
     }
     {
         issuetrace::IssueStore migrated(migrationRoot);
-        assert(migrated.workspaceValue("schema_version") == "8");
+        assert(migrated.workspaceValue("schema_version") == "9");
         bool foundSnapshot = false;
         for (const auto& entry :
              std::filesystem::directory_iterator(migrationRoot / "backups")) {
@@ -442,6 +442,57 @@ void testSchemaMigrationSafety() {
     }
     assert(rejectedFutureWorkspace);
     std::filesystem::remove_all(migrationRoot);
+}
+
+void testSchema8EventTimeMigration() {
+    const auto root = std::filesystem::temp_directory_path() /
+                      "issuetrace-schema8-event-time-migration";
+    std::filesystem::remove_all(root);
+    std::int64_t eventTime = 0;
+    {
+        issuetrace::IssueStore store(root);
+        const auto issue = store.createIssue("旧版双时间事件", "张三");
+        eventTime = issue.createdAt;
+    }
+    sqlite3* database = nullptr;
+    assert(sqlite3_open((root / "issuetrace.db").string().c_str(), &database) == SQLITE_OK);
+    assert(sqlite3_exec(database,
+        "ALTER TABLE issues ADD COLUMN reported_at INTEGER NOT NULL DEFAULT 0;"
+        "UPDATE issues SET reported_at=created_at-3600000;"
+        "UPDATE metadata SET value='8' WHERE key='schema_version';",
+        nullptr, nullptr, nullptr) == SQLITE_OK);
+    sqlite3_close(database);
+
+    {
+        issuetrace::IssueStore migrated(root);
+        const auto issues = migrated.listIssues();
+        assert(issues.size() == 1);
+        assert(issues.front().createdAt == eventTime);
+        assert(migrated.workspaceValue("schema_version") == "9");
+        bool foundSnapshot = false;
+        for (const auto& entry : std::filesystem::directory_iterator(root / "backups")) {
+            if (entry.is_regular_file() &&
+                entry.path().filename().string().starts_with("PreMigration-v8-")) {
+                foundSnapshot = true;
+            }
+        }
+        assert(foundSnapshot);
+    }
+
+    assert(sqlite3_open((root / "issuetrace.db").string().c_str(), &database) == SQLITE_OK);
+    sqlite3_stmt* columns = nullptr;
+    assert(sqlite3_prepare_v2(database, "PRAGMA table_info(issues)", -1,
+                              &columns, nullptr) == SQLITE_OK);
+    bool hasReportedAt = false;
+    while (sqlite3_step(columns) == SQLITE_ROW) {
+        const auto* name = sqlite3_column_text(columns, 1);
+        hasReportedAt = hasReportedAt ||
+            (name && std::string(reinterpret_cast<const char*>(name)) == "reported_at");
+    }
+    sqlite3_finalize(columns);
+    sqlite3_close(database);
+    assert(!hasReportedAt);
+    std::filesystem::remove_all(root);
 }
 
 void testUnversionedWorkspaceMigration() {
@@ -471,7 +522,7 @@ void testUnversionedWorkspaceMigration() {
         assert(issue->status == "completed");
         assert(issue->statusChangedAt == 2000);
         assert(!issue->remindAt.has_value());
-        assert(migrated.workspaceValue("schema_version") == "8");
+        assert(migrated.workspaceValue("schema_version") == "9");
     }
     std::filesystem::remove_all(root);
 }
@@ -484,6 +535,7 @@ int main() {
     testIssueStoreCrudAndPersistence();
     testHierarchicalGroupFiltering();
     testSchemaMigrationSafety();
+    testSchema8EventTimeMigration();
     testUnversionedWorkspaceMigration();
     std::cout << "All IssueTrace core tests passed.\n";
 }

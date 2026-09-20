@@ -31,7 +31,7 @@ FormTemplateDefinition parseFormTemplate(const QByteArray& json) {
         {QStringLiteral("title"), QStringLiteral("multiline_text")},
         {QStringLiteral("original_problem"), QStringLiteral("multiline_text")},
         {QStringLiteral("reporter"), QStringLiteral("history_select")},
-        {QStringLiteral("reported_at"), QStringLiteral("datetime")},
+        {QStringLiteral("created_at"), QStringLiteral("datetime")},
         {QStringLiteral("assignee"), QStringLiteral("history_select")},
         {QStringLiteral("service"), QStringLiteral("history_select")},
         {QStringLiteral("version"), QStringLiteral("history_select")},
@@ -71,7 +71,7 @@ FormTemplateDefinition parseFormTemplate(const QByteArray& json) {
         value.insert(QStringLiteral("readOnly"),
                      field.value(QStringLiteral("readOnly")).toBool() ||
                          type == QStringLiteral("timeline_summary") ||
-                         id == QStringLiteral("reported_at") ||
+                         id == QStringLiteral("created_at") ||
                          id == QStringLiteral("resolved_at"));
         fields.push_back(std::move(value));
     }

@@ -27,7 +27,7 @@ Pane {
         for (let i = 0; i < controller.calendarIssues.length; ++i) {
             const issue = controller.calendarIssues[i]
             if (displayMode === "received") {
-                if ((issue.reportedAt || "").substring(0, 10) === key) result.push(issue)
+                if ((issue.createdAt || "").substring(0, 10) === key) result.push(issue)
             } else {
                 const start = Number(issue.createdAtMs || 0)
                 const resolved = Number(issue.resolvedAtMs || 0)
@@ -37,13 +37,13 @@ Pane {
             }
         }
         result.sort((left, right) => displayMode === "received"
-            ? Number(left.reportedAtMs) - Number(right.reportedAtMs)
+            ? Number(left.createdAtMs) - Number(right.createdAtMs)
             : Number(left.createdAtMs) - Number(right.createdAtMs))
         return result
     }
     function issueTimeLabel(issue) {
         if (displayMode === "received")
-            return (issue.reportedAt || "").substring(11)
+            return (issue.createdAt || "").substring(11)
                 + (issue.group_name ? " · " + issue.group_name : "")
         const end = issue.resolvedAt ? issue.resolvedAt : "进行中"
         return (issue.createdAt || "") + " → " + end

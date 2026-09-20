@@ -5,7 +5,7 @@
 版本: "{{issue.version}}"
 处理人: "{{issue.assignee}}"
 事件提出人: "{{issue.reporter}}"
-事件时间: "{{issue.reported_at}}"
+事件时间: "{{issue.created_at}}"
 解决时间: "{{issue.resolved_at}}"
 ---
 

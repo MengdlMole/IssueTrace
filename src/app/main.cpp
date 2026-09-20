@@ -476,8 +476,6 @@ int main(int argc, char* argv[]) {
                     draft.value(QStringLiteral("progress")).toString() ==
                         QStringLiteral("已完成第二步验证") &&
                     draft.value(QStringLiteral("created_at")).toString() ==
-                        correctedCreated.toString(QStringLiteral("yyyy-MM-dd HH:mm")) &&
-                    draft.value(QStringLiteral("reported_at")).toString() ==
                         correctedCreated.toString(QStringLiteral("yyyy-MM-dd HH:mm"));
                 const auto* progressHistory = details
                     ? details->findChild<QObject*>(QStringLiteral("issueProgressHistory"))

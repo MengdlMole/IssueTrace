@@ -24,7 +24,6 @@ struct StoredIssue {
     std::string groupName;
     std::string tags;
     std::string conclusion;
-    std::int64_t reportedAt{};
     std::optional<std::int64_t> resolvedAt;
     std::int64_t createdAt{};
     std::int64_t updatedAt{};

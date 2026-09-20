@@ -36,7 +36,7 @@ int main() {
         QStringLiteral("assignee"), QStringLiteral("version"),
         QStringLiteral("service"), QStringLiteral("ticket"),
         QStringLiteral("progress"), QStringLiteral("conclusion"),
-        QStringLiteral("reported_at"), QStringLiteral("resolved_at"),
+        QStringLiteral("created_at"), QStringLiteral("resolved_at"),
         QStringLiteral("status")};
     for (qsizetype index = 0; index < expectedOrder.size(); ++index) {
         assert(definition.fields.at(index).toMap().value(QStringLiteral("id")) ==

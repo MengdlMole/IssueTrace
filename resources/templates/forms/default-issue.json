@@ -16,7 +16,7 @@
     {"id":"ticket","label":"跟踪单","type":"text","required":false,"default":null,"placements":{"detail":true,"xlsx":true}},
     {"id":"progress","label":"事件进展","type":"timeline_summary","required":false,"readOnly":true,"default":null,"placements":{"detail":true,"xlsx":true}},
     {"id":"conclusion","label":"事件结论","type":"multiline_text","required":false,"default":null,"placements":{"detail":true,"xlsx":true}},
-    {"id":"reported_at","label":"事件时间","type":"datetime","required":true,"default":"now","placements":{"detail":true,"xlsx":true}},
+    {"id":"created_at","label":"事件时间","type":"datetime","required":true,"default":"now","placements":{"detail":true,"xlsx":true}},
     {"id":"resolved_at","label":"解决时间","type":"datetime","required":false,"default":null,"placements":{"detail":true,"xlsx":true}},
     {"id":"status","label":"事件状态","type":"select","required":true,"default":"pending","options":[{"value":"pending","label":"待处理"},{"value":"investigating","label":"处理中"},{"value":"waiting","label":"等待"},{"value":"completed","label":"已完成"}],"placements":{"detail":true,"xlsx":true}}
   ]
