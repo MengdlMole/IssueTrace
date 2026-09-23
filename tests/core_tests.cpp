@@ -6,11 +6,13 @@
 
 #include <array>
 #include <cassert>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <thread>
 
 namespace {
 
@@ -155,12 +157,36 @@ void testIssueStoreCrudAndPersistence() {
         const auto updatedBeforeReminder = store.findIssue(id)->updatedAt;
         expectedRemindAt += 60000;
         store.setIssueReminder(id, expectedRemindAt);
+        store.setIssueTrackedMilliseconds(id, 5'400'000);
+        assert(store.findIssue(id)->trackedMilliseconds == 5'400'000);
+        auto adjustedSessions = store.listIssueTimeSessions(id);
+        assert(adjustedSessions.size() == 1);
+        assert(adjustedSessions.front().endedAt.has_value());
+        assert(*adjustedSessions.front().endedAt - adjustedSessions.front().startedAt ==
+               5'400'000);
         store.startIssueTimer(id);
         assert(store.findIssue(id)->timerStartedAt.has_value());
         store.pauseIssueTimer(id);
         assert(!store.findIssue(id)->timerStartedAt.has_value());
-        store.setIssueTrackedMilliseconds(id, 5'400'000);
-        assert(store.findIssue(id)->trackedMilliseconds == 5'400'000);
+        const auto initialSessions = store.listIssueTimeSessions(id);
+        assert(initialSessions.size() == 2);
+        assert(initialSessions.front().endedAt.has_value());
+        assert(*initialSessions.front().endedAt >= initialSessions.front().startedAt);
+        const auto beforeExtension = *initialSessions.front().endedAt;
+        const auto beforeExtensionTotal = store.findIssue(id)->trackedMilliseconds;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        store.setIssueTrackedMilliseconds(id, beforeExtensionTotal + 1);
+        adjustedSessions = store.listIssueTimeSessions(id);
+        assert(*adjustedSessions.front().endedAt == beforeExtension + 1);
+        store.setIssueTrackedMilliseconds(id, 1'800'000);
+        adjustedSessions = store.listIssueTimeSessions(id);
+        assert(store.findIssue(id)->trackedMilliseconds == 1'800'000);
+        std::int64_t adjustedTotal = 0;
+        for (const auto& session : adjustedSessions) {
+            adjustedTotal += session.endedAt
+                ? *session.endedAt - session.startedAt : 0;
+        }
+        assert(adjustedTotal == 1'800'000);
         bool negativeTrackedTimeRejected = false;
         try {
             store.setIssueTrackedMilliseconds(id, -1);
@@ -222,17 +248,10 @@ void testIssueStoreCrudAndPersistence() {
         assert(store.searchIssues(priorityQuery).empty());
         priorityQuery.titleText.clear();
 
-        sqlite3* timerDatabase = nullptr;
-        assert(sqlite3_open((root / "issuetrace.db").string().c_str(),
-                            &timerDatabase) == SQLITE_OK);
-        assert(sqlite3_exec(timerDatabase,
-            "UPDATE issues SET tracked_milliseconds=5400000", nullptr, nullptr,
-            nullptr) == SQLITE_OK);
-        sqlite3_close(timerDatabase);
-        priorityQuery.minimumTrackedMinutes = 80;
-        priorityQuery.maximumTrackedMinutes = 100;
+        priorityQuery.minimumTrackedMinutes = 20;
+        priorityQuery.maximumTrackedMinutes = 40;
         assert(store.searchIssues(priorityQuery).size() == 1);
-        priorityQuery.minimumTrackedMinutes = 91;
+        priorityQuery.minimumTrackedMinutes = 31;
         assert(store.searchIssues(priorityQuery).empty());
 
         const auto summary = store.saveSummaryDraft(id, "用户总结：线程池配置错误");
@@ -422,7 +441,7 @@ void testSchemaMigrationSafety() {
     }
     {
         issuetrace::IssueStore migrated(migrationRoot);
-        assert(migrated.workspaceValue("schema_version") == "9");
+        assert(migrated.workspaceValue("schema_version") == "10");
         bool foundSnapshot = false;
         for (const auto& entry :
              std::filesystem::directory_iterator(migrationRoot / "backups")) {
@@ -468,7 +487,7 @@ void testSchema8EventTimeMigration() {
         const auto issues = migrated.listIssues();
         assert(issues.size() == 1);
         assert(issues.front().createdAt == eventTime);
-        assert(migrated.workspaceValue("schema_version") == "9");
+        assert(migrated.workspaceValue("schema_version") == "10");
         bool foundSnapshot = false;
         for (const auto& entry : std::filesystem::directory_iterator(root / "backups")) {
             if (entry.is_regular_file() &&
@@ -492,6 +511,48 @@ void testSchema8EventTimeMigration() {
     sqlite3_finalize(columns);
     sqlite3_close(database);
     assert(!hasReportedAt);
+    std::filesystem::remove_all(root);
+}
+
+void testSchema9TimerSessionMigration() {
+    const auto root = std::filesystem::temp_directory_path() /
+                      "issuetrace-schema9-timer-session-migration";
+    std::filesystem::remove_all(root);
+    std::string issueId;
+    {
+        issuetrace::IssueStore store(root);
+        issueId = store.createIssue("旧版累计计时事件", "张三").id;
+    }
+    const auto timerStartedAt = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count() - 10'000;
+    sqlite3* database = nullptr;
+    assert(sqlite3_open((root / "issuetrace.db").string().c_str(), &database) == SQLITE_OK);
+    const auto sql = std::string(
+        "DROP TABLE issue_time_sessions;"
+        "UPDATE issues SET tracked_milliseconds=3600000,timer_started_at=") +
+        std::to_string(timerStartedAt) +
+        " WHERE id='" + issueId + "';"
+        "UPDATE metadata SET value='9' WHERE key='schema_version';";
+    assert(sqlite3_exec(database, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+    sqlite3_close(database);
+
+    {
+        issuetrace::IssueStore migrated(root);
+        const auto sessions = migrated.listIssueTimeSessions(issueId);
+        assert(sessions.size() == 2);
+        std::int64_t closedTotal = 0;
+        int openCount = 0;
+        for (const auto& session : sessions) {
+            if (session.endedAt) closedTotal += *session.endedAt - session.startedAt;
+            else {
+                ++openCount;
+                assert(session.startedAt == timerStartedAt);
+            }
+        }
+        assert(closedTotal == 3'600'000);
+        assert(openCount == 1);
+        assert(migrated.workspaceValue("schema_version") == "10");
+    }
     std::filesystem::remove_all(root);
 }
 
@@ -522,7 +583,7 @@ void testUnversionedWorkspaceMigration() {
         assert(issue->status == "completed");
         assert(issue->statusChangedAt == 2000);
         assert(!issue->remindAt.has_value());
-        assert(migrated.workspaceValue("schema_version") == "9");
+        assert(migrated.workspaceValue("schema_version") == "10");
     }
     std::filesystem::remove_all(root);
 }
@@ -536,6 +597,7 @@ int main() {
     testHierarchicalGroupFiltering();
     testSchemaMigrationSafety();
     testSchema8EventTimeMigration();
+    testSchema9TimerSessionMigration();
     testUnversionedWorkspaceMigration();
     std::cout << "All IssueTrace core tests passed.\n";
 }

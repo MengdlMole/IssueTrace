@@ -192,27 +192,40 @@ int main(int argc, char* argv[]) {
         QTimer::singleShot(0, &app, &QCoreApplication::quit);
     }
     if (arguments.contains(QStringLiteral("--verify-description-image"))) {
-        controller.createQuickIssue(QStringLiteral("事件描述图片验证"), QString{});
-        auto* details = window->findChild<QObject*>(QStringLiteral("eventDetailsDialog"));
-        const auto opened = details && QMetaObject::invokeMethod(details, "open");
         auto temporary = std::make_shared<QTemporaryDir>();
         const auto imagePath = temporary->filePath(QStringLiteral("描述图片.png"));
         QImage image(8, 8, QImage::Format_ARGB32);
         image.fill(Qt::blue);
         const auto imageSaved = image.save(imagePath);
+        const auto staged = imageSaved && controller.addQuickDescriptionImage(
+            QUrl::fromLocalFile(imagePath));
+        const auto created = controller.createQuickIssue(
+            QStringLiteral("事件描述图片验证"), QString{});
+        const auto stagedPersisted = created &&
+            controller.quickDescriptionImages().isEmpty() &&
+            controller.descriptionAttachments().size() == 1;
+        auto* details = window->findChild<QObject*>(QStringLiteral("eventDetailsDialog"));
+        const auto opened = details && QMetaObject::invokeMethod(details, "open");
         QTimer::singleShot(150, &app,
-            [&app, window, &controller, opened, imageSaved, imagePath, temporary] {
+            [&app, window, &controller, opened, imageSaved, staged,
+             stagedPersisted, imagePath, temporary] {
                 const auto* chooseButton = window->findChild<QObject*>(
                     QStringLiteral("descriptionChooseImageButton"));
+                const auto* quickChooseButton = window->findChild<QObject*>(
+                    QStringLiteral("quickDescriptionChooseImageButton"));
                 const auto added = imageSaved && controller.addDescriptionImage(
                     QUrl::fromLocalFile(imagePath));
                 const auto projected = controller.descriptionAttachments();
                 if (!opened || !chooseButton || !chooseButton->property("visible").toBool() ||
-                    !added || projected.size() != 1) {
+                    !quickChooseButton || !staged || !stagedPersisted ||
+                    !added || projected.size() != 2) {
                     QTextStream(stderr)
                         << "IssueTrace description image check failed: opened=" << opened
                         << ", button=" << (chooseButton != nullptr)
-                        << ", imageSaved=" << imageSaved << ", added=" << added
+                        << ", quickButton=" << (quickChooseButton != nullptr)
+                        << ", imageSaved=" << imageSaved << ", staged=" << staged
+                        << ", stagedPersisted=" << stagedPersisted
+                        << ", added=" << added
                         << ", projected=" << projected.size() << '\n';
                     app.exit(6);
                     return;
@@ -236,13 +249,38 @@ int main(int argc, char* argv[]) {
                 const auto accumulatedFromEditedBase = controller.selectedIssue()
                     .value(QStringLiteral("trackedMilliseconds")).toLongLong() >
                     8'100'000;
+                qint64 sessionTotal = 0;
+                for (const auto& value : controller.selectedTimeSessions()) {
+                    sessionTotal += value.toMap()
+                        .value(QStringLiteral("durationMilliseconds")).toLongLong();
+                }
+                const auto sessionsMatchTotal =
+                    controller.selectedTimeSessions().size() == 2 &&
+                    sessionTotal == controller.selectedIssue()
+                        .value(QStringLiteral("trackedMilliseconds")).toLongLong();
+                const auto rangeStart = QDate::currentDate().addDays(-1)
+                    .toString(Qt::ISODate);
+                const auto rangeEnd = QDate::currentDate().toString(Qt::ISODate);
+                const auto issueDistribution = controller.timeDistribution(
+                    rangeStart, rangeEnd, QStringLiteral("issue"));
+                const auto groupDistribution = controller.timeDistribution(
+                    rangeStart, rangeEnd, QStringLiteral("group"));
+                const auto tagDistribution = controller.timeDistribution(
+                    rangeStart, rangeEnd, QStringLiteral("tag"));
+                const auto distributionsValid =
+                    issueDistribution.value(QStringLiteral("ok")).toBool() &&
+                    groupDistribution.value(QStringLiteral("ok")).toBool() &&
+                    tagDistribution.value(QStringLiteral("ok")).toBool() &&
+                    !issueDistribution.value(QStringLiteral("items")).toList().isEmpty() &&
+                    issueDistribution.value(QStringLiteral("totalMilliseconds")).toLongLong() >=
+                        sessionTotal;
                 auto* details = window->findChild<QObject*>(
                     QStringLiteral("eventDetailsDialog"));
                 const auto opened = details && QMetaObject::invokeMethod(details, "open");
                 QTimer::singleShot(150, &app,
                     [&app, window, saved, exactDuration, started,
                      runningEditRejected, paused, accumulatedFromEditedBase,
-                     opened] {
+                     sessionsMatchTotal, distributionsValid, opened] {
                 const auto* heading = window->findChild<QObject*>(
                     QStringLiteral("managementEventHeading"));
                 const auto* hours = window->findChild<QObject*>(
@@ -251,9 +289,20 @@ int main(int argc, char* argv[]) {
                     QStringLiteral("trackedMinutesEditor"));
                 const auto* saveButton = window->findChild<QObject*>(
                     QStringLiteral("saveTrackedDurationButton"));
+                const auto* sessionList = window->findChild<QObject*>(
+                    QStringLiteral("issueTimeSessionList"));
+                auto* dashboardButton = window->findChild<QObject*>(
+                    QStringLiteral("openTimeDashboardButton"));
+                auto* dashboard = window->findChild<QObject*>(
+                    QStringLiteral("timeDashboardDialog"));
+                const auto dashboardOpened = dashboardButton && dashboard &&
+                    QMetaObject::invokeMethod(dashboardButton, "clicked") &&
+                    dashboard->property("visible").toBool();
                 const auto valid = saved && exactDuration && started &&
                     runningEditRejected && paused && accumulatedFromEditedBase &&
-                    opened && heading && hours && minutes && saveButton &&
+                    sessionsMatchTotal && distributionsValid && opened &&
+                    heading && hours && minutes && saveButton && sessionList &&
+                    dashboardOpened &&
                     heading->property("text").toString() == QStringLiteral("事件") &&
                     hours->property("value").toInt() == 2 &&
                     minutes->property("value").toInt() == 15 &&
@@ -266,12 +315,16 @@ int main(int argc, char* argv[]) {
                         << ", runningRejected=" << runningEditRejected
                         << ", paused=" << paused
                         << ", accumulated=" << accumulatedFromEditedBase
+                        << ", sessionsMatchTotal=" << sessionsMatchTotal
+                        << ", distributionsValid=" << distributionsValid
                         << ", opened=" << opened
                         << ", heading=" << (heading != nullptr)
                         << ", hours=" << (hours ? hours->property("value").toInt() : -1)
                         << ", minutes="
                         << (minutes ? minutes->property("value").toInt() : -1)
-                        << ", button=" << (saveButton != nullptr) << '\n';
+                        << ", button=" << (saveButton != nullptr)
+                        << ", sessionList=" << (sessionList != nullptr)
+                        << ", dashboardOpened=" << dashboardOpened << '\n';
                     app.exit(8);
                     return;
                 }
@@ -302,7 +355,7 @@ int main(int argc, char* argv[]) {
                 auto* createdAt = details->findChild<QObject*>(
                     QStringLiteral("issueCreatedAtEditor"));
                 auto* resolvedAt = details->findChild<QObject*>(
-                    QStringLiteral("issueResolvedAtDisplay"));
+                    QStringLiteral("issueResolvedAtEditor"));
                 auto* save = window->findChild<QObject*>(
                     QStringLiteral("saveIssueDetailsButton"));
                 const auto reporterIndex = controller.reporterOptions().indexOf(
@@ -463,13 +516,38 @@ int main(int argc, char* argv[]) {
         const auto progressFresh = controller.selectedIssue()
             .value(QStringLiteral("progress")).toString() ==
             QStringLiteral("已完成第二步验证");
+        const auto completed = controller.setSelectedIssueStatus(
+            QStringLiteral("completed"));
+        auto resolutionEdit = controller.selectedIssue();
+        const auto correctedResolved = QDateTime::currentDateTime().addDays(-1)
+            .toString(QStringLiteral("yyyy-MM-dd HH:mm"));
+        resolutionEdit.insert(QStringLiteral("resolved_at"), correctedResolved);
+        const auto resolutionEdited = controller.saveIssue(resolutionEdit);
+        const auto editedResolutionMs = controller.selectedIssue()
+            .value(QStringLiteral("resolvedAtMs")).toLongLong();
+        const auto repeatedComplete = controller.setSelectedIssueStatus(
+            QStringLiteral("completed"));
+        const auto repeatedCompletePreserved = repeatedComplete &&
+            controller.selectedIssue().value(QStringLiteral("resolvedAtMs")).toLongLong() ==
+                editedResolutionMs;
+        const auto reopened = controller.setSelectedIssueStatus(
+            QStringLiteral("waiting"));
+        const auto reopenedClearedResolution = reopened &&
+            controller.selectedIssue().value(QStringLiteral("resolved_at")).toString().isEmpty();
+        const auto completedAgain = controller.setSelectedIssueStatus(
+            QStringLiteral("completed"));
+        const auto transitionedCompletionRefreshed = completedAgain &&
+            controller.selectedIssue().value(QStringLiteral("resolvedAtMs")).toLongLong() >
+                editedResolutionMs;
         auto* details = window->findChild<QObject*>(
             QStringLiteral("eventDetailsDialog"));
         const auto detailsOpened = details &&
             QMetaObject::invokeMethod(details, "open");
         QTimer::singleShot(150, &app,
             [&app, window, &controller, issueId, creationSaved, progressAdded,
-             progressFresh, details, detailsOpened, correctedCreated] {
+             progressFresh, completed, resolutionEdited, repeatedCompletePreserved,
+             reopenedClearedResolution, transitionedCompletionRefreshed,
+             details, detailsOpened, correctedCreated] {
                 const auto draft = details
                     ? details->property("draftIssue").toMap() : QVariantMap{};
                 const auto detailsFresh =
@@ -552,7 +630,9 @@ int main(int argc, char* argv[]) {
                     [&app, window, &controller, issueId, creationSaved,
                      progressAdded, progressFresh, detailsOpened, detailsFresh,
                      progressHistoryComplete, issueProtected, timelineProtected, timelineTimeSaved,
-                     timelineInTrash, timelineRestored, calendarConfigured] {
+                     timelineInTrash, timelineRestored, calendarConfigured,
+                     completed, resolutionEdited, repeatedCompletePreserved,
+                     reopenedClearedResolution, transitionedCompletionRefreshed] {
                         const auto* dayList = window->findChild<QObject*>(
                             QStringLiteral("calendarDayEventList"));
                         const auto rangeVisible = calendarConfigured && dayList &&
@@ -599,6 +679,8 @@ int main(int argc, char* argv[]) {
                         const auto purged = controller.permanentlyDeleteIssue(issueId);
                         const auto trashEmpty = !trashContainsIssue();
                         const auto valid = creationSaved && progressAdded && progressFresh &&
+                            completed && resolutionEdited && repeatedCompletePreserved &&
+                            reopenedClearedResolution && transitionedCompletionRefreshed &&
                             detailsOpened && detailsFresh && progressHistoryComplete && issueProtected &&
                             timelineProtected && timelineTimeSaved && timelineInTrash &&
                             timelineRestored && rangeVisible && deleted && issueInTrash &&
@@ -610,6 +692,12 @@ int main(int argc, char* argv[]) {
                                 << "IssueTrace lifecycle/calendar check failed: creation="
                                 << creationSaved << ", progressAdded=" << progressAdded
                                 << ", progressFresh=" << progressFresh
+                                << ", completed=" << completed
+                                << ", resolutionEdited=" << resolutionEdited
+                                << ", repeatedCompletePreserved=" << repeatedCompletePreserved
+                                << ", reopenedClearedResolution=" << reopenedClearedResolution
+                                << ", transitionedCompletionRefreshed="
+                                << transitionedCompletionRefreshed
                                 << ", detailsOpened=" << detailsOpened
                                 << ", detailsFresh=" << detailsFresh
                                 << ", progressHistoryComplete=" << progressHistoryComplete

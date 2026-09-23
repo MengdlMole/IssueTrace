@@ -45,6 +45,15 @@ struct TimelineEntry {
     std::optional<std::int64_t> deletedAt;
 };
 
+struct IssueTimeSession {
+    std::string id;
+    std::string issueId;
+    std::int64_t startedAt{};
+    std::optional<std::int64_t> endedAt;
+    std::int64_t createdAt{};
+    std::int64_t updatedAt{};
+};
+
 struct Attachment {
     std::string id;
     std::string timelineEntryId;
@@ -117,6 +126,10 @@ public:
                                      std::int64_t trackedMilliseconds);
     void startIssueTimer(const std::string& id);
     void pauseIssueTimer(const std::string& id);
+    [[nodiscard]] std::vector<IssueTimeSession> listIssueTimeSessions(
+        const std::string& issueId) const;
+    [[nodiscard]] std::vector<IssueTimeSession> listTimeSessions(
+        std::int64_t rangeStart, std::int64_t rangeEnd) const;
     [[nodiscard]] std::vector<std::string> distinctServices() const;
     [[nodiscard]] std::vector<std::string> distinctVersions() const;
     [[nodiscard]] std::vector<std::string> distinctReporters() const;

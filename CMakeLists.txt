@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(IssueTrace VERSION 1.0.1 LANGUAGES C CXX)
+project(IssueTrace VERSION 2.0.0 LANGUAGES C CXX)
 
 # Placeholder identity for development archives. A stable release must override
 # this with an identifier controlled by the publisher.
@@ -208,6 +208,7 @@ if(ISSUETRACE_BUILD_DESKTOP)
             qml/EventMetadataFields.qml
             qml/EventFormFields.qml
             qml/IssueCalendar.qml
+            qml/TimeDashboardDialog.qml
             qml/IssueDetailsDialog.qml
             qml/IssueInbox.qml
             qml/IssueEditorList.qml

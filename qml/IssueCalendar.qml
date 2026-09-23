@@ -83,6 +83,11 @@ Pane {
                 color: palette.mid
             }
             Item { Layout.fillWidth: true }
+            Button {
+                objectName: "openTimeDashboardButton"
+                text: "耗时大盘"
+                onClicked: timeDashboard.openForDate(root.selectedDate)
+            }
             ComboBox {
                 id: calendarMode
                 objectName: "calendarDisplayMode"
@@ -275,5 +280,10 @@ Pane {
                 }
             }
         }
+    }
+
+    TimeDashboardDialog {
+        id: timeDashboard
+        controller: root.controller
     }
 }

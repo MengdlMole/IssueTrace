@@ -458,9 +458,11 @@ ApplicationWindow {
         width: Math.min(parent.width - 60, 780)
         height: Math.min(parent.height - 60, 650)
         onOpened: {
+            App.clearQuickDescriptionImages()
             root.quickDraft = {priority: "normal"}
             quickForm.focusTitle()
         }
+        onClosed: App.clearQuickDescriptionImages()
 
         footer: DialogButtonBox {
             Button { text: "取消"; onClicked: quickCreate.close() }
@@ -490,14 +492,80 @@ ApplicationWindow {
                     controller: App
                     values: root.quickDraft
                     compact: true
+                    enableDescriptionImages: true
                     onFieldEdited: function(fieldId, value) {
                         const updated = Object.assign({}, root.quickDraft)
                         updated[fieldId] = value
                         root.quickDraft = updated
                     }
+                    onDescriptionImagePasteRequested:
+                        App.addQuickDescriptionClipboardImage()
+                    onDescriptionImageDropped: function(source) {
+                        App.addQuickDescriptionImage(source)
+                    }
+                }
+                Flow {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: Math.max(0, childrenRect.height)
+                    spacing: 8
+                    Repeater {
+                        model: App.quickDescriptionImages
+                        delegate: Frame {
+                            required property var modelData
+                            width: 150
+                            height: 126
+                            ColumnLayout {
+                                anchors.fill: parent
+                                Image {
+                                    Layout.fillWidth: true
+                                    Layout.fillHeight: true
+                                    source: modelData.url
+                                    fillMode: Image.PreserveAspectFit
+                                    autoTransform: true
+                                }
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Label {
+                                        Layout.fillWidth: true
+                                        text: modelData.name
+                                        elide: Text.ElideMiddle
+                                    }
+                                    ToolButton {
+                                        text: "×"
+                                        onClicked: App.removeQuickDescriptionImage(modelData.id)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                RowLayout {
+                    Button {
+                        objectName: "quickDescriptionPasteImageButton"
+                        text: "粘贴图片"
+                        onClicked: App.addQuickDescriptionClipboardImage()
+                    }
+                    Button {
+                        objectName: "quickDescriptionChooseImageButton"
+                        text: "选择图片…"
+                        onClicked: quickDescriptionImageDialog.open()
+                    }
+                    Label {
+                        text: "也可以把图片拖放到事件描述中"
+                        color: palette.mid
+                    }
+                    Item { Layout.fillWidth: true }
                 }
             }
         }
+    }
+
+    FileDialog {
+        id: quickDescriptionImageDialog
+        title: "选择事件描述图片"
+        fileMode: FileDialog.OpenFile
+        nameFilters: ["图片 (*.png *.jpg *.jpeg *.gif *.webp *.bmp)"]
+        onAccepted: App.addQuickDescriptionImage(selectedFile)
     }
 
     Menu {

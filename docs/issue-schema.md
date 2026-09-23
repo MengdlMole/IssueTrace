@@ -1,4 +1,4 @@
-# IssueTrace 工作区与 schema 9
+# IssueTrace 工作区与 schema 10
 
 ## 工作区
 
@@ -19,7 +19,8 @@ IssueTraceWorkspace/
 - `timeline_entries`：所属问题、类型、Markdown 正文、发生/创建/更新时间和软删除时间；
 - `attachments`：所属记录、相对路径、原名、MIME、大小和 SHA-256；
 - `issue_search`：FTS5 trigram 全文投影；
-- `metadata`：`schema_version=9`、草稿和工作区设置；`group_order.v1` 保存用户调整后的分组路径顺序；
+- `metadata`：`schema_version=10`、草稿和工作区设置；`group_order.v1` 保存用户调整后的分组路径顺序；
+- `issue_time_sessions`：事件的开始—暂停计时段。`started_at` 为开始时间，开放计时段的 `ended_at` 为空；每个事件最多存在一条开放计时段；
 - `summary_drafts`、`form_template_versions`：保留 IssueTrace 开发期 schema 的数据与导出能力，当前不进入主 UI。
 
 `progress` 不单独存储，始终取最新一条有效 `type=progress` 的记录。`status_changed_at` 只在状态改变时更新；`remind_at` 可空，设置提醒不算一次问题活动。
@@ -30,4 +31,4 @@ IssueTraceWorkspace/
 
 ## 迁移
 
-打开较低 schema 的 IssueTrace 工作区时，程序先在 `backups/` 创建数据库快照，再迁移到 schema 9。schema 8 新增 `group_name`、`tags`、`tracked_milliseconds` 和 `timer_started_at`；schema 9 删除与 `created_at` 重复的 `reported_at`。旧事件使用安全默认值，高于当前版本的数据库会被拒绝打开，避免旧程序破坏新数据。
+打开较低 schema 的 IssueTrace 工作区时，程序先在 `backups/` 创建数据库快照，再迁移到 schema 10。schema 8 新增 `group_name`、`tags`、`tracked_milliseconds` 和 `timer_started_at`；schema 9 删除与 `created_at` 重复的 `reported_at`；schema 10 新增 `issue_time_sessions`。历史累计时间迁移为一条合成的已关闭计时段，历史运行中计时迁移为开放计时段，累计值不会丢失。高于当前版本的数据库会被拒绝打开，避免旧程序破坏新数据。

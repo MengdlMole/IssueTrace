@@ -151,11 +151,14 @@ bool AppController::createQuickIssue(const QString& title,
                                      const QString& priority,
                                      const QString& originalProblem,
                                      const QString& ticket) {
+    std::string createdIssueId;
+    bool creationFinalized = false;
     try {
         if (!store_) throw std::runtime_error("工作区尚未打开");
         auto issue = store_->createIssue(
             title.trimmed().toUtf8().toStdString(),
             reporter.trimmed().toUtf8().toStdString());
+        createdIssueId = issue.id;
         issue.assignee = assignee.trimmed().toUtf8().toStdString();
         issue.groupName = normalizedGroup(group);
         issue.tags = normalizedTags(tags);
@@ -167,8 +170,26 @@ bool AppController::createQuickIssue(const QString& title,
         issue.priority = normalizedPriority.isEmpty()
             ? "normal" : normalizedPriority.toUtf8().toStdString();
         store_->updateIssue(issue);
+        for (const auto& value : quickDescriptionImages_) {
+            const auto image = value.toMap();
+            const auto bytes = image.value(QStringLiteral("bytes")).toByteArray();
+            if (bytes.isEmpty()) continue;
+            const auto entry = store_->createTimelineEntry(
+                issue.id, "_description_attachment", "事件描述图片");
+            const auto hash = QCryptographicHash::hash(
+                bytes, QCryptographicHash::Sha256).toHex().toStdString();
+            static_cast<void>(store_->addAttachment(
+                entry.id,
+                image.value(QStringLiteral("name")).toString().toUtf8().toStdString(),
+                image.value(QStringLiteral("mime")).toString().toUtf8().toStdString(),
+                hash,
+                {reinterpret_cast<const unsigned char*>(bytes.constData()),
+                 static_cast<std::size_t>(bytes.size())}));
+        }
         const auto saved = store_->findIssue(issue.id);
         if (!saved) throw std::runtime_error("事件创建后无法重新读取");
+        creationFinalized = true;
+        clearQuickDescriptionImages();
         refreshIssues();
         refreshFieldOptions();
         setSelected(*saved);
@@ -176,6 +197,9 @@ bool AppController::createQuickIssue(const QString& title,
         setStatus(QStringLiteral("事件已创建，可以继续补充详情"));
         return true;
     } catch (const std::exception& error) {
+        if (store_ && !createdIssueId.empty() && !creationFinalized) {
+            try { store_->permanentlyDeleteIssue(createdIssueId); } catch (...) {}
+        }
         setStatus(QStringLiteral("创建失败：") + QString::fromUtf8(error.what()));
         return false;
     }
@@ -235,13 +259,31 @@ bool AppController::saveIssue(const QVariantMap& values) {
             }
             issue->createdAt = created.toMSecsSinceEpoch();
         }
+        const auto resolvedText = values.value(QStringLiteral("resolved_at")).toString().trimmed();
+        if (!resolvedText.isEmpty()) {
+            const auto resolved = QDateTime::fromString(
+                resolvedText, QStringLiteral("yyyy-MM-dd HH:mm"));
+            if (!resolved.isValid()) {
+                throw std::runtime_error("解决时间格式应为 yyyy-MM-dd HH:mm");
+            }
+            if (resolved > QDateTime::currentDateTime()) {
+                throw std::runtime_error("解决时间不能晚于当前时间");
+            }
+            issue->resolvedAt = resolved.toMSecsSinceEpoch();
+        } else {
+            issue->resolvedAt.reset();
+        }
         const auto isResolved = issue->status == "completed";
         const auto wasResolved = oldStatus == "completed";
         if (issue->status != oldStatus) {
             issue->statusChangedAt = QDateTime::currentMSecsSinceEpoch();
         }
-        if (isResolved && !wasResolved && !issue->resolvedAt) {
+        if (isResolved && !wasResolved) {
             issue->resolvedAt = QDateTime::currentMSecsSinceEpoch();
+        } else if (isResolved && !issue->resolvedAt) {
+            throw std::runtime_error("完成状态必须填写解决时间");
+        } else if (!isResolved) {
+            issue->resolvedAt.reset();
         }
         if (isResolved) issue->remindAt.reset();
         store_->updateIssue(*issue);
@@ -266,9 +308,11 @@ bool AppController::deleteIssue(const QString& id) {
         if (toUtf8(selectedIssue_, "id") == issueId) {
             selectedIssue_.clear();
             timeline_.clear();
+            selectedTimeSessions_.clear();
             descriptionAttachments_.clear();
             emit selectedIssueChanged();
             emit timelineChanged();
+            emit selectedTimeSessionsChanged();
             emit descriptionAttachmentsChanged();
         }
         refreshIssues();
@@ -786,6 +830,77 @@ bool AppController::addDescriptionImage(const QUrl& sourceFile) {
     }
 }
 
+bool AppController::addQuickDescriptionClipboardImage() {
+    try {
+        const auto image = QGuiApplication::clipboard()->image();
+        if (image.isNull()) throw std::runtime_error("剪贴板中没有图片");
+        QByteArray bytes;
+        QBuffer buffer(&bytes);
+        if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer, "PNG")) {
+            throw std::runtime_error("无法编码剪贴板图片");
+        }
+        const auto id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const auto name = QStringLiteral("事件描述-%1.png").arg(
+            QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss")));
+        quickDescriptionImages_.push_back(QVariantMap{
+            {QStringLiteral("id"), id},
+            {QStringLiteral("name"), name},
+            {QStringLiteral("mime"), QStringLiteral("image/png")},
+            {QStringLiteral("bytes"), bytes},
+            {QStringLiteral("url"), QStringLiteral("data:image/png;base64,") +
+                QString::fromLatin1(bytes.toBase64())}});
+        emit quickDescriptionImagesChanged();
+        setStatus(QStringLiteral("图片已加入快速记录草稿"));
+        return true;
+    } catch (const std::exception& error) {
+        setStatus(QStringLiteral("添加描述图片失败：") + QString::fromUtf8(error.what()));
+        return false;
+    }
+}
+
+bool AppController::addQuickDescriptionImage(const QUrl& sourceFile) {
+    try {
+        if (!sourceFile.isLocalFile()) throw std::runtime_error("请选择本地图片");
+        QFile file(sourceFile.toLocalFile());
+        if (!file.open(QIODevice::ReadOnly) || file.size() > 100LL * 1024 * 1024) {
+            throw std::runtime_error("无法读取图片或图片超过 100 MB");
+        }
+        const auto mime = QMimeDatabase{}.mimeTypeForFile(file.fileName()).name();
+        if (!mime.startsWith(QStringLiteral("image/"))) {
+            throw std::runtime_error("文件不是图片");
+        }
+        const auto bytes = file.readAll();
+        quickDescriptionImages_.push_back(QVariantMap{
+            {QStringLiteral("id"), QUuid::createUuid().toString(QUuid::WithoutBraces)},
+            {QStringLiteral("name"), QFileInfo(file).fileName()},
+            {QStringLiteral("mime"), mime},
+            {QStringLiteral("bytes"), bytes},
+            {QStringLiteral("url"), sourceFile}});
+        emit quickDescriptionImagesChanged();
+        setStatus(QStringLiteral("图片已加入快速记录草稿"));
+        return true;
+    } catch (const std::exception& error) {
+        setStatus(QStringLiteral("添加描述图片失败：") + QString::fromUtf8(error.what()));
+        return false;
+    }
+}
+
+void AppController::removeQuickDescriptionImage(const QString& id) {
+    for (qsizetype index = quickDescriptionImages_.size() - 1; index >= 0; --index) {
+        if (quickDescriptionImages_.at(index).toMap().value(QStringLiteral("id")).toString() == id) {
+            quickDescriptionImages_.removeAt(index);
+            emit quickDescriptionImagesChanged();
+            break;
+        }
+    }
+}
+
+void AppController::clearQuickDescriptionImages() {
+    if (quickDescriptionImages_.isEmpty()) return;
+    quickDescriptionImages_.clear();
+    emit quickDescriptionImagesChanged();
+}
+
 void AppController::chooseWorkspace(const QUrl& folder) {
     if (folder.isLocalFile()) openWorkspace(folder.toLocalFile());
 }
@@ -994,23 +1109,23 @@ bool AppController::setSelectedIssueStatus(const QString& status) {
         if (!issue) throw std::runtime_error("事件不存在或已删除");
         const auto nextStatus = status.toUtf8().toStdString();
         if (issue->status != nextStatus) {
-            const auto wasCompleted = issue->status == "completed";
+            const auto transitionAt = QDateTime::currentMSecsSinceEpoch();
             issue->status = nextStatus;
-            issue->statusChangedAt = QDateTime::currentMSecsSinceEpoch();
+            issue->statusChangedAt = transitionAt;
             if (issue->status == "completed") {
-                if (!wasCompleted && !issue->resolvedAt) {
-                    issue->resolvedAt = issue->statusChangedAt;
-                }
+                issue->resolvedAt = transitionAt;
                 issue->remindAt.reset();
                 if (issue->timerStartedAt) {
                     store_->pauseIssueTimer(id);
                     issue = store_->findIssue(id);
                     if (!issue) throw std::runtime_error("事件不存在");
                     issue->status = nextStatus;
-                    issue->statusChangedAt = QDateTime::currentMSecsSinceEpoch();
-                    if (!issue->resolvedAt) issue->resolvedAt = issue->statusChangedAt;
+                    issue->statusChangedAt = transitionAt;
+                    issue->resolvedAt = transitionAt;
                     issue->remindAt.reset();
                 }
+            } else {
+                issue->resolvedAt.reset();
             }
             store_->updateIssue(*issue);
         }
@@ -1171,6 +1286,109 @@ bool AppController::setSelectedIssueTrackedDuration(const int hours,
     } catch (const std::exception& error) {
         setStatus(QStringLiteral("修改计时数据失败：") + QString::fromUtf8(error.what()));
         return false;
+    }
+}
+
+QVariantMap AppController::timeDistribution(const QString& startDate,
+                                            const QString& endDate,
+                                            const QString& dimension) const {
+    try {
+        if (!store_) throw std::runtime_error("工作区尚未打开");
+        const auto start = QDate::fromString(startDate.trimmed(), Qt::ISODate);
+        const auto end = QDate::fromString(endDate.trimmed(), Qt::ISODate);
+        if (!start.isValid() || !end.isValid() || end < start) {
+            throw std::runtime_error("请选择有效的开始和结束日期");
+        }
+        static const QSet<QString> dimensions{
+            QStringLiteral("issue"), QStringLiteral("group"), QStringLiteral("tag")};
+        if (!dimensions.contains(dimension)) {
+            throw std::runtime_error("统计维度无效");
+        }
+        const QDateTime rangeStart(start, QTime(0, 0), QTimeZone::systemTimeZone());
+        const QDateTime rangeEnd(end.addDays(1), QTime(0, 0), QTimeZone::systemTimeZone());
+        if (!rangeStart.isValid() || !rangeEnd.isValid()) {
+            throw std::runtime_error("统计日期在本机时区中无效");
+        }
+
+        QHash<QString, issuetrace::StoredIssue> issues;
+        for (const auto& issue : store_->listIssues()) {
+            issues.insert(fromUtf8(issue.id), issue);
+        }
+        QHash<QString, qint64> totals;
+        QHash<QString, QString> labels;
+        int sessionCount = 0;
+        const auto now = QDateTime::currentMSecsSinceEpoch();
+        for (const auto& session : store_->listTimeSessions(
+                 rangeStart.toMSecsSinceEpoch(), rangeEnd.toMSecsSinceEpoch())) {
+            const auto issueId = fromUtf8(session.issueId);
+            const auto issueIt = issues.constFind(issueId);
+            if (issueIt == issues.cend()) continue;
+            const auto clippedStart = std::max<qint64>(
+                session.startedAt, rangeStart.toMSecsSinceEpoch());
+            const auto clippedEnd = std::min<qint64>(
+                session.endedAt.value_or(now), rangeEnd.toMSecsSinceEpoch());
+            const auto duration = std::max<qint64>(0, clippedEnd - clippedStart);
+            if (duration == 0) continue;
+            ++sessionCount;
+
+            if (dimension == QStringLiteral("issue")) {
+                const auto key = QStringLiteral("issue:") + issueId;
+                totals[key] += duration;
+                labels[key] = fromUtf8(issueIt->title);
+            } else if (dimension == QStringLiteral("group")) {
+                const auto label = issueIt->groupName.empty()
+                    ? QStringLiteral("默认分组") : fromUtf8(issueIt->groupName);
+                const auto key = QStringLiteral("group:") + label;
+                totals[key] += duration;
+                labels[key] = label;
+            } else {
+                auto tags = fromUtf8(issueIt->tags).split(',', Qt::SkipEmptyParts);
+                for (auto& tag : tags) tag = tag.trimmed();
+                tags.removeAll(QString{});
+                if (tags.isEmpty()) tags.push_back(QStringLiteral("未设置标签"));
+                const auto share = duration / tags.size();
+                auto remainder = duration % tags.size();
+                for (const auto& tag : tags) {
+                    const auto key = QStringLiteral("tag:") + tag;
+                    totals[key] += share + (remainder-- > 0 ? 1 : 0);
+                    labels[key] = tag;
+                }
+            }
+        }
+
+        QVariantList items;
+        qint64 total = 0;
+        for (auto it = totals.cbegin(); it != totals.cend(); ++it) total += it.value();
+        QStringList keys = totals.keys();
+        std::sort(keys.begin(), keys.end(), [&totals](const QString& left,
+                                                      const QString& right) {
+            if (totals.value(left) != totals.value(right)) {
+                return totals.value(left) > totals.value(right);
+            }
+            return left < right;
+        });
+        for (const auto& key : keys) {
+            const auto milliseconds = totals.value(key);
+            items.push_back(QVariantMap{
+                {QStringLiteral("key"), key},
+                {QStringLiteral("label"), labels.value(key)},
+                {QStringLiteral("milliseconds"), milliseconds},
+                {QStringLiteral("ratio"), total > 0
+                    ? static_cast<double>(milliseconds) / static_cast<double>(total) : 0.0}});
+        }
+        return QVariantMap{
+            {QStringLiteral("ok"), true},
+            {QStringLiteral("startDate"), start.toString(Qt::ISODate)},
+            {QStringLiteral("endDate"), end.toString(Qt::ISODate)},
+            {QStringLiteral("dimension"), dimension},
+            {QStringLiteral("totalMilliseconds"), total},
+            {QStringLiteral("sessionCount"), sessionCount},
+            {QStringLiteral("items"), items}};
+    } catch (const std::exception& error) {
+        return QVariantMap{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"), QString::fromUtf8(error.what())},
+            {QStringLiteral("items"), QVariantList{}}};
     }
 }
 
@@ -1502,6 +1720,7 @@ void AppController::setSelected(const issuetrace::StoredIssue& issue) {
     selectedIssue_ = toVariantMap(issue);
     emit selectedIssueChanged();
     refreshDescriptionAttachments();
+    refreshSelectedTimeSessions();
 }
 
 void AppController::refreshSelectedIssue() {
@@ -1527,6 +1746,34 @@ void AppController::refreshDescriptionAttachments() {
     }
     descriptionAttachments_ = std::move(values);
     emit descriptionAttachmentsChanged();
+}
+
+void AppController::refreshSelectedTimeSessions() {
+    QVariantList sessions;
+    if (store_ && !selectedIssue_.isEmpty()) {
+        const auto now = QDateTime::currentMSecsSinceEpoch();
+        for (const auto& session : store_->listIssueTimeSessions(
+                 toUtf8(selectedIssue_, "id"))) {
+            const auto end = session.endedAt.value_or(now);
+            sessions.push_back(QVariantMap{
+                {QStringLiteral("id"), fromUtf8(session.id)},
+                {QStringLiteral("startedAt"),
+                 QDateTime::fromMSecsSinceEpoch(session.startedAt).toString(
+                     QStringLiteral("yyyy-MM-dd HH:mm:ss"))},
+                {QStringLiteral("startedAtMs"), session.startedAt},
+                {QStringLiteral("endedAt"), session.endedAt
+                    ? QDateTime::fromMSecsSinceEpoch(*session.endedAt).toString(
+                          QStringLiteral("yyyy-MM-dd HH:mm:ss"))
+                    : QStringLiteral("计时中")},
+                {QStringLiteral("endedAtMs"), session.endedAt
+                    ? QVariant::fromValue(*session.endedAt) : QVariant{}},
+                {QStringLiteral("durationMilliseconds"),
+                 std::max<qint64>(0, end - session.startedAt)},
+                {QStringLiteral("running"), !session.endedAt.has_value()}});
+        }
+    }
+    selectedTimeSessions_ = std::move(sessions);
+    emit selectedTimeSessionsChanged();
 }
 
 void AppController::refreshTimeline() {
@@ -1593,6 +1840,8 @@ QVariantMap AppController::toVariantMap(const issuetrace::StoredIssue& issue) co
                       ? QDateTime::fromMSecsSinceEpoch(*issue.resolvedAt).toString(
                             QStringLiteral("yyyy-MM-dd HH:mm"))
                       : QString{});
+    result.insert(QStringLiteral("resolvedAtMs"),
+                  issue.resolvedAt ? QVariant::fromValue(*issue.resolvedAt) : QVariant{});
     result.insert(QStringLiteral("updatedAt"),
                   QDateTime::fromMSecsSinceEpoch(issue.updatedAt).toString(
                       QStringLiteral("yyyy-MM-dd HH:mm")));

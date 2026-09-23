@@ -10,6 +10,7 @@ Dialog {
     property var draftIssue: ({})
     property bool dirty: false
     property bool saving: false
+    property double clockNow: Date.now()
     readonly property int fieldLabelHeight: 22
     readonly property int fieldControlHeight: 40
 
@@ -38,6 +39,14 @@ Dialog {
         }
         return result
     }
+    function durationText(milliseconds) {
+        const seconds = Math.max(0, Math.floor(Number(milliseconds || 0) / 1000))
+        const hours = Math.floor(seconds / 3600)
+        const minutes = Math.floor((seconds % 3600) / 60)
+        const remaining = seconds % 60
+        return (hours > 0 ? hours + " 小时 " : "")
+            + minutes + " 分 " + remaining + " 秒"
+    }
     function save() {
         if (!dirty || controller.selectedIssue.id === undefined) return true
         saving = true
@@ -64,6 +73,13 @@ Dialog {
     height: Math.min(parent.height - 48, 720)
     closePolicy: Popup.NoAutoClose
     onOpened: reload()
+
+    Timer {
+        interval: 1000
+        running: root.opened
+        repeat: true
+        onTriggered: root.clockNow = Date.now()
+    }
 
     Shortcut {
         sequences: [StandardKey.Cancel]
@@ -305,14 +321,24 @@ Dialog {
                         verticalAlignment: Text.AlignVCenter
                     }
                     TextField {
-                        objectName: "issueResolvedAtDisplay"
+                        objectName: "issueResolvedAtEditor"
                         Layout.fillWidth: true
                         Layout.preferredHeight: root.fieldControlHeight
                         Layout.minimumHeight: root.fieldControlHeight
                         Layout.maximumHeight: root.fieldControlHeight
-                        text: root.draftIssue.resolved_at || "—"
-                        readOnly: true
+                        text: root.draftIssue.resolved_at || ""
+                        placeholderText: root.draftIssue.status === "completed"
+                            ? "yyyy-MM-dd HH:mm" : "完成事件后自动填写"
+                        enabled: root.draftIssue.status === "completed"
                         selectByMouse: true
+                        onTextEdited: root.setDraftField("resolved_at", text)
+                    }
+                    Label {
+                        text: root.draftIssue.status === "completed"
+                            ? "使用本机时区，可手工校正"
+                            : "仅完成状态可修改"
+                        color: palette.mid
+                        font.pixelSize: 11
                     }
                 }
             }
@@ -361,6 +387,42 @@ Dialog {
                     : "后续计时会从此累计值继续增加。"
                 color: root.controller.selectedIssue.timerRunning ? palette.accent : palette.mid
                 wrapMode: Text.Wrap
+            }
+            Label {
+                text: "计时明细"
+                font.bold: true
+                visible: root.controller.selectedTimeSessions.length > 0
+            }
+            ListView {
+                id: timeSessionList
+                objectName: "issueTimeSessionList"
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(contentHeight, 170)
+                Layout.minimumHeight: visible ? Math.min(contentHeight, 52) : 0
+                visible: root.controller.selectedTimeSessions.length > 0
+                clip: true
+                spacing: 5
+                model: root.controller.selectedTimeSessions
+                delegate: Frame {
+                    required property var modelData
+                    width: timeSessionList.width
+                    height: 48
+                    RowLayout {
+                        anchors.fill: parent
+                        Label {
+                            Layout.fillWidth: true
+                            text: modelData.startedAt + "  →  " + modelData.endedAt
+                            elide: Text.ElideRight
+                        }
+                        Label {
+                            text: root.durationText(modelData.running
+                                ? Math.max(0, root.clockNow - Number(modelData.startedAtMs))
+                                : modelData.durationMilliseconds)
+                            color: modelData.running ? palette.accent : palette.mid
+                            font.bold: modelData.running
+                        }
+                    }
+                }
             }
         }
     }

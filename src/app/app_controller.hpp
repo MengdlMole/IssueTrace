@@ -24,7 +24,9 @@ class AppController final : public QObject {
     Q_PROPERTY(QVariantMap selectedIssue READ selectedIssue NOTIFY selectedIssueChanged)
     Q_PROPERTY(QString selectedIssueStatus READ selectedIssueStatus NOTIFY selectedIssueChanged)
     Q_PROPERTY(QVariantList timeline READ timeline NOTIFY timelineChanged)
+    Q_PROPERTY(QVariantList selectedTimeSessions READ selectedTimeSessions NOTIFY selectedTimeSessionsChanged)
     Q_PROPERTY(QVariantList descriptionAttachments READ descriptionAttachments NOTIFY descriptionAttachmentsChanged)
+    Q_PROPERTY(QVariantList quickDescriptionImages READ quickDescriptionImages NOTIFY quickDescriptionImagesChanged)
     Q_PROPERTY(QVariantList formFields READ formFields NOTIFY formFieldsChanged)
     Q_PROPERTY(QStringList serviceOptions READ serviceOptions NOTIFY fieldOptionsChanged)
     Q_PROPERTY(QStringList versionOptions READ versionOptions NOTIFY fieldOptionsChanged)
@@ -50,7 +52,9 @@ public:
         return selectedIssue_.value(QStringLiteral("status")).toString();
     }
     [[nodiscard]] QVariantList timeline() const { return timeline_; }
+    [[nodiscard]] QVariantList selectedTimeSessions() const { return selectedTimeSessions_; }
     [[nodiscard]] QVariantList descriptionAttachments() const { return descriptionAttachments_; }
+    [[nodiscard]] QVariantList quickDescriptionImages() const { return quickDescriptionImages_; }
     [[nodiscard]] QVariantList formFields() const { return formFields_; }
     [[nodiscard]] QStringList serviceOptions() const { return serviceOptions_; }
     [[nodiscard]] QStringList versionOptions() const { return versionOptions_; }
@@ -98,6 +102,10 @@ public:
     Q_INVOKABLE void deleteAttachment(const QString& id);
     Q_INVOKABLE bool addDescriptionClipboardImage();
     Q_INVOKABLE bool addDescriptionImage(const QUrl& sourceFile);
+    Q_INVOKABLE bool addQuickDescriptionClipboardImage();
+    Q_INVOKABLE bool addQuickDescriptionImage(const QUrl& sourceFile);
+    Q_INVOKABLE void removeQuickDescriptionImage(const QString& id);
+    Q_INVOKABLE void clearQuickDescriptionImages();
     Q_INVOKABLE void chooseWorkspace(const QUrl& folder);
     Q_INVOKABLE void refreshIssues();
     Q_INVOKABLE void refreshTrash();
@@ -108,6 +116,9 @@ public:
     Q_INVOKABLE bool startSelectedIssueTimer();
     Q_INVOKABLE bool pauseSelectedIssueTimer();
     Q_INVOKABLE bool setSelectedIssueTrackedDuration(int hours, int minutes);
+    Q_INVOKABLE QVariantMap timeDistribution(const QString& startDate,
+                                             const QString& endDate,
+                                             const QString& dimension) const;
     Q_INVOKABLE void checkReminders();
     Q_INVOKABLE bool clipboardHasImage() const;
     Q_INVOKABLE QString clipboardText() const;
@@ -149,7 +160,9 @@ signals:
     void issueGroupMoved(const QString& sourcePath, const QString& destinationPath);
     void selectedIssueChanged();
     void timelineChanged();
+    void selectedTimeSessionsChanged();
     void descriptionAttachmentsChanged();
+    void quickDescriptionImagesChanged();
     void formFieldsChanged();
     void fieldOptionsChanged();
     void workspacePathChanged();
@@ -166,6 +179,7 @@ private:
     void setSelected(const issuetrace::StoredIssue& issue);
     void refreshSelectedIssue();
     void refreshTimeline();
+    void refreshSelectedTimeSessions();
     void refreshDescriptionAttachments();
     void refreshAttention();
     void refreshEditorIssues();
@@ -183,7 +197,9 @@ private:
     QVariantList issueGroups_;
     QVariantMap selectedIssue_;
     QVariantList timeline_;
+    QVariantList selectedTimeSessions_;
     QVariantList descriptionAttachments_;
+    QVariantList quickDescriptionImages_;
     QVariantList formFields_;
     QStringList serviceOptions_;
     QStringList versionOptions_;

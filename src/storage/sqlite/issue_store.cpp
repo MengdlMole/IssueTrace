@@ -2,6 +2,7 @@
 
 #include <sqlite3.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <fstream>
@@ -15,7 +16,7 @@
 namespace issuetrace {
 namespace {
 
-constexpr int kSchemaVersion = 9;
+constexpr int kSchemaVersion = 10;
 
 class Statement final {
 public:
@@ -142,6 +143,19 @@ TimelineEntry readTimelineEntry(sqlite3_stmt* statement) {
         entry.deletedAt = sqlite3_column_int64(statement, 7);
     }
     return entry;
+}
+
+IssueTimeSession readTimeSession(sqlite3_stmt* statement) {
+    IssueTimeSession session;
+    session.id = columnText(statement, 0);
+    session.issueId = columnText(statement, 1);
+    session.startedAt = sqlite3_column_int64(statement, 2);
+    if (sqlite3_column_type(statement, 3) != SQLITE_NULL) {
+        session.endedAt = sqlite3_column_int64(statement, 3);
+    }
+    session.createdAt = sqlite3_column_int64(statement, 4);
+    session.updatedAt = sqlite3_column_int64(statement, 5);
+    return session;
 }
 
 constexpr const char* issueColumns =
@@ -330,6 +344,22 @@ WorkspaceVerification verifyWorkspaceFiles(const std::filesystem::path& root) {
                 database, "SELECT count(*) FROM timeline_entries WHERE deleted_at IS NULL");
             result.attachmentCount = scalarCount(
                 database, "SELECT count(*) FROM attachments WHERE deleted_at IS NULL");
+            if (scalarCount(database,
+                    "SELECT count(*) FROM issues i WHERE i.tracked_milliseconds!=("
+                    "SELECT COALESCE(SUM(s.ended_at-s.started_at),0) "
+                    "FROM issue_time_sessions s WHERE s.issue_id=i.id "
+                    "AND s.ended_at IS NOT NULL)") != 0) {
+                result.errors.push_back("累计处理时间与计时明细不一致");
+            }
+            if (scalarCount(database,
+                    "SELECT count(*) FROM issues i WHERE "
+                    "(i.timer_started_at IS NULL AND EXISTS(SELECT 1 FROM "
+                    "issue_time_sessions s WHERE s.issue_id=i.id AND s.ended_at IS NULL)) "
+                    "OR (i.timer_started_at IS NOT NULL AND NOT EXISTS(SELECT 1 FROM "
+                    "issue_time_sessions s WHERE s.issue_id=i.id AND s.ended_at IS NULL "
+                    "AND s.started_at=i.timer_started_at))") != 0) {
+                result.errors.push_back("运行中计时状态与计时明细不一致");
+            }
 
             Statement attachments(database,
                 "SELECT relative_path,byte_size FROM attachments WHERE deleted_at IS NULL");
@@ -493,6 +523,15 @@ public:
                     "updated_at INTEGER NOT NULL,deleted_at INTEGER);"
                     "CREATE INDEX IF NOT EXISTS timeline_issue_occurred "
                     "ON timeline_entries(issue_id,deleted_at,occurred_at DESC);"
+                    "CREATE TABLE IF NOT EXISTS issue_time_sessions("
+                    "id TEXT PRIMARY KEY,issue_id TEXT NOT NULL REFERENCES issues(id),"
+                    "started_at INTEGER NOT NULL,ended_at INTEGER,"
+                    "created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,"
+                    "CHECK(ended_at IS NULL OR ended_at>=started_at));"
+                    "CREATE INDEX IF NOT EXISTS time_session_issue_started "
+                    "ON issue_time_sessions(issue_id,started_at DESC);"
+                    "CREATE UNIQUE INDEX IF NOT EXISTS one_open_time_session "
+                    "ON issue_time_sessions(issue_id) WHERE ended_at IS NULL;"
                     "CREATE TABLE IF NOT EXISTS attachments("
                     "id TEXT PRIMARY KEY,timeline_entry_id TEXT NOT NULL "
                     "REFERENCES timeline_entries(id),relative_path TEXT NOT NULL UNIQUE,"
@@ -548,7 +587,25 @@ public:
                     // duplicate column preserves every visible value.
                     execute(db_, "ALTER TABLE issues DROP COLUMN reported_at;");
                 }
-                execute(db_, "UPDATE metadata SET value='9' WHERE key='schema_version';");
+                if (!existingVersion || *existingVersion < 10) {
+                    execute(db_,
+                        "INSERT INTO issue_time_sessions("
+                        "id,issue_id,started_at,ended_at,created_at,updated_at) "
+                        "SELECT lower(hex(randomblob(16))),id,"
+                        "COALESCE(timer_started_at,updated_at)-tracked_milliseconds,"
+                        "COALESCE(timer_started_at,updated_at),updated_at,updated_at "
+                        "FROM issues WHERE tracked_milliseconds>0 AND NOT EXISTS("
+                        "SELECT 1 FROM issue_time_sessions s WHERE s.issue_id=issues.id "
+                        "AND s.ended_at IS NOT NULL);"
+                        "INSERT INTO issue_time_sessions("
+                        "id,issue_id,started_at,ended_at,created_at,updated_at) "
+                        "SELECT lower(hex(randomblob(16))),id,timer_started_at,NULL,"
+                        "timer_started_at,timer_started_at FROM issues "
+                        "WHERE timer_started_at IS NOT NULL AND NOT EXISTS("
+                        "SELECT 1 FROM issue_time_sessions s WHERE s.issue_id=issues.id "
+                        "AND s.ended_at IS NULL);");
+                }
+                execute(db_, "UPDATE metadata SET value='10' WHERE key='schema_version';");
                 execute(db_, "COMMIT");
             } catch (...) {
                 execute(db_, "ROLLBACK");
@@ -891,46 +948,204 @@ void IssueStore::setIssueTrackedMilliseconds(
     if (trackedMilliseconds < 0) {
         throw std::invalid_argument("累计处理时间不能为负数");
     }
-    Statement statement(
-        impl_->db_,
-        "UPDATE issues SET tracked_milliseconds=? WHERE id=? AND deleted_at IS NULL "
-        "AND timer_started_at IS NULL");
-    sqlite3_bind_int64(statement.get(), 1, trackedMilliseconds);
-    bindText(statement.get(), 2, id);
-    if (sqlite3_step(statement.get()) != SQLITE_DONE) {
-        throw std::runtime_error(sqlite3_errmsg(impl_->db_));
+    const auto issue = findIssue(id);
+    if (!issue) throw std::runtime_error("Issue does not exist");
+    if (issue->timerStartedAt) {
+        throw std::runtime_error("请先暂停计时再修改累计处理时间");
     }
-    if (sqlite3_changes(impl_->db_) != 1) {
-        const auto issue = findIssue(id);
-        if (!issue) throw std::runtime_error("Issue does not exist");
-        if (issue->timerStartedAt) {
-            throw std::runtime_error("请先暂停计时再修改累计处理时间");
+    const auto delta = trackedMilliseconds - issue->trackedMilliseconds;
+    if (delta == 0) return;
+
+    execute(impl_->db_, "BEGIN IMMEDIATE");
+    try {
+        if (delta > 0) {
+            Statement latest(impl_->db_,
+                "SELECT id,started_at,ended_at FROM issue_time_sessions "
+                "WHERE issue_id=? AND ended_at IS NOT NULL "
+                "ORDER BY ended_at DESC,created_at DESC LIMIT 1");
+            bindText(latest.get(), 1, id);
+            if (sqlite3_step(latest.get()) == SQLITE_ROW) {
+                const auto sessionId = columnText(latest.get(), 0);
+                const auto endedAt = sqlite3_column_int64(latest.get(), 2);
+                if (endedAt + delta > nowMilliseconds()) {
+                    throw std::runtime_error(
+                        "增加后的最后暂停时间不能晚于当前时间，请稍后修正或新增计时");
+                }
+                Statement extend(impl_->db_,
+                    "UPDATE issue_time_sessions SET ended_at=?,updated_at=? WHERE id=?");
+                sqlite3_bind_int64(extend.get(), 1, endedAt + delta);
+                sqlite3_bind_int64(extend.get(), 2, nowMilliseconds());
+                bindText(extend.get(), 3, sessionId);
+                if (sqlite3_step(extend.get()) != SQLITE_DONE) {
+                    throw std::runtime_error(sqlite3_errmsg(impl_->db_));
+                }
+            } else {
+                const auto endedAt = nowMilliseconds();
+                Statement create(impl_->db_,
+                    "INSERT INTO issue_time_sessions("
+                    "id,issue_id,started_at,ended_at,created_at,updated_at) "
+                    "VALUES(?,?,?,?,?,?)");
+                bindText(create.get(), 1, createUuid());
+                bindText(create.get(), 2, id);
+                sqlite3_bind_int64(create.get(), 3, endedAt - delta);
+                sqlite3_bind_int64(create.get(), 4, endedAt);
+                sqlite3_bind_int64(create.get(), 5, endedAt);
+                sqlite3_bind_int64(create.get(), 6, endedAt);
+                if (sqlite3_step(create.get()) != SQLITE_DONE) {
+                    throw std::runtime_error(sqlite3_errmsg(impl_->db_));
+                }
+            }
+        } else {
+            auto remaining = -delta;
+            Statement sessions(impl_->db_,
+                "SELECT id,started_at,ended_at FROM issue_time_sessions "
+                "WHERE issue_id=? AND ended_at IS NOT NULL "
+                "ORDER BY ended_at DESC,created_at DESC");
+            bindText(sessions.get(), 1, id);
+            struct Shrink { std::string id; std::int64_t end; };
+            std::vector<Shrink> changes;
+            while (remaining > 0 && sqlite3_step(sessions.get()) == SQLITE_ROW) {
+                const auto startedAt = sqlite3_column_int64(sessions.get(), 1);
+                const auto endedAt = sqlite3_column_int64(sessions.get(), 2);
+                const auto shrink = std::min(remaining, endedAt - startedAt);
+                changes.push_back({columnText(sessions.get(), 0), endedAt - shrink});
+                remaining -= shrink;
+            }
+            if (remaining != 0) {
+                throw std::runtime_error("计时明细与累计时间不一致，无法安全修正");
+            }
+            for (const auto& change : changes) {
+                Statement shrink(impl_->db_,
+                    "UPDATE issue_time_sessions SET ended_at=?,updated_at=? WHERE id=?");
+                sqlite3_bind_int64(shrink.get(), 1, change.end);
+                sqlite3_bind_int64(shrink.get(), 2, nowMilliseconds());
+                bindText(shrink.get(), 3, change.id);
+                if (sqlite3_step(shrink.get()) != SQLITE_DONE) {
+                    throw std::runtime_error(sqlite3_errmsg(impl_->db_));
+                }
+            }
         }
-        throw std::runtime_error("累计处理时间保存失败");
+        Statement verify(impl_->db_,
+            "SELECT COALESCE(SUM(ended_at-started_at),0) FROM issue_time_sessions "
+            "WHERE issue_id=? AND ended_at IS NOT NULL");
+        bindText(verify.get(), 1, id);
+        if (sqlite3_step(verify.get()) != SQLITE_ROW ||
+            sqlite3_column_int64(verify.get(), 0) != trackedMilliseconds) {
+            throw std::runtime_error("计时明细合计校验失败");
+        }
+        Statement update(impl_->db_,
+            "UPDATE issues SET tracked_milliseconds=? WHERE id=? AND deleted_at IS NULL "
+            "AND timer_started_at IS NULL");
+        sqlite3_bind_int64(update.get(), 1, trackedMilliseconds);
+        bindText(update.get(), 2, id);
+        if (sqlite3_step(update.get()) != SQLITE_DONE || sqlite3_changes(impl_->db_) != 1) {
+            throw std::runtime_error("累计处理时间保存失败");
+        }
+        execute(impl_->db_, "COMMIT");
+    } catch (...) {
+        execute(impl_->db_, "ROLLBACK");
+        throw;
     }
 }
 
 void IssueStore::startIssueTimer(const std::string& id) {
-    Statement statement(impl_->db_,
-        "UPDATE issues SET timer_started_at=? WHERE id=? AND deleted_at IS NULL "
-        "AND timer_started_at IS NULL");
-    sqlite3_bind_int64(statement.get(), 1, nowMilliseconds());
-    bindText(statement.get(), 2, id);
-    if (sqlite3_step(statement.get()) != SQLITE_DONE) {
-        throw std::runtime_error(sqlite3_errmsg(impl_->db_));
+    const auto startedAt = nowMilliseconds();
+    execute(impl_->db_, "BEGIN IMMEDIATE");
+    try {
+        Statement update(impl_->db_,
+            "UPDATE issues SET timer_started_at=? WHERE id=? AND deleted_at IS NULL "
+            "AND timer_started_at IS NULL");
+        sqlite3_bind_int64(update.get(), 1, startedAt);
+        bindText(update.get(), 2, id);
+        if (sqlite3_step(update.get()) != SQLITE_DONE || sqlite3_changes(impl_->db_) != 1) {
+            throw std::runtime_error("事件不存在或计时已经开始");
+        }
+        Statement insert(impl_->db_,
+            "INSERT INTO issue_time_sessions("
+            "id,issue_id,started_at,ended_at,created_at,updated_at) "
+            "VALUES(?,?,?,NULL,?,?)");
+        bindText(insert.get(), 1, createUuid());
+        bindText(insert.get(), 2, id);
+        sqlite3_bind_int64(insert.get(), 3, startedAt);
+        sqlite3_bind_int64(insert.get(), 4, startedAt);
+        sqlite3_bind_int64(insert.get(), 5, startedAt);
+        if (sqlite3_step(insert.get()) != SQLITE_DONE) {
+            throw std::runtime_error(sqlite3_errmsg(impl_->db_));
+        }
+        execute(impl_->db_, "COMMIT");
+    } catch (...) {
+        execute(impl_->db_, "ROLLBACK");
+        throw;
     }
 }
 
 void IssueStore::pauseIssueTimer(const std::string& id) {
     const auto now = nowMilliseconds();
-    Statement statement(impl_->db_,
-        "UPDATE issues SET tracked_milliseconds=tracked_milliseconds+MAX(0,?-timer_started_at),"
-        "timer_started_at=NULL WHERE id=? AND deleted_at IS NULL AND timer_started_at IS NOT NULL");
-    sqlite3_bind_int64(statement.get(), 1, now);
-    bindText(statement.get(), 2, id);
-    if (sqlite3_step(statement.get()) != SQLITE_DONE) {
-        throw std::runtime_error(sqlite3_errmsg(impl_->db_));
+    execute(impl_->db_, "BEGIN IMMEDIATE");
+    try {
+        Statement open(impl_->db_,
+            "SELECT id,started_at FROM issue_time_sessions "
+            "WHERE issue_id=? AND ended_at IS NULL");
+        bindText(open.get(), 1, id);
+        if (sqlite3_step(open.get()) != SQLITE_ROW) {
+            throw std::runtime_error("事件当前没有运行中的计时");
+        }
+        const auto sessionId = columnText(open.get(), 0);
+        const auto startedAt = sqlite3_column_int64(open.get(), 1);
+        Statement close(impl_->db_,
+            "UPDATE issue_time_sessions SET ended_at=?,updated_at=? WHERE id=?");
+        sqlite3_bind_int64(close.get(), 1, now);
+        sqlite3_bind_int64(close.get(), 2, now);
+        bindText(close.get(), 3, sessionId);
+        if (sqlite3_step(close.get()) != SQLITE_DONE) {
+            throw std::runtime_error(sqlite3_errmsg(impl_->db_));
+        }
+        Statement update(impl_->db_,
+            "UPDATE issues SET tracked_milliseconds=tracked_milliseconds+MAX(0,?-timer_started_at),"
+            "timer_started_at=NULL WHERE id=? AND deleted_at IS NULL AND timer_started_at IS NOT NULL");
+        sqlite3_bind_int64(update.get(), 1, now);
+        bindText(update.get(), 2, id);
+        if (sqlite3_step(update.get()) != SQLITE_DONE || sqlite3_changes(impl_->db_) != 1) {
+            throw std::runtime_error("暂停计时失败");
+        }
+        if (now < startedAt) throw std::runtime_error("计时开始时间无效");
+        execute(impl_->db_, "COMMIT");
+    } catch (...) {
+        execute(impl_->db_, "ROLLBACK");
+        throw;
     }
+}
+
+std::vector<IssueTimeSession> IssueStore::listIssueTimeSessions(
+    const std::string& issueId) const {
+    Statement statement(impl_->db_,
+        "SELECT id,issue_id,started_at,ended_at,created_at,updated_at "
+        "FROM issue_time_sessions WHERE issue_id=? "
+        "ORDER BY started_at DESC,created_at DESC");
+    bindText(statement.get(), 1, issueId);
+    std::vector<IssueTimeSession> result;
+    while (sqlite3_step(statement.get()) == SQLITE_ROW) {
+        result.push_back(readTimeSession(statement.get()));
+    }
+    return result;
+}
+
+std::vector<IssueTimeSession> IssueStore::listTimeSessions(
+    const std::int64_t rangeStart, const std::int64_t rangeEnd) const {
+    if (rangeEnd <= rangeStart) throw std::invalid_argument("统计时间范围无效");
+    Statement statement(impl_->db_,
+        "SELECT s.id,s.issue_id,s.started_at,s.ended_at,s.created_at,s.updated_at "
+        "FROM issue_time_sessions s JOIN issues i ON i.id=s.issue_id "
+        "WHERE i.deleted_at IS NULL AND s.started_at<? "
+        "AND COALESCE(s.ended_at,?)>? ORDER BY s.started_at");
+    sqlite3_bind_int64(statement.get(), 1, rangeEnd);
+    sqlite3_bind_int64(statement.get(), 2, nowMilliseconds());
+    sqlite3_bind_int64(statement.get(), 3, rangeStart);
+    std::vector<IssueTimeSession> result;
+    while (sqlite3_step(statement.get()) == SQLITE_ROW) {
+        result.push_back(readTimeSession(statement.get()));
+    }
+    return result;
 }
 
 namespace {
@@ -968,13 +1183,22 @@ std::vector<std::string> IssueStore::distinctGroups() const {
 void IssueStore::softDeleteIssue(const std::string& id) {
     execute(impl_->db_, "BEGIN IMMEDIATE");
     try {
+    const auto now = nowMilliseconds();
+    Statement closeSession(impl_->db_,
+        "UPDATE issue_time_sessions SET ended_at=?,updated_at=? "
+        "WHERE issue_id=? AND ended_at IS NULL");
+    sqlite3_bind_int64(closeSession.get(), 1, now);
+    sqlite3_bind_int64(closeSession.get(), 2, now);
+    bindText(closeSession.get(), 3, id);
+    if (sqlite3_step(closeSession.get()) != SQLITE_DONE) {
+        throw std::runtime_error(sqlite3_errmsg(impl_->db_));
+    }
     Statement statement(impl_->db_,
                         "UPDATE issues SET deleted_at=?,updated_at=?,"
                         "tracked_milliseconds=tracked_milliseconds+CASE "
                         "WHEN timer_started_at IS NULL THEN 0 ELSE MAX(0,?-timer_started_at) END,"
                         "timer_started_at=NULL "
                         "WHERE id=? AND deleted_at IS NULL");
-    const auto now = nowMilliseconds();
     sqlite3_bind_int64(statement.get(), 1, now);
     sqlite3_bind_int64(statement.get(), 2, now);
     sqlite3_bind_int64(statement.get(), 3, now);
@@ -1087,6 +1311,12 @@ void IssueStore::permanentlyDeleteIssue(const std::string& id) {
             "DELETE FROM timeline_entries WHERE issue_id=?");
         bindText(removeTimeline.get(), 1, id);
         if (sqlite3_step(removeTimeline.get()) != SQLITE_DONE) {
+            throw std::runtime_error(sqlite3_errmsg(impl_->db_));
+        }
+        Statement removeTimeSessions(impl_->db_,
+            "DELETE FROM issue_time_sessions WHERE issue_id=?");
+        bindText(removeTimeSessions.get(), 1, id);
+        if (sqlite3_step(removeTimeSessions.get()) != SQLITE_DONE) {
             throw std::runtime_error(sqlite3_errmsg(impl_->db_));
         }
         Statement removeIssue(impl_->db_,
