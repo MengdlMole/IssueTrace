@@ -119,6 +119,24 @@ bool localPathIsWithin(QString candidate, QString parent) {
         parent + QDir::separator());
 }
 
+qint64 parseLocalTimestamp(const QString& value, const char* fieldName) {
+    const auto text = value.trimmed();
+    const auto format = QStringLiteral("yyyy-MM-dd HH:mm:ss");
+    const auto parsed = QDateTime::fromString(text, format);
+    if (!parsed.isValid() || parsed.toString(format) != text) {
+        throw std::runtime_error(
+            (QString::fromUtf8(fieldName) + QStringLiteral("格式应为 yyyy-MM-dd HH:mm:ss"))
+                .toUtf8().constData());
+    }
+    const QDateTime local(parsed.date(), parsed.time(), QTimeZone::systemTimeZone());
+    if (!local.isValid()) {
+        throw std::runtime_error(
+            (QString::fromUtf8(fieldName) + QStringLiteral("在本机时区中不存在"))
+                .toUtf8().constData());
+    }
+    return local.toMSecsSinceEpoch();
+}
+
 }  // namespace
 
 AppController::AppController(QObject* parent) : QObject(parent) {
@@ -1285,6 +1303,65 @@ bool AppController::setSelectedIssueTrackedDuration(const int hours,
         return true;
     } catch (const std::exception& error) {
         setStatus(QStringLiteral("修改计时数据失败：") + QString::fromUtf8(error.what()));
+        return false;
+    }
+}
+
+bool AppController::addSelectedIssueTimeSession(const QString& startedAt,
+                                                const QString& endedAt) {
+    try {
+        if (!store_ || selectedIssue_.isEmpty()) {
+            throw std::runtime_error("请先选择一个事件");
+        }
+        const auto start = parseLocalTimestamp(startedAt, "开始时间");
+        const auto end = parseLocalTimestamp(endedAt, "暂停时间");
+        static_cast<void>(store_->createIssueTimeSession(
+            toUtf8(selectedIssue_, "id"), start, end));
+        refreshSelectedIssue();
+        refreshIssues();
+        setStatus(QStringLiteral("计时段已新增，累计处理时间已同步"));
+        return true;
+    } catch (const std::exception& error) {
+        setStatus(QStringLiteral("新增计时段失败：") + QString::fromUtf8(error.what()));
+        return false;
+    }
+}
+
+bool AppController::saveSelectedIssueTimeSession(const QString& sessionId,
+                                                 const QString& startedAt,
+                                                 const QString& endedAt) {
+    try {
+        if (!store_ || selectedIssue_.isEmpty() || sessionId.trimmed().isEmpty()) {
+            throw std::runtime_error("请选择要修改的计时段");
+        }
+        const auto start = parseLocalTimestamp(startedAt, "开始时间");
+        const auto end = parseLocalTimestamp(endedAt, "暂停时间");
+        store_->updateIssueTimeSession(
+            sessionId.toUtf8().toStdString(), start, end);
+        refreshSelectedIssue();
+        refreshIssues();
+        setStatus(start == end
+            ? QStringLiteral("零时长计时段已删除，累计处理时间已同步")
+            : QStringLiteral("计时段已保存，累计处理时间已同步"));
+        return true;
+    } catch (const std::exception& error) {
+        setStatus(QStringLiteral("保存计时段失败：") + QString::fromUtf8(error.what()));
+        return false;
+    }
+}
+
+bool AppController::deleteSelectedIssueTimeSession(const QString& sessionId) {
+    try {
+        if (!store_ || selectedIssue_.isEmpty() || sessionId.trimmed().isEmpty()) {
+            throw std::runtime_error("请选择要删除的计时段");
+        }
+        store_->deleteIssueTimeSession(sessionId.toUtf8().toStdString());
+        refreshSelectedIssue();
+        refreshIssues();
+        setStatus(QStringLiteral("计时段已删除，累计处理时间已同步"));
+        return true;
+    } catch (const std::exception& error) {
+        setStatus(QStringLiteral("删除计时段失败：") + QString::fromUtf8(error.what()));
         return false;
     }
 }

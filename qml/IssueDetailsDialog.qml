@@ -10,7 +10,6 @@ Dialog {
     property var draftIssue: ({})
     property bool dirty: false
     property bool saving: false
-    property double clockNow: Date.now()
     readonly property int fieldLabelHeight: 22
     readonly property int fieldControlHeight: 40
 
@@ -20,12 +19,15 @@ Dialog {
         draftIssue = updated
         dirty = true
     }
-    function reloadTrackedDuration() {
-        draftIssue = Object.assign({}, controller.selectedIssue)
+    function syncTrackedDurationInputs() {
         const totalMinutes = Math.floor(Number(
             controller.selectedIssue.trackedMilliseconds || 0) / 60000)
         trackedHours.value = Math.floor(totalMinutes / 60)
         trackedMinutes.value = totalMinutes % 60
+    }
+    function reloadTrackedDuration() {
+        draftIssue = Object.assign({}, controller.selectedIssue)
+        syncTrackedDurationInputs()
     }
     function reload() {
         reloadTrackedDuration()
@@ -38,14 +40,6 @@ Dialog {
                 result.push(controller.timeline[i])
         }
         return result
-    }
-    function durationText(milliseconds) {
-        const seconds = Math.max(0, Math.floor(Number(milliseconds || 0) / 1000))
-        const hours = Math.floor(seconds / 3600)
-        const minutes = Math.floor((seconds % 3600) / 60)
-        const remaining = seconds % 60
-        return (hours > 0 ? hours + " 小时 " : "")
-            + minutes + " 分 " + remaining + " 秒"
     }
     function save() {
         if (!dirty || controller.selectedIssue.id === undefined) return true
@@ -73,13 +67,6 @@ Dialog {
     height: Math.min(parent.height - 48, 720)
     closePolicy: Popup.NoAutoClose
     onOpened: reload()
-
-    Timer {
-        interval: 1000
-        running: root.opened
-        repeat: true
-        onTriggered: root.clockNow = Date.now()
-    }
 
     Shortcut {
         sequences: [StandardKey.Cancel]
@@ -388,41 +375,23 @@ Dialog {
                 color: root.controller.selectedIssue.timerRunning ? palette.accent : palette.mid
                 wrapMode: Text.Wrap
             }
-            Label {
-                text: "计时明细"
-                font.bold: true
-                visible: root.controller.selectedTimeSessions.length > 0
-            }
-            ListView {
-                id: timeSessionList
-                objectName: "issueTimeSessionList"
+            RowLayout {
                 Layout.fillWidth: true
-                Layout.preferredHeight: Math.min(contentHeight, 170)
-                Layout.minimumHeight: visible ? Math.min(contentHeight, 52) : 0
-                visible: root.controller.selectedTimeSessions.length > 0
-                clip: true
-                spacing: 5
-                model: root.controller.selectedTimeSessions
-                delegate: Frame {
-                    required property var modelData
-                    width: timeSessionList.width
-                    height: 48
-                    RowLayout {
-                        anchors.fill: parent
-                        Label {
-                            Layout.fillWidth: true
-                            text: modelData.startedAt + "  →  " + modelData.endedAt
-                            elide: Text.ElideRight
-                        }
-                        Label {
-                            text: root.durationText(modelData.running
-                                ? Math.max(0, root.clockNow - Number(modelData.startedAtMs))
-                                : modelData.durationMilliseconds)
-                            color: modelData.running ? palette.accent : palette.mid
-                            font.bold: modelData.running
-                        }
-                    }
+                Button {
+                    objectName: "openTimeSessionsButton"
+                    text: "计时明细…"
+                    onClicked: timeSessionsDialog.open()
                 }
+                Label {
+                    text: root.controller.selectedTimeSessions.length + " 个计时段"
+                    color: palette.mid
+                }
+                Label {
+                    visible: root.controller.selectedIssue.timerRunning
+                    text: "当前计时段正在运行"
+                    color: palette.accent
+                }
+                Item { Layout.fillWidth: true }
             }
         }
     }
@@ -433,6 +402,12 @@ Dialog {
         fileMode: FileDialog.OpenFile
         nameFilters: ["图片 (*.png *.jpg *.jpeg *.gif *.webp *.bmp)"]
         onAccepted: root.controller.addDescriptionImage(selectedFile)
+    }
+
+    TimeSessionsDialog {
+        id: timeSessionsDialog
+        controller: root.controller
+        onClosed: root.syncTrackedDurationInputs()
     }
 
     Connections {

@@ -17,7 +17,9 @@
 #include <QPainter>
 #include <qqml.h>
 
+#include <algorithm>
 #include <cmath>
+#include <limits>
 #include <memory>
 
 int main(int argc, char* argv[]) {
@@ -249,6 +251,51 @@ int main(int argc, char* argv[]) {
                 const auto accumulatedFromEditedBase = controller.selectedIssue()
                     .value(QStringLiteral("trackedMilliseconds")).toLongLong() >
                     8'100'000;
+                qint64 earliestStart = std::numeric_limits<qint64>::max();
+                for (const auto& value : controller.selectedTimeSessions()) {
+                    earliestStart = std::min(
+                        earliestStart,
+                        value.toMap().value(QStringLiteral("startedAtMs")).toLongLong());
+                }
+                const auto manualEndMs = (earliestStart / 1000) * 1000 - 60'000;
+                const auto manualStartMs = manualEndMs - 60'000;
+                const auto timestamp = [](const qint64 value) {
+                    return QDateTime::fromMSecsSinceEpoch(value).toString(
+                        QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+                };
+                const auto manualStart = timestamp(manualStartMs);
+                const auto manualEnd = timestamp(manualEndMs);
+                const auto manualAdded = controller.addSelectedIssueTimeSession(
+                    manualStart, manualEnd);
+                QString manualSessionId;
+                for (const auto& value : controller.selectedTimeSessions()) {
+                    const auto item = value.toMap();
+                    if (item.value(QStringLiteral("startedAt")).toString() == manualStart) {
+                        manualSessionId = item.value(QStringLiteral("id")).toString();
+                        break;
+                    }
+                }
+                const auto manualEdited = !manualSessionId.isEmpty() &&
+                    controller.saveSelectedIssueTimeSession(
+                        manualSessionId, timestamp(manualStartMs - 60'000), manualEnd);
+                const auto zeroDeleted = manualEdited &&
+                    controller.saveSelectedIssueTimeSession(
+                        manualSessionId, manualStart, manualStart);
+                const auto manualAddedAgain = controller.addSelectedIssueTimeSession(
+                    manualStart, manualEnd);
+                QString disposableSessionId;
+                for (const auto& value : controller.selectedTimeSessions()) {
+                    const auto item = value.toMap();
+                    if (item.value(QStringLiteral("startedAt")).toString() == manualStart) {
+                        disposableSessionId = item.value(QStringLiteral("id")).toString();
+                        break;
+                    }
+                }
+                const auto manuallyDeleted = manualAddedAgain &&
+                    !disposableSessionId.isEmpty() &&
+                    controller.deleteSelectedIssueTimeSession(disposableSessionId);
+                const auto manualCrudValid = manualAdded && manualEdited && zeroDeleted &&
+                    manuallyDeleted && controller.selectedTimeSessions().size() == 2;
                 qint64 sessionTotal = 0;
                 for (const auto& value : controller.selectedTimeSessions()) {
                     sessionTotal += value.toMap()
@@ -280,7 +327,7 @@ int main(int argc, char* argv[]) {
                 QTimer::singleShot(150, &app,
                     [&app, window, saved, exactDuration, started,
                      runningEditRejected, paused, accumulatedFromEditedBase,
-                     sessionsMatchTotal, distributionsValid, opened] {
+                     manualCrudValid, sessionsMatchTotal, distributionsValid, opened] {
                 const auto* heading = window->findChild<QObject*>(
                     QStringLiteral("managementEventHeading"));
                 const auto* hours = window->findChild<QObject*>(
@@ -289,8 +336,18 @@ int main(int argc, char* argv[]) {
                     QStringLiteral("trackedMinutesEditor"));
                 const auto* saveButton = window->findChild<QObject*>(
                     QStringLiteral("saveTrackedDurationButton"));
+                auto* timeSessionsButton = window->findChild<QObject*>(
+                    QStringLiteral("openTimeSessionsButton"));
+                auto* timeSessionsDialog = window->findChild<QObject*>(
+                    QStringLiteral("timeSessionsDialog"));
+                const auto timeSessionsOpened = timeSessionsButton && timeSessionsDialog &&
+                    QMetaObject::invokeMethod(timeSessionsButton, "clicked") &&
+                    timeSessionsDialog->property("visible").toBool();
                 const auto* sessionList = window->findChild<QObject*>(
-                    QStringLiteral("issueTimeSessionList"));
+                    QStringLiteral("editableTimeSessionList"));
+                const auto* addSessionButton = window->findChild<QObject*>(
+                    QStringLiteral("addTimeSessionButton"));
+                if (timeSessionsDialog) QMetaObject::invokeMethod(timeSessionsDialog, "close");
                 auto* dashboardButton = window->findChild<QObject*>(
                     QStringLiteral("openTimeDashboardButton"));
                 auto* dashboard = window->findChild<QObject*>(
@@ -300,8 +357,9 @@ int main(int argc, char* argv[]) {
                     dashboard->property("visible").toBool();
                 const auto valid = saved && exactDuration && started &&
                     runningEditRejected && paused && accumulatedFromEditedBase &&
-                    sessionsMatchTotal && distributionsValid && opened &&
-                    heading && hours && minutes && saveButton && sessionList &&
+                    manualCrudValid && sessionsMatchTotal && distributionsValid && opened &&
+                    heading && hours && minutes && saveButton && timeSessionsOpened &&
+                    sessionList && addSessionButton &&
                     dashboardOpened &&
                     heading->property("text").toString() == QStringLiteral("事件") &&
                     hours->property("value").toInt() == 2 &&
@@ -315,6 +373,7 @@ int main(int argc, char* argv[]) {
                         << ", runningRejected=" << runningEditRejected
                         << ", paused=" << paused
                         << ", accumulated=" << accumulatedFromEditedBase
+                        << ", manualCrudValid=" << manualCrudValid
                         << ", sessionsMatchTotal=" << sessionsMatchTotal
                         << ", distributionsValid=" << distributionsValid
                         << ", opened=" << opened
@@ -324,6 +383,7 @@ int main(int argc, char* argv[]) {
                         << (minutes ? minutes->property("value").toInt() : -1)
                         << ", button=" << (saveButton != nullptr)
                         << ", sessionList=" << (sessionList != nullptr)
+                        << ", timeSessionsOpened=" << timeSessionsOpened
                         << ", dashboardOpened=" << dashboardOpened << '\n';
                     app.exit(8);
                     return;

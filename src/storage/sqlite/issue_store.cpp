@@ -173,6 +173,47 @@ void bindText(sqlite3_stmt* statement, const int index,
     }
 }
 
+void ensureClosedTimeRange(const std::int64_t startedAt,
+                           const std::int64_t endedAt,
+                           const bool allowZero) {
+    if (startedAt <= 0 || endedAt < startedAt || (!allowZero && endedAt == startedAt)) {
+        throw std::invalid_argument("计时段的暂停时间必须晚于开始时间");
+    }
+    if (endedAt > nowMilliseconds()) {
+        throw std::invalid_argument("计时段不能晚于当前时间");
+    }
+}
+
+void ensureTimeRangeDoesNotOverlap(sqlite3* db, const std::string& issueId,
+                                   const std::string& excludedSessionId,
+                                   const std::int64_t startedAt,
+                                   const std::int64_t endedAt) {
+    Statement overlap(db,
+        "SELECT 1 FROM issue_time_sessions WHERE issue_id=? AND id<>? "
+        "AND started_at<? AND COALESCE(ended_at,?)>? LIMIT 1");
+    bindText(overlap.get(), 1, issueId);
+    bindText(overlap.get(), 2, excludedSessionId);
+    sqlite3_bind_int64(overlap.get(), 3, endedAt);
+    sqlite3_bind_int64(overlap.get(), 4, nowMilliseconds());
+    sqlite3_bind_int64(overlap.get(), 5, startedAt);
+    if (sqlite3_step(overlap.get()) == SQLITE_ROW) {
+        throw std::invalid_argument("计时段不能与同一事件的其他计时段重叠");
+    }
+}
+
+void refreshTrackedMilliseconds(sqlite3* db, const std::string& issueId) {
+    Statement update(db,
+        "UPDATE issues SET tracked_milliseconds=(SELECT COALESCE("
+        "SUM(ended_at-started_at),0) FROM issue_time_sessions "
+        "WHERE issue_id=? AND ended_at IS NOT NULL) "
+        "WHERE id=? AND deleted_at IS NULL AND timer_started_at IS NULL");
+    bindText(update.get(), 1, issueId);
+    bindText(update.get(), 2, issueId);
+    if (sqlite3_step(update.get()) != SQLITE_DONE || sqlite3_changes(db) != 1) {
+        throw std::runtime_error("事件不存在或计时仍在运行");
+    }
+}
+
 void refreshSearchDocument(sqlite3* db, const std::string& issueId) {
     Statement remove(db, "DELETE FROM issue_search WHERE issue_id=?");
     bindText(remove.get(), 1, issueId);
@@ -605,6 +646,12 @@ public:
                         "SELECT 1 FROM issue_time_sessions s WHERE s.issue_id=issues.id "
                         "AND s.ended_at IS NULL);");
                 }
+                execute(db_,
+                    "DELETE FROM issue_time_sessions "
+                    "WHERE ended_at IS NOT NULL AND ended_at=started_at;"
+                    "UPDATE issues SET tracked_milliseconds=(SELECT COALESCE("
+                    "SUM(s.ended_at-s.started_at),0) FROM issue_time_sessions s "
+                    "WHERE s.issue_id=issues.id AND s.ended_at IS NOT NULL);");
                 execute(db_, "UPDATE metadata SET value='10' WHERE key='schema_version';");
                 execute(db_, "COMMIT");
             } catch (...) {
@@ -997,31 +1044,48 @@ void IssueStore::setIssueTrackedMilliseconds(
             }
         } else {
             auto remaining = -delta;
-            Statement sessions(impl_->db_,
-                "SELECT id,started_at,ended_at FROM issue_time_sessions "
-                "WHERE issue_id=? AND ended_at IS NOT NULL "
-                "ORDER BY ended_at DESC,created_at DESC");
-            bindText(sessions.get(), 1, id);
-            struct Shrink { std::string id; std::int64_t end; };
+            struct Shrink {
+                std::string id;
+                std::int64_t start;
+                std::int64_t end;
+            };
             std::vector<Shrink> changes;
-            while (remaining > 0 && sqlite3_step(sessions.get()) == SQLITE_ROW) {
-                const auto startedAt = sqlite3_column_int64(sessions.get(), 1);
-                const auto endedAt = sqlite3_column_int64(sessions.get(), 2);
-                const auto shrink = std::min(remaining, endedAt - startedAt);
-                changes.push_back({columnText(sessions.get(), 0), endedAt - shrink});
-                remaining -= shrink;
+            {
+                Statement sessions(impl_->db_,
+                    "SELECT id,started_at,ended_at FROM issue_time_sessions "
+                    "WHERE issue_id=? AND ended_at IS NOT NULL "
+                    "ORDER BY ended_at DESC,created_at DESC");
+                bindText(sessions.get(), 1, id);
+                while (remaining > 0 &&
+                       sqlite3_step(sessions.get()) == SQLITE_ROW) {
+                    const auto startedAt = sqlite3_column_int64(sessions.get(), 1);
+                    const auto endedAt = sqlite3_column_int64(sessions.get(), 2);
+                    const auto shrink = std::min(remaining, endedAt - startedAt);
+                    changes.push_back({columnText(sessions.get(), 0), startedAt,
+                                       endedAt - shrink});
+                    remaining -= shrink;
+                }
             }
             if (remaining != 0) {
                 throw std::runtime_error("计时明细与累计时间不一致，无法安全修正");
             }
             for (const auto& change : changes) {
-                Statement shrink(impl_->db_,
-                    "UPDATE issue_time_sessions SET ended_at=?,updated_at=? WHERE id=?");
-                sqlite3_bind_int64(shrink.get(), 1, change.end);
-                sqlite3_bind_int64(shrink.get(), 2, nowMilliseconds());
-                bindText(shrink.get(), 3, change.id);
-                if (sqlite3_step(shrink.get()) != SQLITE_DONE) {
-                    throw std::runtime_error(sqlite3_errmsg(impl_->db_));
+                if (change.end == change.start) {
+                    Statement remove(impl_->db_,
+                        "DELETE FROM issue_time_sessions WHERE id=?");
+                    bindText(remove.get(), 1, change.id);
+                    if (sqlite3_step(remove.get()) != SQLITE_DONE) {
+                        throw std::runtime_error(sqlite3_errmsg(impl_->db_));
+                    }
+                } else {
+                    Statement shrink(impl_->db_,
+                        "UPDATE issue_time_sessions SET ended_at=?,updated_at=? WHERE id=?");
+                    sqlite3_bind_int64(shrink.get(), 1, change.end);
+                    sqlite3_bind_int64(shrink.get(), 2, nowMilliseconds());
+                    bindText(shrink.get(), 3, change.id);
+                    if (sqlite3_step(shrink.get()) != SQLITE_DONE) {
+                        throw std::runtime_error(sqlite3_errmsg(impl_->db_));
+                    }
                 }
             }
         }
@@ -1109,6 +1173,134 @@ void IssueStore::pauseIssueTimer(const std::string& id) {
             throw std::runtime_error("暂停计时失败");
         }
         if (now < startedAt) throw std::runtime_error("计时开始时间无效");
+        execute(impl_->db_, "COMMIT");
+    } catch (...) {
+        execute(impl_->db_, "ROLLBACK");
+        throw;
+    }
+}
+
+IssueTimeSession IssueStore::createIssueTimeSession(
+    const std::string& issueId, const std::int64_t startedAt,
+    const std::int64_t endedAt) {
+    ensureClosedTimeRange(startedAt, endedAt, false);
+    const auto now = nowMilliseconds();
+    const auto sessionId = createUuid();
+    execute(impl_->db_, "BEGIN IMMEDIATE");
+    try {
+        const auto issue = findIssue(issueId);
+        if (!issue) throw std::runtime_error("事件不存在");
+        if (issue->timerStartedAt) {
+            throw std::runtime_error("请先暂停计时再新增计时段");
+        }
+        ensureTimeRangeDoesNotOverlap(impl_->db_, issueId, {}, startedAt, endedAt);
+        Statement insert(impl_->db_,
+            "INSERT INTO issue_time_sessions("
+            "id,issue_id,started_at,ended_at,created_at,updated_at) "
+            "VALUES(?,?,?,?,?,?)");
+        bindText(insert.get(), 1, sessionId);
+        bindText(insert.get(), 2, issueId);
+        sqlite3_bind_int64(insert.get(), 3, startedAt);
+        sqlite3_bind_int64(insert.get(), 4, endedAt);
+        sqlite3_bind_int64(insert.get(), 5, now);
+        sqlite3_bind_int64(insert.get(), 6, now);
+        if (sqlite3_step(insert.get()) != SQLITE_DONE) {
+            throw std::runtime_error(sqlite3_errmsg(impl_->db_));
+        }
+        refreshTrackedMilliseconds(impl_->db_, issueId);
+        execute(impl_->db_, "COMMIT");
+    } catch (...) {
+        execute(impl_->db_, "ROLLBACK");
+        throw;
+    }
+    for (const auto& session : listIssueTimeSessions(issueId)) {
+        if (session.id == sessionId) return session;
+    }
+    throw std::runtime_error("新增计时段后无法重新读取");
+}
+
+void IssueStore::updateIssueTimeSession(const std::string& sessionId,
+                                        const std::int64_t startedAt,
+                                        const std::int64_t endedAt) {
+    ensureClosedTimeRange(startedAt, endedAt, true);
+    execute(impl_->db_, "BEGIN IMMEDIATE");
+    try {
+        std::string issueId;
+        {
+            Statement owner(impl_->db_,
+                "SELECT s.issue_id,i.timer_started_at,s.ended_at "
+                "FROM issue_time_sessions s JOIN issues i ON i.id=s.issue_id "
+                "WHERE s.id=? AND i.deleted_at IS NULL");
+            bindText(owner.get(), 1, sessionId);
+            if (sqlite3_step(owner.get()) != SQLITE_ROW) {
+                throw std::runtime_error("计时段不存在");
+            }
+            issueId = columnText(owner.get(), 0);
+            if (sqlite3_column_type(owner.get(), 1) != SQLITE_NULL) {
+                throw std::runtime_error("请先暂停计时再修改计时段");
+            }
+            if (sqlite3_column_type(owner.get(), 2) == SQLITE_NULL) {
+                throw std::runtime_error("运行中的计时段不能手工修改");
+            }
+        }
+        if (startedAt == endedAt) {
+            Statement remove(impl_->db_,
+                "DELETE FROM issue_time_sessions WHERE id=? AND ended_at IS NOT NULL");
+            bindText(remove.get(), 1, sessionId);
+            if (sqlite3_step(remove.get()) != SQLITE_DONE ||
+                sqlite3_changes(impl_->db_) != 1) {
+                throw std::runtime_error("计时段删除失败");
+            }
+        } else {
+            ensureTimeRangeDoesNotOverlap(
+                impl_->db_, issueId, sessionId, startedAt, endedAt);
+            Statement update(impl_->db_,
+                "UPDATE issue_time_sessions SET started_at=?,ended_at=?,updated_at=? "
+                "WHERE id=? AND ended_at IS NOT NULL");
+            sqlite3_bind_int64(update.get(), 1, startedAt);
+            sqlite3_bind_int64(update.get(), 2, endedAt);
+            sqlite3_bind_int64(update.get(), 3, nowMilliseconds());
+            bindText(update.get(), 4, sessionId);
+            if (sqlite3_step(update.get()) != SQLITE_DONE ||
+                sqlite3_changes(impl_->db_) != 1) {
+                throw std::runtime_error("计时段保存失败");
+            }
+        }
+        refreshTrackedMilliseconds(impl_->db_, issueId);
+        execute(impl_->db_, "COMMIT");
+    } catch (...) {
+        execute(impl_->db_, "ROLLBACK");
+        throw;
+    }
+}
+
+void IssueStore::deleteIssueTimeSession(const std::string& sessionId) {
+    execute(impl_->db_, "BEGIN IMMEDIATE");
+    try {
+        std::string issueId;
+        {
+            Statement owner(impl_->db_,
+                "SELECT s.issue_id,i.timer_started_at,s.ended_at "
+                "FROM issue_time_sessions s JOIN issues i ON i.id=s.issue_id "
+                "WHERE s.id=? AND i.deleted_at IS NULL");
+            bindText(owner.get(), 1, sessionId);
+            if (sqlite3_step(owner.get()) != SQLITE_ROW) {
+                throw std::runtime_error("计时段不存在");
+            }
+            issueId = columnText(owner.get(), 0);
+            if (sqlite3_column_type(owner.get(), 1) != SQLITE_NULL ||
+                sqlite3_column_type(owner.get(), 2) == SQLITE_NULL) {
+                throw std::runtime_error("请先暂停计时再删除计时段");
+            }
+        }
+        Statement remove(impl_->db_,
+            "DELETE FROM issue_time_sessions WHERE id=? AND ended_at IS NOT NULL");
+        bindText(remove.get(), 1, sessionId);
+        if (sqlite3_step(remove.get()) != SQLITE_DONE ||
+            sqlite3_changes(impl_->db_) != 1) {
+            throw std::runtime_error("计时段删除失败");
+        }
+        refreshTrackedMilliseconds(impl_->db_, issueId);
         execute(impl_->db_, "COMMIT");
     } catch (...) {
         execute(impl_->db_, "ROLLBACK");

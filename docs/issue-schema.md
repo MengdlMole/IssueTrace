@@ -20,7 +20,7 @@ IssueTraceWorkspace/
 - `attachments`：所属记录、相对路径、原名、MIME、大小和 SHA-256；
 - `issue_search`：FTS5 trigram 全文投影；
 - `metadata`：`schema_version=10`、草稿和工作区设置；`group_order.v1` 保存用户调整后的分组路径顺序；
-- `issue_time_sessions`：事件的开始—暂停计时段。`started_at` 为开始时间，开放计时段的 `ended_at` 为空；每个事件最多存在一条开放计时段；
+- `issue_time_sessions`：事件的开始—暂停计时段。`started_at` 为开始时间，开放计时段的 `ended_at` 为空；每个事件最多存在一条开放计时段。已关闭区间允许手工维护，但不能位于未来或与同一事件的其他区间重叠；零时长区间不保留；
 - `summary_drafts`、`form_template_versions`：保留 IssueTrace 开发期 schema 的数据与导出能力，当前不进入主 UI。
 
 `progress` 不单独存储，始终取最新一条有效 `type=progress` 的记录。`status_changed_at` 只在状态改变时更新；`remind_at` 可空，设置提醒不算一次问题活动。

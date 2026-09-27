@@ -126,6 +126,13 @@ public:
                                      std::int64_t trackedMilliseconds);
     void startIssueTimer(const std::string& id);
     void pauseIssueTimer(const std::string& id);
+    [[nodiscard]] IssueTimeSession createIssueTimeSession(
+        const std::string& issueId, std::int64_t startedAt,
+        std::int64_t endedAt);
+    void updateIssueTimeSession(const std::string& sessionId,
+                                std::int64_t startedAt,
+                                std::int64_t endedAt);
+    void deleteIssueTimeSession(const std::string& sessionId);
     [[nodiscard]] std::vector<IssueTimeSession> listIssueTimeSessions(
         const std::string& issueId) const;
     [[nodiscard]] std::vector<IssueTimeSession> listTimeSessions(

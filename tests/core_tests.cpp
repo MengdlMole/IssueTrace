@@ -185,8 +185,41 @@ void testIssueStoreCrudAndPersistence() {
         for (const auto& session : adjustedSessions) {
             adjustedTotal += session.endedAt
                 ? *session.endedAt - session.startedAt : 0;
+            assert(!session.endedAt || *session.endedAt > session.startedAt);
         }
         assert(adjustedTotal == 1'800'000);
+        assert(adjustedSessions.size() == 1);
+        const auto manualEnd = adjustedSessions.front().startedAt - 60'000;
+        const auto manualStart = manualEnd - 60'000;
+        const auto manualSession = store.createIssueTimeSession(
+            id, manualStart, manualEnd);
+        assert(store.findIssue(id)->trackedMilliseconds == 1'860'000);
+        store.updateIssueTimeSession(
+            manualSession.id, manualStart - 60'000, manualEnd);
+        assert(store.findIssue(id)->trackedMilliseconds == 1'920'000);
+        bool overlapRejected = false;
+        try {
+            static_cast<void>(store.createIssueTimeSession(
+                id, adjustedSessions.front().startedAt + 1,
+                *adjustedSessions.front().endedAt - 1));
+        } catch (const std::invalid_argument&) {
+            overlapRejected = true;
+        }
+        assert(overlapRejected);
+        store.updateIssueTimeSession(
+            manualSession.id, manualStart, manualStart);
+        assert(store.listIssueTimeSessions(id).size() == 1);
+        assert(store.findIssue(id)->trackedMilliseconds == 1'800'000);
+        const auto disposableSession = store.createIssueTimeSession(
+            id, manualStart, manualEnd);
+        store.deleteIssueTimeSession(disposableSession.id);
+        assert(store.listIssueTimeSessions(id).size() == 1);
+        assert(store.findIssue(id)->trackedMilliseconds == 1'800'000);
+        store.setIssueTrackedMilliseconds(id, 0);
+        assert(store.listIssueTimeSessions(id).empty());
+        assert(store.findIssue(id)->trackedMilliseconds == 0);
+        store.setIssueTrackedMilliseconds(id, 1'800'000);
+        assert(store.listIssueTimeSessions(id).size() == 1);
         bool negativeTrackedTimeRejected = false;
         try {
             store.setIssueTrackedMilliseconds(id, -1);

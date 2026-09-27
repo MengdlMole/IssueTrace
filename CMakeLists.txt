@@ -209,6 +209,7 @@ if(ISSUETRACE_BUILD_DESKTOP)
             qml/EventFormFields.qml
             qml/IssueCalendar.qml
             qml/TimeDashboardDialog.qml
+            qml/TimeSessionsDialog.qml
             qml/IssueDetailsDialog.qml
             qml/IssueInbox.qml
             qml/IssueEditorList.qml

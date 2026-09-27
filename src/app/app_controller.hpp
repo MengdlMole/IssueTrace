@@ -116,6 +116,12 @@ public:
     Q_INVOKABLE bool startSelectedIssueTimer();
     Q_INVOKABLE bool pauseSelectedIssueTimer();
     Q_INVOKABLE bool setSelectedIssueTrackedDuration(int hours, int minutes);
+    Q_INVOKABLE bool addSelectedIssueTimeSession(const QString& startedAt,
+                                                 const QString& endedAt);
+    Q_INVOKABLE bool saveSelectedIssueTimeSession(const QString& sessionId,
+                                                  const QString& startedAt,
+                                                  const QString& endedAt);
+    Q_INVOKABLE bool deleteSelectedIssueTimeSession(const QString& sessionId);
     Q_INVOKABLE QVariantMap timeDistribution(const QString& startDate,
                                              const QString& endDate,
                                              const QString& dimension) const;
