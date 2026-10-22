@@ -190,12 +190,15 @@ void waitForParent(const std::uint64_t pid) {
 struct ChildProcess { HANDLE handle{}; };
 
 ChildProcess launchApplication(const std::filesystem::path& executable,
-                               const std::filesystem::path& healthMarker) {
+                               const std::filesystem::path& healthMarker,
+                               const std::vector<std::filesystem::path>& extraArguments = {}) {
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
     PROCESS_INFORMATION process{};
-    auto command = commandLine(executable,
-        {"--update-health-marker", healthMarker});
+    std::vector<std::filesystem::path> arguments{
+        "--update-health-marker", healthMarker};
+    arguments.insert(arguments.end(), extraArguments.begin(), extraArguments.end());
+    auto command = commandLine(executable, arguments);
     if (!CreateProcessW(executable.wstring().c_str(), command.data(), nullptr, nullptr,
                         FALSE, 0, nullptr, executable.parent_path().wstring().c_str(),
                         &startup, &process)) {
@@ -267,14 +270,21 @@ void waitForParent(const std::uint64_t pid) {
 struct ChildProcess { pid_t pid{}; };
 
 ChildProcess launchApplication(const std::filesystem::path& executable,
-                               const std::filesystem::path& healthMarker) {
+                               const std::filesystem::path& healthMarker,
+                               const std::vector<std::filesystem::path>& extraArguments = {}) {
     const auto child = fork();
     if (child < 0) throw std::runtime_error("新版程序无法启动");
     if (child == 0) {
-        const auto executableText = executable.string();
-        const auto markerText = healthMarker.string();
-        execl(executableText.c_str(), executableText.c_str(),
-              "--update-health-marker", markerText.c_str(), nullptr);
+        std::vector<std::string> storage{
+            executable.string(), "--update-health-marker", healthMarker.string()};
+        for (const auto& argument : extraArguments) {
+            storage.push_back(argument.string());
+        }
+        std::vector<char*> values;
+        values.reserve(storage.size() + 1);
+        for (auto& value : storage) values.push_back(value.data());
+        values.push_back(nullptr);
+        execv(values.front(), values.data());
         _exit(127);
     }
     return {child};
@@ -388,7 +398,8 @@ int applyUpdate(const Options& options) {
         std::filesystem::rename(incomingRoot, options.installRoot);
         std::filesystem::remove_all(staging);
         const auto child = launchApplication(
-            options.installRoot / options.executableRelative, healthMarker);
+            options.installRoot / options.executableRelative, healthMarker,
+            {"--updated-from", currentManifest.version});
         if (!waitForHealth(child, healthMarker)) {
             throw std::runtime_error("新版未能通过启动健康检查");
         }
@@ -419,12 +430,37 @@ int run(const Options& options) {
         return applyUpdate(options);
     } catch (const std::exception& error) {
         std::cerr << "IssueTrace update failed: " << error.what() << '\n';
+        const auto logPath = options.installRoot.parent_path() /
+                             "IssueTrace-update.log";
         try {
             if (!options.installRoot.empty()) {
-                appendLog(options.installRoot.parent_path() / "IssueTrace-update.log",
-                          std::string("升级失败：") + error.what());
+                appendLog(logPath, std::string("升级失败：") + error.what());
             }
         } catch (...) {
+        }
+        // The GUI exits as soon as this detached updater starts. If package
+        // validation or the new-version health check fails, reopen the intact
+        // or rolled-back installation so the user is not left without an app.
+        try {
+            waitForParent(options.waitPid);
+            const auto executable = options.installRoot / options.executableRelative;
+            if (std::filesystem::is_regular_file(executable)) {
+                const auto marker = options.installRoot.parent_path() /
+                    (".issuetrace-health-recovery-" + randomSuffix());
+                const auto child = launchApplication(
+                    executable, marker, {"--update-recovered", logPath});
+                if (!waitForHealth(child, marker)) {
+                    appendLog(logPath, "旧版恢复后仍无法通过启动健康检查");
+                }
+                std::error_code ignored;
+                std::filesystem::remove(marker, ignored);
+            }
+        } catch (const std::exception& recoveryError) {
+            try {
+                appendLog(logPath, std::string("无法重新启动旧版：") +
+                                       recoveryError.what());
+            } catch (...) {
+            }
         }
         return 1;
     }

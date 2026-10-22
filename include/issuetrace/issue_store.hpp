@@ -165,6 +165,7 @@ public:
         const std::string& timelineEntryId) const;
     [[nodiscard]] std::vector<Attachment> listDescriptionAttachments(
         const std::string& issueId) const;
+    void renameAttachment(const std::string& id, std::string displayName);
     void softDeleteAttachment(const std::string& id);
     [[nodiscard]] std::optional<std::string> workspaceValue(
         const std::string& key) const;

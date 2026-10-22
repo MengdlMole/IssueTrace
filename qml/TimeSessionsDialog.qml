@@ -93,7 +93,7 @@ Dialog {
                     }
                 }
                 Label {
-                    visible: root.controller.selectedIssue.timerRunning
+                    visible: root.controller.selectedIssue.timerRunning === true
                     text: "计时正在运行，请先暂停后再维护明细。"
                     color: palette.accent
                 }

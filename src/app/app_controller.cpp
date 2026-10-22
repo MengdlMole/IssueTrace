@@ -142,6 +142,9 @@ qint64 parseLocalTimestamp(const QString& value, const char* fieldName) {
 AppController::AppController(QObject* parent) : QObject(parent) {
     activeQuery_.sort = "updated_desc";
     loadDefaultFormTemplate();
+    defaultExportPath_ = QSettings{}
+        .value(QStringLiteral("export/defaultPath"))
+        .toString();
     auto path = qEnvironmentVariable("ISSUETRACE_WORKSPACE");
     if (path.isEmpty()) {
         path = QSettings{}.value(QStringLiteral("workspace/path")).toString();
@@ -764,6 +767,75 @@ void AppController::attachFile(const QString& timelineEntryId,
     } catch (const std::exception& error) {
         setStatus(QStringLiteral("添加附件失败：") + QString::fromUtf8(error.what()));
     }
+}
+
+bool AppController::attachText(const QString& timelineEntryId,
+                               const QString& displayName,
+                               const QString& content) {
+    try {
+        if (!store_ || timelineEntryId.trimmed().isEmpty()) {
+            throw std::runtime_error("请先选择一条事件记录");
+        }
+        auto name = displayName.trimmed();
+        if (name.isEmpty()) throw std::runtime_error("请输入附件名称");
+        if (!name.endsWith(QStringLiteral(".txt"), Qt::CaseInsensitive)) {
+            name += QStringLiteral(".txt");
+        }
+        const auto bytes = content.toUtf8();
+        if (bytes.isEmpty()) throw std::runtime_error("请输入要保存的文本");
+        if (bytes.size() > 10 * 1024 * 1024) {
+            throw std::runtime_error("文本附件不能超过 10 MB");
+        }
+        const auto hash = QCryptographicHash::hash(bytes, QCryptographicHash::Sha256)
+                              .toHex().toStdString();
+        static_cast<void>(store_->addAttachment(
+            timelineEntryId.toUtf8().toStdString(), name.toUtf8().toStdString(),
+            "text/plain; charset=utf-8", hash,
+            {reinterpret_cast<const unsigned char*>(bytes.constData()),
+             static_cast<std::size_t>(bytes.size())}));
+        refreshTimeline();
+        refreshIssues();
+        refreshSelectedIssue();
+        setStatus(QStringLiteral("文本已保存为附件：") + name);
+        return true;
+    } catch (const std::exception& error) {
+        setStatus(QStringLiteral("保存文本附件失败：") +
+                  QString::fromUtf8(error.what()));
+        return false;
+    }
+}
+
+bool AppController::renameAttachment(const QString& id,
+                                     const QString& displayName) {
+    try {
+        if (!store_) throw std::runtime_error("工作区尚未打开");
+        const auto name = displayName.trimmed();
+        if (name.isEmpty()) throw std::runtime_error("附件显示名称不能为空");
+        store_->renameAttachment(id.toUtf8().toStdString(),
+                                 name.toUtf8().toStdString());
+        refreshTimeline();
+        refreshDescriptionAttachments();
+        refreshIssues();
+        refreshSelectedIssue();
+        setStatus(QStringLiteral("附件显示名称已更新"));
+        return true;
+    } catch (const std::exception& error) {
+        setStatus(QStringLiteral("重命名附件失败：") +
+                  QString::fromUtf8(error.what()));
+        return false;
+    }
+}
+
+void AppController::copyAttachmentAbsolutePath(const QUrl& file) {
+    if (!file.isLocalFile() ||
+        !localPathIsWithin(file.toLocalFile(), workspacePath_)) {
+        setStatus(QStringLiteral("无法复制无效的附件路径"));
+        return;
+    }
+    const auto path = QDir::toNativeSeparators(
+        QFileInfo(file.toLocalFile()).absoluteFilePath());
+    QGuiApplication::clipboard()->setText(path);
+    setStatus(QStringLiteral("附件绝对路径已复制"));
 }
 
 void AppController::openAttachment(const QUrl& file) {
@@ -1592,6 +1664,47 @@ void AppController::exportMarkdown(const QUrl& destination) {
     } catch (const std::exception& error) {
         setStatus(QStringLiteral("导出失败：") + QString::fromUtf8(error.what()));
     }
+}
+
+void AppController::exportMarkdownToDefault() {
+    if (defaultExportPath_.isEmpty()) {
+        setStatus(QStringLiteral("请先设置默认导出目录"));
+        return;
+    }
+    exportMarkdown(QUrl::fromLocalFile(defaultExportPath_));
+}
+
+bool AppController::setDefaultExportPath(const QUrl& destination) {
+    try {
+        if (!destination.isLocalFile()) throw std::runtime_error("请选择本地目录");
+        const QFileInfo info(destination.toLocalFile());
+        if (!info.exists() || !info.isDir()) {
+            throw std::runtime_error("默认导出位置必须是已存在的目录");
+        }
+        const auto path = QDir::cleanPath(info.absoluteFilePath());
+        if (path == defaultExportPath_) {
+            setStatus(QStringLiteral("默认导出目录未变化"));
+            return true;
+        }
+        defaultExportPath_ = path;
+        QSettings{}.setValue(QStringLiteral("export/defaultPath"), path);
+        emit defaultExportPathChanged();
+        setStatus(QStringLiteral("默认导出目录已设置：") +
+                  QDir::toNativeSeparators(path));
+        return true;
+    } catch (const std::exception& error) {
+        setStatus(QStringLiteral("设置默认导出目录失败：") +
+                  QString::fromUtf8(error.what()));
+        return false;
+    }
+}
+
+void AppController::clearDefaultExportPath() {
+    if (defaultExportPath_.isEmpty()) return;
+    defaultExportPath_.clear();
+    QSettings{}.remove(QStringLiteral("export/defaultPath"));
+    emit defaultExportPathChanged();
+    setStatus(QStringLiteral("已清除默认导出目录"));
 }
 
 void AppController::exportXlsx(const QUrl& destination) {

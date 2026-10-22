@@ -1,3 +1,5 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Dialogs
@@ -7,6 +9,10 @@ ListView {
     id: root
     required property var controller
     required property var typeOptions
+    property var collapsedEntries: ({})
+    property string pendingAttachmentId: ""
+    property string pendingAttachmentName: ""
+    property string textAttachmentEntryId: ""
     signal deleteRequested(string entryId, string preview)
 
     function typeLabel(value) {
@@ -14,58 +20,140 @@ ListView {
             if (typeOptions[i].value === value) return typeOptions[i].label
         return value
     }
+    function isCollapsed(entryId) {
+        return collapsedEntries[entryId] === true
+    }
+    function toggleCollapsed(entryId) {
+        const next = Object.assign({}, collapsedEntries)
+        next[entryId] = !isCollapsed(entryId)
+        collapsedEntries = next
+    }
+    function beginRename(attachmentId, attachmentName) {
+        pendingAttachmentId = attachmentId
+        pendingAttachmentName = attachmentName
+        renameAttachmentDialog.open()
+    }
+    function beginTextAttachment(entryId) {
+        textAttachmentEntryId = entryId
+        textAttachmentName.text = "文本附件.txt"
+        textAttachmentContent.text = controller.clipboardText()
+        textAttachmentDialog.open()
+    }
 
     objectName: "detailScroll"
     Layout.fillWidth: true
     Layout.fillHeight: true
     clip: true
-    spacing: 7
+    spacing: 10
     reuseItems: true
     model: controller.timeline
 
-    delegate: Frame {
+    delegate: Control {
         id: timelineFrame
+        objectName: "timelineFrame"
         required property var modelData
         property bool editing: false
-        width: root.width
-        height: timelineCard.implicitHeight + 18
+        readonly property bool collapsed: root.isCollapsed(modelData.id)
+        readonly property bool longRecord: modelData.content.length > 420 ||
+                                                   modelData.content.split("\n").length > 7
+        width: Math.max(0, root.width - 2)
+        height: implicitHeight
+        implicitHeight: timelineCard.implicitHeight + topPadding + bottomPadding
+        leftPadding: 13
+        rightPadding: 13
+        topPadding: 12
+        bottomPadding: 16
 
-        ColumnLayout {
+        background: Rectangle {
+            radius: 10
+            color: timelineFrame.palette.base
+            border.width: 1
+            border.color: timelineFrame.palette.midlight
+        }
+
+        function toggleEditing() {
+            if (editing) {
+                editing = false
+            } else {
+                editContent.text = modelData.content
+                editOccurredAt.text = modelData.occurredAt
+                editing = true
+            }
+        }
+        function saveEditing() {
+            if (editing && root.controller.saveTimelineEntry(
+                    modelData.id, modelData.type, editContent.text,
+                    editOccurredAt.text)) editing = false
+        }
+
+        Menu {
+            id: recordMenu
+            MenuItem {
+                objectName: "timelineDeleteButton"
+                text: "删除记录…"
+                onTriggered: root.deleteRequested(timelineFrame.modelData.id,
+                                                  timelineFrame.modelData.content)
+            }
+        }
+
+        contentItem: ColumnLayout {
             id: timelineCard
-            anchors.fill: parent
-            anchors.margins: 9
+            objectName: "timelineCard"
+            spacing: 9
             RowLayout {
                 Layout.fillWidth: true
                 Label {
-                    text: root.typeLabel(modelData.type)
+                    text: root.typeLabel(timelineFrame.modelData.type)
                     font.bold: true
                     color: palette.highlight
                 }
-                Label { text: modelData.occurredAt; color: palette.mid; Layout.fillWidth: true }
-                QuietButton {
-                    text: editing ? "取消" : "编辑"
-                    onClicked: {
-                        if (editing) {
-                            editing = false
-                        } else {
-                            editContent.text = modelData.content
-                            editOccurredAt.text = modelData.occurredAt
-                            editing = true
-                        }
-                    }
-                }
-                QuietButton {
-                    objectName: "timelineDeleteButton"
-                    text: "删除"
-                    onClicked: root.deleteRequested(modelData.id, modelData.content)
+                Label {
+                    text: timelineFrame.modelData.occurredAt
+                    color: palette.mid
+                    Layout.fillWidth: true
+                    horizontalAlignment: Text.AlignRight
+                    elide: Text.ElideLeft
                 }
             }
+            Flow {
+                id: topActions
+                objectName: "timelineTopActions"
+                Layout.fillWidth: true
+                Layout.preferredHeight: childrenRect.height
+                spacing: 6
+                QuietButton {
+                    text: timelineFrame.editing ? "取消编辑" : "编辑"
+                    onClicked: timelineFrame.toggleEditing()
+                }
+                QuietButton {
+                    visible: timelineFrame.editing
+                    text: "保存"
+                    highlighted: true
+                    onClicked: timelineFrame.saveEditing()
+                }
+                QuietButton {
+                    text: timelineFrame.collapsed ? "展开" : "折叠"
+                    enabled: !timelineFrame.editing
+                    onClicked: root.toggleCollapsed(timelineFrame.modelData.id)
+                }
+                QuietButton {
+                    text: "更多…"
+                    onClicked: recordMenu.popup()
+                }
+            }
+            Label {
+                visible: !timelineFrame.editing && timelineFrame.collapsed
+                Layout.fillWidth: true
+                text: timelineFrame.modelData.content.replace(/[\r\n]+/g, " ")
+                maximumLineCount: 1
+                elide: Text.ElideRight
+            }
             TextEdit {
-                visible: !editing
+                visible: !timelineFrame.editing && !timelineFrame.collapsed
                 Layout.fillWidth: true
                 Layout.minimumWidth: 0
                 Layout.preferredHeight: contentHeight
-                text: modelData.content
+                text: timelineFrame.modelData.content
                 readOnly: true
                 wrapMode: TextEdit.Wrap
                 textFormat: TextEdit.MarkdownText
@@ -79,75 +167,151 @@ ListView {
             }
             TextArea {
                 id: editContent
-                visible: editing
+                visible: timelineFrame.editing
                 Layout.fillWidth: true
-                text: modelData.content
+                text: timelineFrame.modelData.content
                 wrapMode: TextEdit.Wrap
                 implicitHeight: Math.max(80, contentHeight + 20)
             }
-            RowLayout {
-                visible: editing
+            ColumnLayout {
+                visible: timelineFrame.editing
                 Layout.fillWidth: true
-                Label { text: "记录时间"; font.bold: true }
+                spacing: 4
+                Label { text: "记录时间（本机时区）"; font.bold: true }
                 TextField {
                     id: editOccurredAt
                     objectName: "timelineOccurredAtEditor"
                     Layout.fillWidth: true
-                    text: modelData.occurredAt
+                    text: timelineFrame.modelData.occurredAt
                     placeholderText: "yyyy-MM-dd HH:mm:ss"
                     selectByMouse: true
                 }
-                Label {
-                    text: "本机时区"
-                    color: palette.mid
-                    font.pixelSize: 11
-                }
-            }
-            Button {
-                visible: editing
-                text: "保存"
-                highlighted: true
-                onClicked: if (root.controller.saveTimelineEntry(
-                    modelData.id, modelData.type, editContent.text,
-                    editOccurredAt.text)) editing = false
-            }
-            Repeater {
-                model: modelData.attachments
-                delegate: RowLayout {
-                    required property var modelData
-                    Layout.fillWidth: true
-                    Image {
-                        visible: modelData.mimeType.indexOf("image/") === 0
-                        source: visible ? modelData.url : ""
-                        Layout.preferredWidth: visible ? 100 : 0
-                        Layout.preferredHeight: visible ? 68 : 0
-                        fillMode: Image.PreserveAspectFit
-                        asynchronous: true
-                    }
-                    Label { Layout.fillWidth: true; text: modelData.name; elide: Text.ElideMiddle }
-                    QuietButton {
-                        text: "打开"
-                        onClicked: root.controller.openAttachment(modelData.url)
-                    }
-                    QuietButton {
-                        text: "删除"
-                        onClicked: root.controller.deleteAttachment(modelData.id)
-                    }
-                }
             }
             RowLayout {
+                visible: !timelineFrame.collapsed || timelineFrame.editing
                 Layout.fillWidth: true
+                Layout.topMargin: 2
+                Label { text: "附件与证据"; font.bold: true }
+                Label {
+                    text: timelineFrame.modelData.attachments.length > 0
+                          ? String(timelineFrame.modelData.attachments.length) : ""
+                    color: palette.mid
+                }
                 Item { Layout.fillWidth: true }
+            }
+            Repeater {
+                model: timelineFrame.collapsed && !timelineFrame.editing
+                    ? [] : timelineFrame.modelData.attachments
+                delegate: ColumnLayout {
+                    id: attachmentRow
+                    required property var modelData
+                    Layout.fillWidth: true
+                    spacing: 5
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Label {
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            text: attachmentRow.modelData.name
+                            elide: Text.ElideMiddle
+                        }
+                        QuietButton {
+                            text: "打开"
+                            onClicked: root.controller.openAttachment(
+                                attachmentRow.modelData.url)
+                        }
+                        QuietButton {
+                            text: "更多…"
+                            Accessible.name: "附件操作"
+                            onClicked: attachmentMenu.popup()
+                        }
+                        Menu {
+                            id: attachmentMenu
+                            MenuItem {
+                                text: "重命名展示名称…"
+                                onTriggered: root.beginRename(
+                                    attachmentRow.modelData.id,
+                                    attachmentRow.modelData.name)
+                            }
+                            MenuItem {
+                                text: "复制绝对路径"
+                                onTriggered: root.controller.copyAttachmentAbsolutePath(
+                                    attachmentRow.modelData.url)
+                            }
+                            MenuSeparator {}
+                            MenuItem {
+                                text: "删除附件"
+                                onTriggered: root.controller.deleteAttachment(
+                                    attachmentRow.modelData.id)
+                            }
+                        }
+                    }
+                    Image {
+                        visible: attachmentRow.modelData.mimeType.indexOf("image/") === 0
+                        source: visible ? attachmentRow.modelData.url : ""
+                        Layout.fillWidth: true
+                        Layout.maximumWidth: 260
+                        Layout.preferredHeight: visible ? 110 : 0
+                        fillMode: Image.PreserveAspectFit
+                        horizontalAlignment: Image.AlignLeft
+                        asynchronous: true
+                    }
+                }
+            }
+            Flow {
+                visible: !timelineFrame.collapsed || timelineFrame.editing
+                Layout.fillWidth: true
+                Layout.preferredHeight: childrenRect.height
+                spacing: 6
                 QuietButton {
-                    text: "添加截图"
-                    onClicked: root.controller.pasteScreenshot(modelData.id)
+                    text: "粘贴截图"
+                    onClicked: root.controller.pasteScreenshot(
+                        timelineFrame.modelData.id)
                 }
                 QuietButton {
-                    text: "添加附件"
+                    text: "文本附件…"
+                    onClicked: root.beginTextAttachment(timelineFrame.modelData.id)
+                }
+                QuietButton {
+                    text: "选择文件…"
                     onClicked: {
-                        attachmentDialog.timelineEntryId = modelData.id
+                        attachmentDialog.timelineEntryId = timelineFrame.modelData.id
                         attachmentDialog.open()
                     }
+                }
+            }
+            Rectangle {
+                visible: (!timelineFrame.collapsed || timelineFrame.editing) &&
+                         (timelineFrame.longRecord || timelineFrame.editing)
+                Layout.fillWidth: true
+                Layout.topMargin: 2
+                implicitHeight: 1
+                color: timelineFrame.palette.midlight
+            }
+            Flow {
+                visible: (!timelineFrame.collapsed || timelineFrame.editing) &&
+                         (timelineFrame.longRecord || timelineFrame.editing)
+                Layout.fillWidth: true
+                Layout.preferredHeight: childrenRect.height
+                spacing: 6
+                QuietButton {
+                    text: timelineFrame.editing ? "取消编辑" : "编辑"
+                    onClicked: timelineFrame.toggleEditing()
+                }
+                QuietButton {
+                    visible: timelineFrame.editing
+                    text: "保存"
+                    highlighted: true
+                    onClicked: timelineFrame.saveEditing()
+                }
+                QuietButton {
+                    text: timelineFrame.collapsed ? "展开" : "折叠"
+                    enabled: !timelineFrame.editing
+                    onClicked: root.toggleCollapsed(timelineFrame.modelData.id)
+                }
+                QuietButton {
+                    text: "更多…"
+                    onClicked: recordMenu.popup()
                 }
             }
         }
@@ -167,5 +331,104 @@ ListView {
         title: "选择附件（最大 100 MB）"
         fileMode: FileDialog.OpenFile
         onAccepted: root.controller.attachFile(timelineEntryId, selectedFile)
+    }
+
+    Dialog {
+        id: textAttachmentDialog
+        title: "将文本保存为 TXT 附件"
+        modal: true
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(680, root.width - 32)
+        height: Math.min(560, root.height - 32)
+        ColumnLayout {
+            anchors.fill: parent
+            Label { text: "附件展示名称"; font.bold: true }
+            TextField {
+                id: textAttachmentName
+                Layout.fillWidth: true
+                placeholderText: "例如：完整日志.txt（未填写 .txt 时自动补充）"
+                selectByMouse: true
+            }
+            Label { text: "文本内容"; font.bold: true }
+            ScrollView {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                TextArea {
+                    id: textAttachmentContent
+                    placeholderText: "在这里粘贴日志、SQL 结果或其他长文本"
+                    wrapMode: TextEdit.Wrap
+                    selectByMouse: true
+                }
+            }
+            Label {
+                text: "展示名称用于 Markdown；工作区中的真实文件名仍由 IssueTrace 管理。"
+                color: palette.mid
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
+            }
+        }
+        footer: DialogButtonBox {
+            standardButtons: DialogButtonBox.Cancel
+            onRejected: textAttachmentDialog.reject()
+            Button {
+                text: "保存"
+                highlighted: true
+                enabled: textAttachmentName.text.trim().length > 0 &&
+                         textAttachmentContent.text.length > 0
+                DialogButtonBox.buttonRole: DialogButtonBox.ApplyRole
+                onClicked: {
+                    if (root.controller.attachText(root.textAttachmentEntryId,
+                                                   textAttachmentName.text,
+                                                   textAttachmentContent.text)) {
+                        textAttachmentName.clear()
+                        textAttachmentContent.clear()
+                        textAttachmentDialog.close()
+                    }
+                }
+            }
+        }
+    }
+
+    Dialog {
+        id: renameAttachmentDialog
+        title: "重命名附件展示名称"
+        modal: true
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(520, root.width - 32)
+        onOpened: {
+            renameAttachmentName.text = root.pendingAttachmentName
+            renameAttachmentName.selectAll()
+            renameAttachmentName.forceActiveFocus()
+        }
+        ColumnLayout {
+            anchors.fill: parent
+            TextField {
+                id: renameAttachmentName
+                Layout.fillWidth: true
+                selectByMouse: true
+            }
+            Label {
+                Layout.fillWidth: true
+                text: "仅修改界面和 Markdown 中的展示名称，不移动或重命名真实文件。"
+                color: palette.mid
+                wrapMode: Text.Wrap
+            }
+        }
+        footer: DialogButtonBox {
+            standardButtons: DialogButtonBox.Cancel
+            onRejected: renameAttachmentDialog.reject()
+            Button {
+                text: "保存"
+                highlighted: true
+                enabled: renameAttachmentName.text.trim().length > 0
+                DialogButtonBox.buttonRole: DialogButtonBox.ApplyRole
+                onClicked: {
+                    if (root.controller.renameAttachment(
+                            root.pendingAttachmentId, renameAttachmentName.text)) {
+                        renameAttachmentDialog.close()
+                    }
+                }
+            }
+        }
     }
 }

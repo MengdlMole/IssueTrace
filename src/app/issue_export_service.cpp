@@ -122,6 +122,18 @@ std::string formatTime(const std::int64_t value) {
         .toUtf8().toStdString();
 }
 
+std::string markdownLinkLabel(const std::string& value) {
+    std::string escaped;
+    escaped.reserve(value.size());
+    for (const auto character : value) {
+        if (character == '\\' || character == '[' || character == ']') {
+            escaped.push_back('\\');
+        }
+        escaped.push_back(character);
+    }
+    return escaped;
+}
+
 std::string renderSummary(issuetrace::IssueStore&,
                           const issuetrace::StoredIssue& issue,
                           const FormTemplateDefinition& form,
@@ -166,13 +178,15 @@ void publishExportDirectory(const std::filesystem::path& staging,
         for (const auto& item : std::filesystem::directory_iterator(staging / category)) {
             if (!item.is_regular_file()) continue;
             std::filesystem::copy_file(item.path(), target / category /
-                item.path().filename());
+                item.path().filename(), std::filesystem::copy_options::overwrite_existing);
         }
     }
     // Write Markdown last so a vault never observes a note before its linked
     // images and attachments are present.
-    std::filesystem::copy_file(staging / "事件记录.md", target / "事件记录.md");
-    std::filesystem::copy_file(staging / "事件总结.md", target / "事件总结.md");
+    std::filesystem::copy_file(staging / "事件记录.md", target / "事件记录.md",
+                               std::filesystem::copy_options::overwrite_existing);
+    std::filesystem::copy_file(staging / "事件总结.md", target / "事件总结.md",
+                               std::filesystem::copy_options::overwrite_existing);
 }
 
 }  // namespace
@@ -189,8 +203,8 @@ std::filesystem::path IssueExportService::exportMarkdown(
     const auto folderName = safeExportName(creationPrefix + " " +
         (issue.ticket.empty() ? std::string{} : issue.ticket + "-") + issue.title);
     const auto target = destinationRoot / folderName;
-    if (std::filesystem::exists(target)) {
-        throw std::runtime_error("导出目录已存在，请更换目录或先手动处理旧导出");
+    if (std::filesystem::exists(target) && !std::filesystem::is_directory(target)) {
+        throw std::runtime_error("同名导出目标不是目录，请先手动处理");
     }
     const auto temporary = destinationRoot / (".issuetrace-export-" + issue.id + "-" +
         std::to_string(QDateTime::currentMSecsSinceEpoch()));
@@ -213,7 +227,7 @@ std::filesystem::path IssueExportService::exportMarkdown(
             const auto relative = std::filesystem::path(attachment.relativePath);
             std::filesystem::copy_file(store.workspaceRoot() / relative,
                                        temporary / "图片" / relative.filename());
-            record << "![" << attachment.originalName << "](图片/"
+            record << "![" << markdownLinkLabel(attachment.originalName) << "](图片/"
                    << relative.filename().generic_string() << ")\n\n";
         }
         record << "## 事件记录\n\n";
@@ -238,7 +252,8 @@ std::filesystem::path IssueExportService::exportMarkdown(
                 const auto link = category.generic_string() + "/" +
                                   relative.filename().generic_string();
                 record << (attachment.mimeType.starts_with("image/") ? "![" : "[")
-                       << attachment.originalName << "](" << link << ")\n\n";
+                       << markdownLinkLabel(attachment.originalName) << "](" << link
+                       << ")\n\n";
             }
         }
         writeText(temporary / "事件记录.md", record.str());
@@ -250,7 +265,6 @@ std::filesystem::path IssueExportService::exportMarkdown(
     } catch (...) {
         std::error_code ignored;
         std::filesystem::remove_all(temporary, ignored);
-        std::filesystem::remove_all(target, ignored);
         throw;
     }
 }

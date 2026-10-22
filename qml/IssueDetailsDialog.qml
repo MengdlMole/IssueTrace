@@ -387,7 +387,7 @@ Dialog {
                     color: palette.mid
                 }
                 Label {
-                    visible: root.controller.selectedIssue.timerRunning
+                    visible: root.controller.selectedIssue.timerRunning === true
                     text: "当前计时段正在运行"
                     color: palette.accent
                 }

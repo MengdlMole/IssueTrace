@@ -81,15 +81,26 @@ Frame {
                 valueRole: "value"
                 onActivated: draftSaveTimer.restart()
             }
-            Button {
+            Label {
+                Layout.fillWidth: true
+                text: "草稿自动保存 · Ctrl/⌘+Enter 记录"
+                color: palette.mid
+                font.pixelSize: 11
+                horizontalAlignment: Text.AlignRight
+                elide: Text.ElideLeft
+            }
+        }
+        Flow {
+            Layout.fillWidth: true
+            Layout.preferredHeight: childrenRect.height
+            spacing: 6
+            QuietButton {
                 text: "粘贴截图"
                 onClicked: if (controller.addTimelineEntryWithClipboardImage(
                     timelineType.currentValue, timelineInput.text)) timelineInput.clear()
             }
-            Button { text: "附件/日志…"; onClicked: attachmentDialog.open() }
-            Label { text: "草稿自动保存"; color: palette.mid; font.pixelSize: 11 }
-            Item { Layout.fillWidth: true }
-            Button {
+            QuietButton { text: "附件/日志…"; onClicked: attachmentDialog.open() }
+            QuietButton {
                 text: "记录进展"
                 enabled: timelineInput.text.trim().length > 0
                 onClicked: root.submit(true)

@@ -7,6 +7,7 @@
 #include <QQmlApplicationEngine>
 #include <QQmlComponent>
 #include <QQuickItem>
+#include <QQuickStyle>
 #include <QQuickWindow>
 #include <QSaveFile>
 #include <QTextStream>
@@ -14,6 +15,7 @@
 #include <QTimer>
 #include <QSystemTrayIcon>
 #include <QMenu>
+#include <QMessageBox>
 #include <QPainter>
 #include <qqml.h>
 
@@ -23,6 +25,7 @@
 #include <memory>
 
 int main(int argc, char* argv[]) {
+    QQuickStyle::setStyle(QStringLiteral("Fusion"));
     QApplication app(argc, argv);
     QApplication::setApplicationName(QStringLiteral("IssueTrace"));
     QApplication::setOrganizationName(QStringLiteral("IssueTrace"));
@@ -101,6 +104,8 @@ int main(int argc, char* argv[]) {
     QTimer::singleShot(0, &controller, &AppController::checkReminders);
     const auto arguments = QCoreApplication::arguments();
     if (arguments.contains(QStringLiteral("--verify-scroll-layout"))) {
+        window->setWidth(900);
+        window->setProperty("currentPage", 1);
         controller.createQuickIssue(QStringLiteral("界面滚动范围验证"), QString{});
         for (int index = 1; index <= 30; ++index) {
             controller.addTimelineEntry(
@@ -970,6 +975,27 @@ int main(int argc, char* argv[]) {
                 marker.commit();
             }
         }
+    }
+    const auto updatedFromOption = arguments.indexOf(QStringLiteral("--updated-from"));
+    const auto recoveredOption = arguments.indexOf(QStringLiteral("--update-recovered"));
+    if (updatedFromOption >= 0 && updatedFromOption + 1 < arguments.size()) {
+        const auto previousVersion = arguments.at(updatedFromOption + 1);
+        QTimer::singleShot(250, &app, [previousVersion] {
+            QMessageBox::information(
+                nullptr, QStringLiteral("IssueTrace 更新完成"),
+                QStringLiteral("已从 %1 更新到 %2。\n\n"
+                               "旧版程序保留在当前目录旁的 .previous 目录中。")
+                    .arg(previousVersion, QStringLiteral(ISSUETRACE_APP_VERSION)));
+        });
+    } else if (recoveredOption >= 0 && recoveredOption + 1 < arguments.size()) {
+        const auto logPath = QDir::toNativeSeparators(arguments.at(recoveredOption + 1));
+        QTimer::singleShot(250, &app, [logPath] {
+            QMessageBox::warning(
+                nullptr, QStringLiteral("IssueTrace 更新未完成"),
+                QStringLiteral("新版本未能安装或启动，IssueTrace 已恢复并重新打开旧版。\n\n"
+                               "详细日志：%1")
+                    .arg(logPath));
+        });
     }
     if (qEnvironmentVariableIsSet("ISSUETRACE_EXIT_AFTER_HEALTH")) {
         QTimer::singleShot(0, &app, &QCoreApplication::quit);

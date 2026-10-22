@@ -328,7 +328,21 @@ ApplicationWindow {
                         onClicked: App.selectedIssue.timerRunning
                             ? App.pauseSelectedIssueTimer() : App.startSelectedIssueTimer()
                     }
-                    Button { text: "导出事件"; onClicked: exportDialog.open() }
+                    RowLayout {
+                        spacing: 2
+                        Button {
+                            text: App.defaultExportPath.length > 0 ? "导出事件" : "导出事件…"
+                            onClicked: App.defaultExportPath.length > 0
+                                ? App.exportMarkdownToDefault() : exportDialog.open()
+                            ToolTip.visible: hovered && App.defaultExportPath.length > 0
+                            ToolTip.text: "导出到：" + App.defaultExportPath
+                        }
+                        ToolButton {
+                            text: "▾"
+                            Accessible.name: "导出选项"
+                            onClicked: exportMenu.popup()
+                        }
+                    }
                     QuietButton {
                         text: "删除事件"
                         onClicked: root.requestIssueDeletion(
@@ -757,6 +771,29 @@ ApplicationWindow {
         MenuItem { text: "导出事件列表 XLSX…"; onTriggered: xlsxExportDialog.open() }
         MenuItem { text: "从新版压缩包升级…"; onTriggered: updateArchiveDialog.open() }
     }
+    Menu {
+        id: exportMenu
+        MenuItem {
+            text: "导出到默认目录"
+            enabled: App.defaultExportPath.length > 0
+            onTriggered: App.exportMarkdownToDefault()
+        }
+        MenuItem {
+            text: "选择本次导出目录…"
+            onTriggered: exportDialog.open()
+        }
+        MenuSeparator {}
+        MenuItem {
+            text: App.defaultExportPath.length > 0
+                ? "更改默认导出目录…" : "设置默认导出目录…"
+            onTriggered: defaultExportDialog.open()
+        }
+        MenuItem {
+            text: "清除默认导出目录"
+            enabled: App.defaultExportPath.length > 0
+            onTriggered: App.clearDefaultExportPath()
+        }
+    }
 
     FolderDialog {
         id: workspaceDialog
@@ -794,6 +831,11 @@ ApplicationWindow {
         title: "选择事件 Markdown 导出位置"
         onAccepted: App.exportMarkdown(selectedFolder)
     }
+    FolderDialog {
+        id: defaultExportDialog
+        title: "设置事件 Markdown 默认导出位置"
+        onAccepted: App.setDefaultExportPath(selectedFolder)
+    }
     FileDialog {
         id: xlsxExportDialog
         title: "导出事件列表"
@@ -818,11 +860,14 @@ ApplicationWindow {
         modal: true
         anchors.centerIn: parent
         standardButtons: Dialog.Yes | Dialog.No
-        onAccepted: App.applyUpdate(root.pendingUpdateArchive)
+        onAccepted: {
+            timelineComposer.saveDraft()
+            App.applyUpdate(root.pendingUpdateArchive)
+        }
         Label {
             width: 460
             wrapMode: Text.Wrap
-            text: "IssueTrace 会校验包内文件并备份工作区，再替换和启动新版。包内哈希只能检查完整性，不能证明发布者身份；请只使用可信渠道取得且已单独核对 SHA-256 的压缩包。"
+            text: "IssueTrace 会先保存当前时间线草稿、校验工作区并创建备份，然后自动退出、替换程序并重新启动。若压缩包无效或新版启动失败，将恢复并重新打开旧版。包内哈希只能检查完整性，不能证明发布者身份；请只使用可信渠道取得且已单独核对 SHA-256 的压缩包。"
         }
     }
 }

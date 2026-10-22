@@ -70,6 +70,7 @@ int main() {
         0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a};
     const auto attachment = store.addAttachment(
         timeline.id, "现场截图.png", "image/png", "test-sha256", pngHeader);
+    store.renameAttachment(attachment.id, "现场[截图].png");
     const auto descriptionEntry = store.createTimelineEntry(
         issue.id, "_description_attachment", "事件描述图片");
     const auto descriptionAttachment = store.addAttachment(
@@ -108,7 +109,7 @@ int main() {
     assert(record.find("发现连接池等待时间明显升高") != std::string::npos);
     assert(record.find("先确认问题复现时间") <
            record.find("发现连接池等待时间明显升高"));
-    assert(record.find("![现场截图.png](图片/" +
+    assert(record.find("![现场\\[截图\\].png](图片/" +
                        exportedAttachmentName.generic_string() + ")") !=
            std::string::npos);
     assert(record.find("![原始反馈.png](图片/" +
@@ -120,10 +121,16 @@ int main() {
     assert(summary.find("上游连接池容量不足") == std::string::npos);
     assert(summary.find("发现连接池等待时间明显升高") == std::string::npos);
     assert(summary.find("现场截图.png") == std::string::npos);
-    assert(rejects([&] {
-        static_cast<void>(IssueExportService::exportMarkdown(
-            store, issue, form, summaryTemplate, output));
-    }));
+    const auto userFile = markdownFolder / "人工补充.md";
+    {
+        std::ofstream outputFile(userFile, std::ios::binary);
+        outputFile << "该文件不应被重复导出删除";
+    }
+    const auto repeatedFolder = IssueExportService::exportMarkdown(
+        store, *store.findIssue(issue.id), form, summaryTemplate, output);
+    assert(repeatedFolder == markdownFolder);
+    assert(readText(userFile) == "该文件不应被重复导出删除");
+    assert(std::filesystem::is_regular_file(markdownFolder / "事件记录.md"));
 
     const auto xlsx = IssueExportService::exportXlsx(
         store, {}, form, output / "问题清单.XLSX");

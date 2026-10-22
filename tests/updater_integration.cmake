@@ -17,6 +17,9 @@ function(make_package DIRECTORY VERSION HEALTHY)
             "if test \"$1\" = \"--update-health-marker\"; then\n"
             "  printf 'healthy\\n' > \"$2\"\n"
             "fi\n"
+            "if test \"$3\" = \"--update-recovered\"; then\n"
+            "  printf 'recovered\\n' > \"${TEST_ROOT}/recovery-launched\"\n"
+            "fi\n"
             "exit 0\n")
     else()
         file(WRITE "${DIRECTORY}/bin/IssueTrace" "#!/bin/sh\nexit 2\n")
@@ -82,6 +85,9 @@ if(NOT restored_manifest MATCHES "\\\"version\\\": \\\"0.2.0\\\"")
 endif()
 if(NOT restored_previous_manifest MATCHES "\\\"version\\\": \\\"0.1.0\\\"")
     message(FATAL_ERROR "Failed update lost the retained previous version")
+endif()
+if(NOT EXISTS "${TEST_ROOT}/recovery-launched")
+    message(FATAL_ERROR "Failed update did not relaunch the restored version")
 endif()
 
 file(REMOVE_RECURSE "${TEST_ROOT}")

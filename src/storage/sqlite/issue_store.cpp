@@ -1932,6 +1932,51 @@ std::vector<Attachment> IssueStore::listDescriptionAttachments(
     return result;
 }
 
+void IssueStore::renameAttachment(const std::string& id,
+                                  std::string displayName) {
+    if (displayName.empty()) throw std::invalid_argument("附件显示名称不能为空");
+    if (displayName.size() > 512 || std::any_of(
+            displayName.begin(), displayName.end(), [](const char value) {
+                return static_cast<unsigned char>(value) < 32;
+            })) {
+        throw std::invalid_argument("附件显示名称无效");
+    }
+
+    Statement owner(impl_->db_,
+        "SELECT t.issue_id FROM attachments a JOIN timeline_entries t "
+        "ON t.id=a.timeline_entry_id WHERE a.id=? AND a.deleted_at IS NULL");
+    bindText(owner.get(), 1, id);
+    if (sqlite3_step(owner.get()) != SQLITE_ROW) {
+        throw std::runtime_error("Attachment does not exist");
+    }
+    const auto issueId = columnText(owner.get(), 0);
+    const auto now = nowMilliseconds();
+    execute(impl_->db_, "BEGIN IMMEDIATE");
+    try {
+        Statement rename(impl_->db_,
+            "UPDATE attachments SET original_name=? WHERE id=? AND deleted_at IS NULL");
+        bindText(rename.get(), 1, displayName);
+        bindText(rename.get(), 2, id);
+        if (sqlite3_step(rename.get()) != SQLITE_DONE ||
+            sqlite3_changes(impl_->db_) != 1) {
+            throw std::runtime_error("Attachment does not exist");
+        }
+        Statement touch(impl_->db_,
+            "UPDATE issues SET updated_at=? WHERE id=? AND deleted_at IS NULL");
+        sqlite3_bind_int64(touch.get(), 1, now);
+        bindText(touch.get(), 2, issueId);
+        if (sqlite3_step(touch.get()) != SQLITE_DONE ||
+            sqlite3_changes(impl_->db_) != 1) {
+            throw std::runtime_error("Issue does not exist");
+        }
+        refreshSearchDocument(impl_->db_, issueId);
+        execute(impl_->db_, "COMMIT");
+    } catch (...) {
+        execute(impl_->db_, "ROLLBACK");
+        throw;
+    }
+}
+
 void IssueStore::softDeleteAttachment(const std::string& id) {
     Statement owner(impl_->db_,
         "SELECT t.issue_id FROM attachments a JOIN timeline_entries t "

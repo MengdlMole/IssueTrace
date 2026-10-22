@@ -34,6 +34,7 @@ class AppController final : public QObject {
     Q_PROPERTY(QStringList assigneeOptions READ assigneeOptions NOTIFY fieldOptionsChanged)
     Q_PROPERTY(QStringList groupOptions READ groupOptions NOTIFY fieldOptionsChanged)
     Q_PROPERTY(QString workspacePath READ workspacePath NOTIFY workspacePathChanged)
+    Q_PROPERTY(QString defaultExportPath READ defaultExportPath NOTIFY defaultExportPathChanged)
     Q_PROPERTY(QString appVersion READ appVersion CONSTANT)
     Q_PROPERTY(QString status READ status NOTIFY statusChanged)
 
@@ -62,6 +63,7 @@ public:
     [[nodiscard]] QStringList assigneeOptions() const { return assigneeOptions_; }
     [[nodiscard]] QStringList groupOptions() const { return groupOptions_; }
     [[nodiscard]] QString workspacePath() const { return workspacePath_; }
+    [[nodiscard]] QString defaultExportPath() const { return defaultExportPath_; }
     [[nodiscard]] QString appVersion() const;
     [[nodiscard]] QString status() const { return status_; }
 
@@ -98,6 +100,12 @@ public:
     Q_INVOKABLE void pasteScreenshot(const QString& timelineEntryId);
     Q_INVOKABLE void attachFile(const QString& timelineEntryId,
                                 const QUrl& sourceFile);
+    Q_INVOKABLE bool attachText(const QString& timelineEntryId,
+                                const QString& displayName,
+                                const QString& content);
+    Q_INVOKABLE bool renameAttachment(const QString& id,
+                                      const QString& displayName);
+    Q_INVOKABLE void copyAttachmentAbsolutePath(const QUrl& file);
     Q_INVOKABLE void openAttachment(const QUrl& file);
     Q_INVOKABLE void deleteAttachment(const QString& id);
     Q_INVOKABLE bool addDescriptionClipboardImage();
@@ -150,6 +158,9 @@ public:
                                         const QString& sort,
                                         const QString& text = {});
     Q_INVOKABLE void exportMarkdown(const QUrl& destination);
+    Q_INVOKABLE void exportMarkdownToDefault();
+    Q_INVOKABLE bool setDefaultExportPath(const QUrl& destination);
+    Q_INVOKABLE void clearDefaultExportPath();
     Q_INVOKABLE void exportXlsx(const QUrl& destination);
     Q_INVOKABLE void verifyWorkspace();
     Q_INVOKABLE void backupWorkspace(const QUrl& destination);
@@ -172,6 +183,7 @@ signals:
     void formFieldsChanged();
     void fieldOptionsChanged();
     void workspacePathChanged();
+    void defaultExportPathChanged();
     void statusChanged();
     void reminderDue(const QString& issueId, const QString& title,
                      const QString& message);
@@ -217,6 +229,7 @@ private:
     issuetrace::IssueQuery activeQuery_;
     issuetrace::IssueQuery editorQuery_;
     QString workspacePath_;
+    QString defaultExportPath_;
     QString status_{QStringLiteral("正在打开工作区…")};
     QSet<QString> notifiedReminders_;
 };

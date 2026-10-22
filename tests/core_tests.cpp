@@ -255,10 +255,16 @@ void testIssueStoreCrudAndPersistence() {
         attachmentRelativePath = attachment.relativePath;
         assert(std::filesystem::exists(root / attachment.relativePath));
         assert(store.listAttachments(note.id).size() == 1);
+        store.renameAttachment(attachment.id, "连接池截图.png");
+        const auto renamedAttachment = store.listAttachments(note.id).front();
+        assert(renamedAttachment.originalName == "连接池截图.png");
+        assert(renamedAttachment.relativePath == attachment.relativePath);
+        assert(std::filesystem::exists(root / attachment.relativePath));
 
         assert(store.searchIssues({"支付接口", "", "", ""}).size() == 1);
         assert(store.searchIssues({"正在检查连接池", "", "", ""}).size() == 1);
-        assert(store.searchIssues({"排查截图", "", "", ""}).size() == 1);
+        assert(store.searchIssues({"排查截图", "", "", ""}).empty());
+        assert(store.searchIssues({"连接池截图", "", "", ""}).size() == 1);
         assert(store.searchIssues({"", "investigating", "支付", "李四"}).size() == 1);
         assert(store.searchIssues({"", "resolved", "", ""}).empty());
         const auto activityBeforeReminder = store.findIssue(id)->updatedAt;
@@ -365,7 +371,7 @@ void testIssueStoreCrudAndPersistence() {
 
         reopened.softDeleteAttachment(attachmentId);
         assert(reopened.listAttachments(entry.id).empty());
-        assert(reopened.searchIssues({"排查截图", "", "", ""}).empty());
+        assert(reopened.searchIssues({"连接池截图", "", "", ""}).empty());
         reopened.softDeleteIssue(id);
         assert(reopened.listIssues().empty());
         assert(reopened.listDeletedIssues().size() == 1);
