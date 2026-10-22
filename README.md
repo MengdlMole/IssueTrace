@@ -224,6 +224,50 @@ project(IssueTrace VERSION 2.1.0 LANGUAGES C CXX)
 
 输出统一位于 `build/artifacts/`。未经签名、公证或目标系统原生验收的包保留 `-dev` 后缀。
 
+`build-native.sh` 必须在名称对应的目标系统上运行：macOS 脚本在 macOS
+运行，Linux 脚本在 Linux 实机、虚拟机或 Linux CI 中运行。给 Linux
+脚本传入 macOS 的 `/usr` 不会形成交叉编译环境。脚本会自动丢弃因项目
+目录移动或重命名而失效的本平台 CMake 构建缓存，不影响源码和工作区。
+
+### 在 macOS 构建 Linux 包
+
+macOS 通过开源的 Podman，或 Docker CLI 配合 Colima，启动目标架构的
+Linux 容器并在其中执行原生构建。默认生成 Linux x86_64 开发包：
+
+```sh
+# 二选一准备容器运行环境
+brew install podman
+podman machine init
+podman machine start
+
+# 或：brew install docker colima && colima start
+
+./packaging/portable/linux/build-cross-macos.sh
+```
+
+需要 Linux arm64 包时执行：
+
+```sh
+./packaging/portable/linux/build-cross-macos.sh arm64
+```
+
+脚本会从已启动的 Podman、Docker/Colima 中自动选择可用引擎。需要明确指定
+时可设置 `ISSUETRACE_CONTAINER_ENGINE=podman` 或
+`ISSUETRACE_CONTAINER_ENGINE=docker`；Apple Silicon 模拟构建 x86_64 时
+默认限制为 2 个并行任务，可通过 `ISSUETRACE_BUILD_JOBS` 调整。也可把
+版本号作为第二个参数传入，例如：
+
+```sh
+ISSUETRACE_CONTAINER_ENGINE=docker ISSUETRACE_BUILD_JOBS=4 \
+  ./packaging/portable/linux/build-cross-macos.sh x86_64 2.1.0
+```
+
+首次运行会构建包含 Qt 6.11.1、GCC、CMake 和 Ninja 的 Linux 构建镜像，
+需要联网下载容器基础镜像及 Qt 开源二进制包；后续会复用本地镜像缓存。
+容器内会完成 Release 编译、自动化测试、Qt 依赖部署、完整归档以及包内
+升级和界面冒烟验证。输出位于 `build/artifacts/` 并保留 `-dev` 标记；
+公开发布前仍需在真实 Linux X11 和 Wayland 环境中人工验收。
+
 ### 在 macOS 交叉构建 Windows 11 包
 
 macOS 可以生成供 Windows 11 x86_64 解压运行的完整便携 ZIP。构建前需要：

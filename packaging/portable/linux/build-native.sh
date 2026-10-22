@@ -5,6 +5,13 @@ script_dir="$(cd "$(dirname "$0")" && pwd)"
 repo_dir="$(cd "$script_dir/../../.." && pwd)"
 qt_prefix="${1:-/usr}"
 version="${2:-$(sed -n 's/^project(IssueTrace VERSION \([^ ]*\).*/\1/p' "$repo_dir/CMakeLists.txt")}"
+host_system="$(uname -s)"
+if test "$host_system" != Linux; then
+  printf '%s\n' \
+    "This is a Linux native build script, but the current host is $host_system." \
+    "Run it on Linux (physical machine, VM, or Linux CI). A macOS Qt prefix such as /usr cannot produce a Linux portable package." >&2
+  exit 1
+fi
 machine="$(uname -m)"
 case "$machine" in
   x86_64|amd64) architecture=x86_64 ;;
@@ -15,8 +22,22 @@ build_dir="$repo_dir/build/linux-$architecture-release"
 stage_name="IssueTrace-$version-linux-$architecture"
 stage_dir="$repo_dir/build/portable/$stage_name"
 artifact_dir="$repo_dir/build/artifacts"
-artifact="$artifact_dir/$stage_name.tar.gz"
+artifact_suffix="${ISSUETRACE_ARTIFACT_SUFFIX:-}"
+artifact="$artifact_dir/$stage_name$artifact_suffix.tar.gz"
 cached_xlsxwriter="$repo_dir/build/core-debug/_deps/libxlsxwriter-src"
+
+# CMake caches absolute source paths. If the repository was moved or renamed,
+# discard only this generated build tree and configure it again at the current
+# source location.
+cache_file="$build_dir/CMakeCache.txt"
+if test -f "$cache_file"; then
+  cached_source="$(sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "$cache_file")"
+  if test -n "$cached_source" && test "$cached_source" != "$repo_dir"; then
+    printf 'Discarding stale Linux build cache (%s -> %s)\n' \
+      "$cached_source" "$repo_dir"
+    cmake -E rm -rf "$build_dir"
+  fi
+fi
 
 configure_args=()
 xlsxwriter_source="$build_dir/_deps/libxlsxwriter-src"
@@ -28,6 +49,13 @@ cmake -S "$repo_dir" -B "$build_dir" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release -DISSUETRACE_BUILD_DESKTOP=ON \
   -DCMAKE_PREFIX_PATH="$qt_prefix" "${configure_args[@]}"
 cmake --build "$build_dir" --parallel
+for test_workspace in \
+    scroll-workspace status-workspace custom-reminder-workspace \
+    description-image-workspace tracked-duration-workspace \
+    metadata-save-workspace lifecycle-calendar-workspace \
+    two-pane-navigation-workspace; do
+  cmake -E rm -rf "$build_dir/$test_workspace"
+done
 ctest --test-dir "$build_dir" --output-on-failure
 cmake -E rm -rf "$stage_dir"
 cmake --install "$build_dir" --prefix "$stage_dir"
@@ -55,13 +83,30 @@ else
   qtpaths_command=qtpaths
 fi
 qt_version="$("$qtpaths_command" --query QT_VERSION)"
+qt_plugins="$("$qtpaths_command" --query QT_INSTALL_PLUGINS)"
+offscreen_plugin="$qt_plugins/platforms/libqoffscreen.so"
+if test ! -f "$offscreen_plugin"; then
+  printf 'Required Qt offscreen platform plugin was not found: %s\n' \
+    "$offscreen_plugin" >&2
+  exit 1
+fi
+cmake -E make_directory "$stage_dir/plugins/platforms"
+cmake -E copy "$offscreen_plugin" "$stage_dir/plugins/platforms/libqoffscreen.so"
 sqlite_version="$(sqlite3 --version 2>/dev/null | awk '{print $1}' || printf 'system')"
 zlib_version="$(pkg-config --modversion zlib 2>/dev/null || printf 'system')"
 cmake -E make_directory "$stage_dir/licenses/Qt"
-if test -d "$qt_prefix/share/qt6/LICENSES"; then
-  cmake -E copy_directory "$qt_prefix/share/qt6/LICENSES" "$stage_dir/licenses/Qt"
-elif test -d "$qt_prefix/share/qt/LICENSES"; then
-  cmake -E copy_directory "$qt_prefix/share/qt/LICENSES" "$stage_dir/licenses/Qt"
+qt_licenses=""
+for candidate in "$qt_prefix/LICENSES" "$qt_prefix/licenses" \
+    "$qt_prefix/share/qt6/LICENSES" "$qt_prefix/share/qt/LICENSES"; do
+  if test -d "$candidate"; then
+    qt_licenses="$candidate"
+    break
+  fi
+done
+if test -n "$qt_licenses"; then
+  cmake -E copy_directory "$qt_licenses" "$stage_dir/licenses/Qt"
+else
+  printf 'Qt did not provide a separate LICENSES directory; using the root GPL license and THIRD_PARTY_NOTICES.md.\n' >&2
 fi
 cmake -E copy "$xlsxwriter_source/License.txt" \
   "$stage_dir/licenses/libxlsxwriter-License.txt"
@@ -77,3 +122,8 @@ cmake -E chdir "$(dirname "$stage_dir")" cmake -E tar czf "$artifact" \
   -- "$stage_name"
 cmake -DARTIFACT="$artifact" \
   -P "$repo_dir/packaging/generate-archive-checksum.cmake"
+cmake -DTEST_ROOT="$repo_dir/build/portable-smoke/linux-$architecture" \
+  -DARCHIVE="$artifact" -DPACKAGE_NAME="$stage_name" -DVERSION="$version" \
+  -DEXECUTABLE_RELATIVE=bin/IssueTrace \
+  -DUPDATER_RELATIVE=bin/IssueTraceUpdater \
+  -P "$repo_dir/tests/portable_package_smoke.cmake"

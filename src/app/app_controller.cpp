@@ -1014,13 +1014,16 @@ void AppController::refreshIssues() {
                 {QStringLiteral("createdAt"),
                  QDateTime::fromMSecsSinceEpoch(issue.createdAt).toString(
                      QStringLiteral("yyyy-MM-dd HH:mm"))},
-                {QStringLiteral("createdAtMs"), issue.createdAt},
+                {QStringLiteral("createdAtMs"),
+                 static_cast<qlonglong>(issue.createdAt)},
                 {QStringLiteral("resolvedAt"), issue.resolvedAt
                     ? QDateTime::fromMSecsSinceEpoch(*issue.resolvedAt).toString(
                           QStringLiteral("yyyy-MM-dd HH:mm"))
                     : QString{}},
                 {QStringLiteral("resolvedAtMs"),
-                 issue.resolvedAt ? QVariant::fromValue(*issue.resolvedAt) : QVariant{}}});
+                 issue.resolvedAt
+                     ? QVariant::fromValue(static_cast<qlonglong>(*issue.resolvedAt))
+                     : QVariant{}}});
         }
         calendarIssues_ = std::move(calendar);
         emit calendarIssuesChanged();
@@ -1950,13 +1953,15 @@ void AppController::refreshSelectedTimeSessions() {
                 {QStringLiteral("startedAt"),
                  QDateTime::fromMSecsSinceEpoch(session.startedAt).toString(
                      QStringLiteral("yyyy-MM-dd HH:mm:ss"))},
-                {QStringLiteral("startedAtMs"), session.startedAt},
+                {QStringLiteral("startedAtMs"),
+                 static_cast<qlonglong>(session.startedAt)},
                 {QStringLiteral("endedAt"), session.endedAt
                     ? QDateTime::fromMSecsSinceEpoch(*session.endedAt).toString(
                           QStringLiteral("yyyy-MM-dd HH:mm:ss"))
                     : QStringLiteral("计时中")},
                 {QStringLiteral("endedAtMs"), session.endedAt
-                    ? QVariant::fromValue(*session.endedAt) : QVariant{}},
+                    ? QVariant::fromValue(static_cast<qlonglong>(*session.endedAt))
+                    : QVariant{}},
                 {QStringLiteral("durationMilliseconds"),
                  std::max<qint64>(0, end - session.startedAt)},
                 {QStringLiteral("running"), !session.endedAt.has_value()}});
@@ -1978,14 +1983,16 @@ void AppController::refreshTimeline() {
             value.insert(QStringLiteral("occurredAt"),
                          QDateTime::fromMSecsSinceEpoch(entry.occurredAt).toString(
                              QStringLiteral("yyyy-MM-dd HH:mm:ss")));
-            value.insert(QStringLiteral("occurredAtMs"), entry.occurredAt);
+            value.insert(QStringLiteral("occurredAtMs"),
+                         static_cast<qlonglong>(entry.occurredAt));
             QVariantList attachments;
             for (const auto& attachment : store_->listAttachments(entry.id)) {
                 QVariantMap item;
                 item.insert(QStringLiteral("id"), fromUtf8(attachment.id));
                 item.insert(QStringLiteral("name"), fromUtf8(attachment.originalName));
                 item.insert(QStringLiteral("mimeType"), fromUtf8(attachment.mimeType));
-                item.insert(QStringLiteral("size"), attachment.byteSize);
+                item.insert(QStringLiteral("size"),
+                            static_cast<qlonglong>(attachment.byteSize));
                 item.insert(QStringLiteral("sha256"), fromUtf8(attachment.sha256));
                 const auto absolute = nativePath(workspacePath_) /
                                       std::filesystem::path(attachment.relativePath);
@@ -2031,7 +2038,9 @@ QVariantMap AppController::toVariantMap(const issuetrace::StoredIssue& issue) co
                             QStringLiteral("yyyy-MM-dd HH:mm"))
                       : QString{});
     result.insert(QStringLiteral("resolvedAtMs"),
-                  issue.resolvedAt ? QVariant::fromValue(*issue.resolvedAt) : QVariant{});
+                  issue.resolvedAt
+                      ? QVariant::fromValue(static_cast<qlonglong>(*issue.resolvedAt))
+                      : QVariant{});
     result.insert(QStringLiteral("updatedAt"),
                   QDateTime::fromMSecsSinceEpoch(issue.updatedAt).toString(
                       QStringLiteral("yyyy-MM-dd HH:mm")));
@@ -2039,8 +2048,10 @@ QVariantMap AppController::toVariantMap(const issuetrace::StoredIssue& issue) co
                   QDateTime::fromMSecsSinceEpoch(issue.createdAt).toString(
                       QStringLiteral("yyyy-MM-dd HH:mm")));
     result.insert(QStringLiteral("created_at"), result.value(QStringLiteral("createdAt")));
-    result.insert(QStringLiteral("createdAtMs"), issue.createdAt);
-    result.insert(QStringLiteral("updatedAtMs"), issue.updatedAt);
+    result.insert(QStringLiteral("createdAtMs"),
+                  static_cast<qlonglong>(issue.createdAt));
+    result.insert(QStringLiteral("updatedAtMs"),
+                  static_cast<qlonglong>(issue.updatedAt));
     const auto now = QDateTime::currentMSecsSinceEpoch();
     result.insert(QStringLiteral("ageText"), elapsedText(issue.createdAt, now));
     result.insert(QStringLiteral("statusDurationText"), elapsedText(
@@ -2050,12 +2061,15 @@ QVariantMap AppController::toVariantMap(const issuetrace::StoredIssue& issue) co
         ? QDateTime::fromMSecsSinceEpoch(*issue.remindAt).toString(
               QStringLiteral("yyyy-MM-dd HH:mm")) : QString{});
     result.insert(QStringLiteral("reminderDue"), issue.remindAt && *issue.remindAt <= now);
-    result.insert(QStringLiteral("trackedMilliseconds"), issue.trackedMilliseconds);
+    result.insert(QStringLiteral("trackedMilliseconds"),
+                  static_cast<qlonglong>(issue.trackedMilliseconds));
     result.insert(QStringLiteral("timerRunning"), issue.timerStartedAt.has_value());
-    result.insert(QStringLiteral("timerStartedAtMs"), issue.timerStartedAt.value_or(0));
+    result.insert(QStringLiteral("timerStartedAtMs"),
+                  static_cast<qlonglong>(issue.timerStartedAt.value_or(0)));
     result.insert(QStringLiteral("trackedTotalMilliseconds"),
-        issue.trackedMilliseconds + (issue.timerStartedAt
-            ? std::max<std::int64_t>(0, now - *issue.timerStartedAt) : 0));
+        static_cast<qlonglong>(issue.trackedMilliseconds +
+            (issue.timerStartedAt
+                ? std::max<std::int64_t>(0, now - *issue.timerStartedAt) : 0)));
     result.insert(QStringLiteral("deletedAt"), issue.deletedAt
         ? QDateTime::fromMSecsSinceEpoch(*issue.deletedAt).toString(
               QStringLiteral("yyyy-MM-dd HH:mm:ss")) : QString{});

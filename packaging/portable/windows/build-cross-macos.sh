@@ -21,6 +21,19 @@ test -f "$qt_host/lib/cmake/Qt6/Qt6Config.cmake"
 command -v x86_64-w64-mingw32-g++ >/dev/null
 command -v x86_64-w64-mingw32-objdump >/dev/null
 
+# CMake caches the absolute source directory. A repository rename or move
+# makes that build tree unusable, so discard only the generated Windows tree
+# and configure it again from the current checkout.
+cache_file="$build_dir/CMakeCache.txt"
+if test -f "$cache_file"; then
+  cached_source="$(sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "$cache_file")"
+  if test -n "$cached_source" && test "$cached_source" != "$repo_dir"; then
+    printf 'Discarding stale Windows build cache (%s -> %s)\n' \
+      "$cached_source" "$repo_dir"
+    cmake -E rm -rf "$build_dir"
+  fi
+fi
+
 # A stale staged QML tree can be discovered by Qt's import scanner during the
 # next configure. Remove it before configuration as well as before installation.
 cmake -E rm -rf "$stage_dir"
@@ -33,6 +46,7 @@ fi
 cmake -S "$repo_dir" -B "$build_dir" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DISSUETRACE_BUILD_DESKTOP=ON \
+  -DQT_QML_NO_CACHEGEN=ON \
   -DCMAKE_TOOLCHAIN_FILE="$qt_target/lib/cmake/Qt6/qt.toolchain.cmake" \
   -DQT_CHAINLOAD_TOOLCHAIN_FILE="$toolchain" \
   -DQT_HOST_PATH="$qt_host" \

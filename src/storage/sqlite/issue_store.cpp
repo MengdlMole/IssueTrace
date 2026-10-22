@@ -1058,8 +1058,10 @@ void IssueStore::setIssueTrackedMilliseconds(
                 bindText(sessions.get(), 1, id);
                 while (remaining > 0 &&
                        sqlite3_step(sessions.get()) == SQLITE_ROW) {
-                    const auto startedAt = sqlite3_column_int64(sessions.get(), 1);
-                    const auto endedAt = sqlite3_column_int64(sessions.get(), 2);
+                    const auto startedAt = static_cast<std::int64_t>(
+                        sqlite3_column_int64(sessions.get(), 1));
+                    const auto endedAt = static_cast<std::int64_t>(
+                        sqlite3_column_int64(sessions.get(), 2));
                     const auto shrink = std::min(remaining, endedAt - startedAt);
                     changes.push_back({columnText(sessions.get(), 0), startedAt,
                                        endedAt - shrink});

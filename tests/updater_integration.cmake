@@ -41,16 +41,29 @@ function(make_archive VERSION HEALTHY OUTPUT)
     set(directory "${TEST_ROOT}/incoming/${name}")
     file(REMOVE_RECURSE "${TEST_ROOT}/incoming")
     make_package("${directory}" "${VERSION}" "${HEALTHY}")
-    execute_process(
-        COMMAND "${CMAKE_COMMAND}" -E tar cf "${OUTPUT}" --format=zip -- "${name}"
-        WORKING_DIRECTORY "${TEST_ROOT}/incoming"
-        COMMAND_ERROR_IS_FATAL ANY)
+    if(PLATFORM STREQUAL "linux")
+        execute_process(
+            COMMAND "${CMAKE_COMMAND}" -E tar czf "${OUTPUT}" -- "${name}"
+            WORKING_DIRECTORY "${TEST_ROOT}/incoming"
+            COMMAND_ERROR_IS_FATAL ANY)
+    else()
+        execute_process(
+            COMMAND "${CMAKE_COMMAND}" -E tar cf "${OUTPUT}" --format=zip -- "${name}"
+            WORKING_DIRECTORY "${TEST_ROOT}/incoming"
+            COMMAND_ERROR_IS_FATAL ANY)
+    endif()
 endfunction()
 
 make_package("${TEST_ROOT}/IssueTrace-current" "0.1.0" TRUE)
-make_archive("0.2.0" TRUE "${TEST_ROOT}/update-success.zip")
+if(PLATFORM STREQUAL "linux")
+    set(archive_extension "tar.gz")
+else()
+    set(archive_extension "zip")
+endif()
+make_archive("0.2.0" TRUE
+    "${TEST_ROOT}/update-success.${archive_extension}")
 execute_process(COMMAND "${UPDATER}"
-    --archive "${TEST_ROOT}/update-success.zip"
+    --archive "${TEST_ROOT}/update-success.${archive_extension}"
     --install-root "${TEST_ROOT}/IssueTrace-current"
     --executable "bin/IssueTrace"
     --wait-pid 99999999
@@ -67,9 +80,10 @@ if(NOT previous_manifest MATCHES "\\\"version\\\": \\\"0.1.0\\\"")
     message(FATAL_ERROR "Previous version was not retained")
 endif()
 
-make_archive("0.3.0" FALSE "${TEST_ROOT}/update-failure.zip")
+make_archive("0.3.0" FALSE
+    "${TEST_ROOT}/update-failure.${archive_extension}")
 execute_process(COMMAND "${UPDATER}"
-    --archive "${TEST_ROOT}/update-failure.zip"
+    --archive "${TEST_ROOT}/update-failure.${archive_extension}"
     --install-root "${TEST_ROOT}/IssueTrace-current"
     --executable "bin/IssueTrace"
     --wait-pid 99999999

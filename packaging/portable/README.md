@@ -40,4 +40,16 @@ IssueTrace 只分发完整、解压即用的压缩包，不提供安装器、自
 7. 生成 SHA-256、SBOM 和完整第三方许可包；
 8. 发布后不得覆盖同版本压缩包。
 
+各平台的 `build-native` 脚本只能在对应操作系统上运行。Linux 包必须在
+Linux 实机、虚拟机或 Linux CI 中构建；在 macOS 上传入 `/usr` 仅改变
+依赖搜索前缀，不会生成 Linux 二进制。若仓库移动或重命名，原生脚本会
+删除对应平台下记录旧源码绝对路径的生成目录并重新配置。
+
+macOS 可以运行 `linux/build-cross-macos.sh [x86_64|arm64]`，通过 Podman
+或 Docker CLI + Colima 启动目标架构 Linux 容器。该流程在容器内执行
+Linux 原生构建、测试、部署和包内冒烟验证，输出带 `-dev` 的 tar.gz；
+它不代替真实 X11/Wayland 桌面的人工验收。
+可用 `ISSUETRACE_CONTAINER_ENGINE` 明确指定 `podman` 或 `docker`，用
+`ISSUETRACE_BUILD_JOBS` 调整默认的 2 路并行构建。
+
 完整发布门槛和当前验收状态见 `docs/release-checklist.md`。
