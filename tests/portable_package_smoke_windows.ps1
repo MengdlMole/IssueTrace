@@ -19,17 +19,49 @@ function Invoke-Checked {
     }
 }
 
+function Invoke-DeskCheck([string]$Executable, [string]$Check) {
+    $startInfo = [Diagnostics.ProcessStartInfo]::new()
+    $startInfo.FileName = $Executable
+    $startInfo.UseShellExecute = $false
+    $startInfo.ArgumentList.Add($Check)
+    $process = [Diagnostics.Process]::Start($startInfo)
+    try {
+        if (-not $process.WaitForExit(30000)) {
+            $process.Kill($true)
+            $process.WaitForExit()
+            throw "Packaged Desk check timed out: $Check"
+        }
+        if ($process.ExitCode -ne 0) {
+            throw "Packaged Desk check $Check failed with exit code $($process.ExitCode)."
+        }
+    } finally {
+        $process.Dispose()
+    }
+}
+
+function Remove-SmokeDirectory([string]$Path) {
+    for ($attempt = 1; $attempt -le 10; $attempt++) {
+        if (-not (Test-Path -LiteralPath $Path)) { return }
+        try {
+            Remove-Item -LiteralPath $Path -Recurse -Force
+            return
+        } catch {
+            if ($attempt -eq 10) { throw }
+            Start-Sleep -Milliseconds 250
+        }
+    }
+}
+
 $TestRoot = [IO.Path]::GetFullPath($TestRoot)
 $Archive = [IO.Path]::GetFullPath($Archive)
 if (-not (Test-Path -LiteralPath $Archive -PathType Leaf)) {
     throw "Portable archive does not exist: $Archive"
 }
-if (Test-Path -LiteralPath $TestRoot) {
-    Remove-Item -LiteralPath $TestRoot -Recurse -Force
-}
+Remove-SmokeDirectory $TestRoot
 $currentRoot = Join-Path $TestRoot "current"
 New-Item -ItemType Directory -Path $currentRoot -Force | Out-Null
 
+$verified = $false
 try {
     Push-Location $currentRoot
     try { Invoke-Checked cmake.exe -E tar xf $Archive } finally { Pop-Location }
@@ -57,6 +89,7 @@ try {
         }
         Invoke-Checked $updater --archive $Archive --install-root $installRoot `
             --executable "IssueTrace.exe" --wait-pid "4294967294"
+        Remove-Item Env:ISSUETRACE_EXIT_AFTER_HEALTH
 
         $updatedManifest = [IO.File]::ReadAllText(
             (Join-Path $installRoot "release-manifest.json"))
@@ -74,27 +107,32 @@ try {
             throw "Packaged CLI could not start with the expected version."
         }
 
+        $desk = Join-Path $installRoot "IssueTrace.exe"
         $env:ISSUETRACE_WORKSPACE = Join-Path $TestRoot "scroll-workspace"
-        Invoke-Checked (Join-Path $installRoot "IssueTrace.exe") --verify-scroll-layout
+        Invoke-DeskCheck $desk '--verify-scroll-layout'
         $env:ISSUETRACE_WORKSPACE = Join-Path $TestRoot "status-workspace"
-        Invoke-Checked (Join-Path $installRoot "IssueTrace.exe") --verify-status-refresh
+        Invoke-DeskCheck $desk '--verify-status-refresh'
         $env:ISSUETRACE_WORKSPACE = Join-Path $TestRoot "custom-reminder-workspace"
-        Invoke-Checked (Join-Path $installRoot "IssueTrace.exe") --verify-custom-reminder
+        Invoke-DeskCheck $desk '--verify-custom-reminder'
         $env:ISSUETRACE_WORKSPACE = Join-Path $TestRoot "metadata-save-workspace"
-        Invoke-Checked (Join-Path $installRoot "IssueTrace.exe") --verify-explicit-metadata-save
+        Invoke-DeskCheck $desk '--verify-explicit-metadata-save'
         $env:ISSUETRACE_WORKSPACE = Join-Path $TestRoot "lifecycle-calendar-workspace"
-        Invoke-Checked (Join-Path $installRoot "IssueTrace.exe") --verify-lifecycle-calendar
+        Invoke-DeskCheck $desk '--verify-lifecycle-calendar'
         $env:ISSUETRACE_WORKSPACE = Join-Path $TestRoot "material-import-workspace"
         $env:ISSUETRACE_TEST_CLI = Join-Path $installRoot "issuetrace-cli.exe"
-        Invoke-Checked (Join-Path $installRoot "IssueTrace.exe") --verify-material-import
+        Invoke-DeskCheck $desk '--verify-material-import'
     } finally {
         $env:ISSUETRACE_EXIT_AFTER_HEALTH = $oldExitAfterHealth
         $env:ISSUETRACE_WORKSPACE = $oldWorkspace
         $env:QT_QPA_PLATFORM = $oldQpaPlatform
         $env:ISSUETRACE_TEST_CLI = $oldTestCli
     }
+    $verified = $true
 } finally {
-    if (Test-Path -LiteralPath $TestRoot) {
-        Remove-Item -LiteralPath $TestRoot -Recurse -Force
+    try {
+        Remove-SmokeDirectory $TestRoot
+    } catch {
+        if ($verified) { throw }
+        Write-Warning "Could not clean the portable smoke directory: $($_.Exception.Message)"
     }
 }
