@@ -339,10 +339,37 @@ jobs:
             echo "A release already exists for $RELEASE_TAG" >&2
             exit 1
           fi
+          tag_path="refs/tags/$RELEASE_TAG"
+          remote="https://github.com/$GITHUB_REPOSITORY.git"
+          refs=$(git ls-remote --tags "$remote" "$tag_path" "$tag_path^{}")
+          tagged_commit=$(printf '%s\n' "$refs" | awk -v ref="$tag_path" '
+            $2 == ref { tag = $1 } $2 == ref "^{}" { commit = $1 }
+            END { if (commit != "") print commit; else print tag }')
           if [[ "$CREATE_TAG" == true ]]; then
-            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
-              -f "ref=refs/tags/$RELEASE_TAG" -f "sha=$RELEASE_SOURCE_REF" >/dev/null
+            if [[ -z "$tagged_commit" ]]; then
+              if ! output=$(gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+                  -f "ref=$tag_path" -f "sha=$RELEASE_SOURCE_REF" 2>&1); then
+                printf '::error::Tag creation failed for %s. See GitHub CLI output.\n' "$RELEASE_TAG"
+                printf '%s\n' "$output" >&2
+                exit 1
+              fi
+              tagged_commit="$RELEASE_SOURCE_REF"
+            fi
           fi
-          gh release create "$RELEASE_TAG" release-assets/* \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --draft --prerelease \
-            --title "IssueTrace Desk $RELEASE_TAG" --generate-notes
+          if [[ "$tagged_commit" != "$RELEASE_SOURCE_REF" ]]; then
+            echo "::error::$RELEASE_TAG does not point to the verified build commit"
+            exit 1
+          fi
+          if ! output=$(gh release create "$RELEASE_TAG" release-assets/* \
+              --repo "$GITHUB_REPOSITORY" --verify-tag --draft --prerelease \
+              --title "IssueTrace Desk $RELEASE_TAG" --generate-notes 2>&1); then
+            message=${output//$'\r'/}
+            message=${message//%/%25}
+            message=${message//$'\n'/%0A}
+            printf '::error::Draft creation failed for %s. %s\n' "$RELEASE_TAG" "$message"
+            exit 1
+          fi
+          printf '%s\n' "$output"
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --json isDraft,isPrerelease,assets |
+            jq -e '.isDraft and .isPrerelease and (.assets | length == 10)'
