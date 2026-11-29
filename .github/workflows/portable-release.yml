@@ -23,13 +23,18 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' ||
       startsWith(github.event.head_commit.message, 'release: build Desk v') ||
-      startsWith(github.event.head_commit.message, 'release: prepare Desk v')
+      startsWith(github.event.head_commit.message, 'release: prepare Desk v') ||
+      startsWith(github.event.head_commit.message, 'release: assemble Desk v')
     runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
     outputs:
       version: ${{ steps.check.outputs.version }}
       release_tag: ${{ steps.check.outputs.release_tag }}
       source_ref: ${{ steps.check.outputs.source_ref }}
       create_tag: ${{ steps.check.outputs.create_tag }}
+      reuse_run: ${{ steps.check.outputs.reuse_run }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -37,6 +42,8 @@ jobs:
       - name: Verify tag and application version
         id: check
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           version=$(sed -nE 's/^project\(IssueTrace VERSION ([0-9]+\.[0-9]+\.[0-9]+) LANGUAGES .*/\1/p' CMakeLists.txt)
@@ -47,30 +54,51 @@ jobs:
           release_tag=''
           source_ref="$GITHUB_SHA"
           create_tag=false
+          reuse_run=''
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
             release_tag="v$version"
+            subject="$(git log -1 --format=%s)"
             if [[ "$GITHUB_REF_TYPE" == tag ]]; then
               test "$GITHUB_REF_NAME" = "$release_tag"
-            elif [[ "$(git log -1 --format=%s)" == "release: prepare Desk $release_tag" ]]; then
+            elif [[ "$subject" == "release: prepare Desk $release_tag" ]]; then
+              create_tag=true
+            elif [[ "$subject" == "release: assemble Desk $release_tag from run "* ]]; then
+              reuse_run="${subject##* }"
+              [[ "$reuse_run" =~ ^[0-9]+$ ]]
+              run_api="repos/$GITHUB_REPOSITORY/actions/runs/$reuse_run"
+              source_ref="$(gh api "$run_api" | jq -er --arg repo "$GITHUB_REPOSITORY" '
+                select(.head_repository.full_name == $repo and .status == "completed"
+                  and .path == ".github/workflows/portable-release.yml" and .head_branch == "main")
+                | .head_sha')"
+              [[ "$source_ref" =~ ^[0-9a-f]{40}$ ]]
+              git fetch --depth=1 origin "$source_ref"
+              test "$(git log -1 --format=%s "$source_ref")" = "release: prepare Desk $release_tag"
+              gh api "$run_api/jobs?filter=latest&per_page=100" | jq -e '
+                [.jobs[] | select(.conclusion == "success") | .name] as $passed
+                | (["version", "Package windows-x86_64", "Package macos-arm64",
+                    "Package linux-x86_64", "Package linux-arm64", "Package corresponding source"]
+                   - $passed) == []' >/dev/null
               create_tag=true
             else
-              test "$(git log -1 --format=%s)" = "release: build Desk $release_tag"
+              test "$subject" = "release: build Desk $release_tag"
               git fetch --depth=1 origin "refs/tags/$release_tag:refs/tags/$release_tag"
               source_ref="$(git rev-parse "refs/tags/$release_tag^{commit}")"
-              tag_version=$(git show "$source_ref:CMakeLists.txt" |
-                sed -nE 's/^project\(IssueTrace VERSION ([0-9]+\.[0-9]+\.[0-9]+) LANGUAGES .*/\1/p')
-              test "$tag_version" = "$version"
             fi
+            source_version=$(git show "$source_ref:CMakeLists.txt" |
+              sed -nE 's/^project\(IssueTrace VERSION ([0-9]+\.[0-9]+\.[0-9]+) LANGUAGES .*/\1/p')
+            test "$source_version" = "$version"
           fi
           {
             echo "version=$version"
             echo "release_tag=$release_tag"
             echo "source_ref=$source_ref"
             echo "create_tag=$create_tag"
+            echo "reuse_run=$reuse_run"
           } >> "$GITHUB_OUTPUT"
 
   package:
     name: Package ${{ matrix.platform }}
+    if: needs.version.outputs.reuse_run == ''
     needs: version
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
@@ -229,6 +257,7 @@ jobs:
 
   source:
     name: Package corresponding source
+    if: needs.version.outputs.reuse_run == ''
     needs: version
     runs-on: ubuntu-24.04
     env:
@@ -250,10 +279,14 @@ jobs:
 
   release:
     name: Draft GitHub Release
-    if: needs.version.outputs.release_tag != ''
+    if: >-
+      !cancelled() && needs.version.result == 'success' && needs.version.outputs.release_tag != '' &&
+      (needs.version.outputs.reuse_run != '' ||
+        (needs.package.result == 'success' && needs.source.result == 'success'))
     needs: [version, package, source]
     runs-on: ubuntu-24.04
     permissions:
+      actions: read
       contents: write
     env:
       RELEASE_VERSION: ${{ needs.version.outputs.version }}
@@ -266,6 +299,8 @@ jobs:
           pattern: desk-portable-*
           path: release-assets
           merge-multiple: true
+          run-id: ${{ needs.version.outputs.reuse_run || github.run_id }}
+          github-token: ${{ needs.version.outputs.reuse_run != '' && github.token || '' }}
       - name: Verify every archive and checksum
         shell: bash
         run: |
@@ -279,11 +314,21 @@ jobs:
             "IssueTrace-$RELEASE_VERSION-source.tar.gz"
           )
           for archive in "${archives[@]}"; do
-            test -s "$archive"
+            if [[ ! -s "$archive" || ! -s "$archive.sha256" ]]; then
+              echo "::error::Missing archive or SHA-256 file for $archive"
+              exit 1
+            fi
             digest=$(sha256sum "$archive" | cut -d ' ' -f 1)
-            test "$(cat "$archive.sha256")" = "$digest  $archive"
+            if [[ "$(tr -d '\r' < "$archive.sha256")" != "$digest  $archive" ]]; then
+              echo "::error::SHA-256 verification failed for $archive"
+              exit 1
+            fi
+            printf '%s  %s\n' "$digest" "$archive" > "$archive.sha256"
           done
-          test "$(find . -mindepth 1 -maxdepth 1 | wc -l)" -eq 10
+          if [[ "$(find . -mindepth 1 -maxdepth 1 | wc -l)" -ne 10 ]]; then
+            echo "::error::Expected exactly five archives and five SHA-256 files"
+            exit 1
+          fi
       - name: Create draft prerelease
         shell: bash
         env:
