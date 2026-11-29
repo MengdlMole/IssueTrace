@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(IssueTrace VERSION 2.1.1 LANGUAGES C CXX)
+project(IssueTrace VERSION 2.1.2 LANGUAGES C CXX)
 
 # Placeholder identity for development archives. A stable release must override
 # this with an identifier controlled by the publisher.
@@ -202,8 +202,27 @@ if(ISSUETRACE_BUILD_DESKTOP)
         ISSUETRACE_APP_VERSION="${PROJECT_VERSION}"
     )
     if(MINGW)
-        target_sources(IssueTrace PRIVATE src/app/windows_mingw_compat.cpp)
-        target_link_libraries(IssueTrace PRIVATE ssp)
+        include(CheckCXXSourceCompiles)
+        check_cxx_source_compiles([=[
+            extern "C" int* __imp___argc;
+            int main() { return *__imp___argc; }
+        ]=] ISSUETRACE_MINGW_HAS_ARGC_IMPORT)
+        if(NOT ISSUETRACE_MINGW_HAS_ARGC_IMPORT)
+            target_sources(IssueTrace PRIVATE src/app/windows_mingw_compat.cpp)
+        endif()
+        check_cxx_source_compiles([=[
+            extern "C" {
+                extern void* __stack_chk_guard;
+                void __stack_chk_fail();
+            }
+            int main(int argc, char**) {
+                if (argc < 0) __stack_chk_fail();
+                return __stack_chk_guard == nullptr;
+            }
+        ]=] ISSUETRACE_MINGW_HAS_STACK_PROTECTOR_RUNTIME)
+        if(NOT ISSUETRACE_MINGW_HAS_STACK_PROTECTOR_RUNTIME)
+            target_link_libraries(IssueTrace PRIVATE ssp)
+        endif()
     endif()
     set_target_properties(IssueTrace PROPERTIES
         WIN32_EXECUTABLE TRUE
