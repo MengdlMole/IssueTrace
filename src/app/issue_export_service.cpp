@@ -171,10 +171,9 @@ void publishExportDirectory(const std::filesystem::path& staging,
     // staging directory. Obsidian and similar vault watchers reliably receive
     // per-file creation events this way; a directory-only rename can leave the
     // Markdown files invisible until the user moves the folder again.
-    std::filesystem::create_directories(target / "图片");
-    std::filesystem::create_directories(target / "附件");
-    for (const auto& category : {std::filesystem::path("图片"),
-                                 std::filesystem::path("附件")}) {
+    for (const auto& category : {std::filesystem::path(u8"图片"),
+                                 std::filesystem::path(u8"附件")}) {
+        std::filesystem::create_directories(target / category);
         for (const auto& item : std::filesystem::directory_iterator(staging / category)) {
             if (!item.is_regular_file()) continue;
             std::filesystem::copy_file(item.path(), target / category /
@@ -183,9 +182,9 @@ void publishExportDirectory(const std::filesystem::path& staging,
     }
     // Write Markdown last so a vault never observes a note before its linked
     // images and attachments are present.
-    std::filesystem::copy_file(staging / "事件记录.md", target / "事件记录.md",
+    std::filesystem::copy_file(staging / u8"事件记录.md", target / u8"事件记录.md",
                                std::filesystem::copy_options::overwrite_existing);
-    std::filesystem::copy_file(staging / "事件总结.md", target / "事件总结.md",
+    std::filesystem::copy_file(staging / u8"事件总结.md", target / u8"事件总结.md",
                                std::filesystem::copy_options::overwrite_existing);
 }
 
@@ -202,15 +201,15 @@ std::filesystem::path IssueExportService::exportMarkdown(
         .toString(QStringLiteral("yyyyMMddHH")).toUtf8().toStdString();
     const auto folderName = safeExportName(creationPrefix + " " +
         (issue.ticket.empty() ? std::string{} : issue.ticket + "-") + issue.title);
-    const auto target = destinationRoot / folderName;
+    const auto target = destinationRoot / std::u8string(folderName.begin(), folderName.end());
     if (std::filesystem::exists(target) && !std::filesystem::is_directory(target)) {
         throw std::runtime_error("同名导出目标不是目录，请先手动处理");
     }
     const auto temporary = destinationRoot / (".issuetrace-export-" + issue.id + "-" +
         std::to_string(QDateTime::currentMSecsSinceEpoch()));
     try {
-        std::filesystem::create_directories(temporary / "图片");
-        std::filesystem::create_directories(temporary / "附件");
+        std::filesystem::create_directories(temporary / u8"图片");
+        std::filesystem::create_directories(temporary / u8"附件");
 
         std::ostringstream record;
         record << "# " << issue.title << "\n\n"
@@ -226,7 +225,7 @@ std::filesystem::path IssueExportService::exportMarkdown(
         for (const auto& attachment : store.listDescriptionAttachments(issue.id)) {
             const auto relative = std::filesystem::path(attachment.relativePath);
             std::filesystem::copy_file(store.workspaceRoot() / relative,
-                                       temporary / "图片" / relative.filename());
+                                       temporary / u8"图片" / relative.filename());
             record << "![" << markdownLinkLabel(attachment.originalName) << "](图片/"
                    << relative.filename().generic_string() << ")\n\n";
         }
@@ -245,19 +244,18 @@ std::filesystem::path IssueExportService::exportMarkdown(
                    << "\n\n" << entry.contentMarkdown << "\n\n";
             for (const auto& attachment : store.listAttachments(entry.id)) {
                 const auto relative = std::filesystem::path(attachment.relativePath);
-                const auto category = attachment.mimeType.starts_with("image/")
-                    ? std::filesystem::path("图片") : std::filesystem::path("附件");
+                const auto image = attachment.mimeType.starts_with("image/");
+                const auto category = image ? u8"图片" : u8"附件";
                 std::filesystem::copy_file(store.workspaceRoot() / relative,
                                            temporary / category / relative.filename());
-                const auto link = category.generic_string() + "/" +
-                                  relative.filename().generic_string();
-                record << (attachment.mimeType.starts_with("image/") ? "![" : "[")
-                       << markdownLinkLabel(attachment.originalName) << "](" << link
+                record << (image ? "![" : "[")
+                       << markdownLinkLabel(attachment.originalName) << "]("
+                       << (image ? "图片/" : "附件/") << relative.filename().generic_string()
                        << ")\n\n";
             }
         }
-        writeText(temporary / "事件记录.md", record.str());
-        writeText(temporary / "事件总结.md",
+        writeText(temporary / u8"事件记录.md", record.str());
+        writeText(temporary / u8"事件总结.md",
                   renderSummary(store, issue, form, summaryTemplate));
         publishExportDirectory(temporary, target);
         std::filesystem::remove_all(temporary);

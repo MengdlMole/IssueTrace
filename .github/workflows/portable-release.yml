@@ -22,12 +22,14 @@ jobs:
   version:
     if: >-
       github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' ||
-      startsWith(github.event.head_commit.message, 'release: build Desk v')
+      startsWith(github.event.head_commit.message, 'release: build Desk v') ||
+      startsWith(github.event.head_commit.message, 'release: prepare Desk v')
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.check.outputs.version }}
       release_tag: ${{ steps.check.outputs.release_tag }}
       source_ref: ${{ steps.check.outputs.source_ref }}
+      create_tag: ${{ steps.check.outputs.create_tag }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -44,10 +46,13 @@ jobs:
           fi
           release_tag=''
           source_ref="$GITHUB_SHA"
+          create_tag=false
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
             release_tag="v$version"
             if [[ "$GITHUB_REF_TYPE" == tag ]]; then
               test "$GITHUB_REF_NAME" = "$release_tag"
+            elif [[ "$(git log -1 --format=%s)" == "release: prepare Desk $release_tag" ]]; then
+              create_tag=true
             else
               test "$(git log -1 --format=%s)" = "release: build Desk $release_tag"
               git fetch --depth=1 origin "refs/tags/$release_tag:refs/tags/$release_tag"
@@ -61,6 +66,7 @@ jobs:
             echo "version=$version"
             echo "release_tag=$release_tag"
             echo "source_ref=$source_ref"
+            echo "create_tag=$create_tag"
           } >> "$GITHUB_OUTPUT"
 
   package:
@@ -184,6 +190,11 @@ jobs:
             $failedTests = 'build/windows-x86_64-native-release/Testing/Temporary/LastTestsFailed.log'
             if (Test-Path -LiteralPath $failedTests) {
               $details += Get-Content -LiteralPath $failedTests
+              $lastTest = Split-Path $failedTests | Join-Path -ChildPath 'LastTest.log'
+              if (Test-Path -LiteralPath $lastTest) {
+                $details += Select-String -LiteralPath $lastTest -Pattern 'Assertion|terminate|exception|Error opening|failed:' |
+                  Select-Object -Last 8 | ForEach-Object { $_.Line.Trim() }
+              }
             }
             if (Test-Path -LiteralPath $buildLog) {
               $summary = Get-Content -LiteralPath $buildLog -Tail 80 |
@@ -247,6 +258,8 @@ jobs:
     env:
       RELEASE_VERSION: ${{ needs.version.outputs.version }}
       RELEASE_TAG: ${{ needs.version.outputs.release_tag }}
+      RELEASE_SOURCE_REF: ${{ needs.version.outputs.source_ref }}
+      CREATE_TAG: ${{ needs.version.outputs.create_tag }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -280,6 +293,10 @@ jobs:
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "A release already exists for $RELEASE_TAG" >&2
             exit 1
+          fi
+          if [[ "$CREATE_TAG" == true ]]; then
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f "ref=refs/tags/$RELEASE_TAG" -f "sha=$RELEASE_SOURCE_REF" >/dev/null
           fi
           gh release create "$RELEASE_TAG" release-assets/* \
             --repo "$GITHUB_REPOSITORY" --verify-tag --draft --prerelease \

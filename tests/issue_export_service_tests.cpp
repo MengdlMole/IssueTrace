@@ -39,11 +39,11 @@ struct DirectoryCleanup {
 
 }  // namespace
 
-int main() {
+int main() try {
     const auto testRoot = std::filesystem::temp_directory_path() /
                           "issuetrace-export-service-tests";
-    const auto workspace = testRoot / "工作区";
-    const auto output = testRoot / "导出结果";
+    const auto workspace = testRoot / u8"工作区";
+    const auto output = testRoot / u8"导出结果";
     std::error_code ignored;
     std::filesystem::remove_all(testRoot, ignored);
     const DirectoryCleanup cleanup{testRoot};
@@ -86,24 +86,25 @@ int main() {
 
     const auto markdownFolder = IssueExportService::exportMarkdown(
         store, *store.findIssue(issue.id), form, summaryTemplate, output);
-    assert(markdownFolder.filename().string().ends_with(" BUG-42-支付_回调超时"));
-    assert(markdownFolder.filename().string().substr(0, 10).find_first_not_of("0123456789") == std::string::npos);
-    assert(std::filesystem::is_regular_file(markdownFolder / "事件记录.md"));
-    assert(std::filesystem::is_regular_file(markdownFolder / "事件总结.md"));
+    const auto folderName = markdownFolder.filename().u8string();
+    assert(folderName.ends_with(u8" BUG-42-支付_回调超时"));
+    assert(folderName.substr(0, 10).find_first_not_of(u8"0123456789") == std::u8string::npos);
+    assert(std::filesystem::is_regular_file(markdownFolder / u8"事件记录.md"));
+    assert(std::filesystem::is_regular_file(markdownFolder / u8"事件总结.md"));
     for (const auto& item : std::filesystem::directory_iterator(output)) {
-        assert(!item.path().filename().string().starts_with(".issuetrace-export-"));
+        assert(!item.path().filename().u8string().starts_with(u8".issuetrace-export-"));
     }
     const auto exportedAttachmentName =
         std::filesystem::path(attachment.relativePath).filename();
     assert(std::filesystem::is_regular_file(
-        markdownFolder / "图片" / exportedAttachmentName));
+        markdownFolder / u8"图片" / exportedAttachmentName));
     const auto descriptionAttachmentName =
         std::filesystem::path(descriptionAttachment.relativePath).filename();
     assert(std::filesystem::is_regular_file(
-        markdownFolder / "图片" / descriptionAttachmentName));
+        markdownFolder / u8"图片" / descriptionAttachmentName));
 
-    const auto record = readText(markdownFolder / "事件记录.md");
-    const auto summary = readText(markdownFolder / "事件总结.md");
+    const auto record = readText(markdownFolder / u8"事件记录.md");
+    const auto summary = readText(markdownFolder / u8"事件总结.md");
     assert(record.find("支付/回调超时") != std::string::npos);
     assert(record.find("状态：处理中") != std::string::npos);
     assert(record.find("发现连接池等待时间明显升高") != std::string::npos);
@@ -121,7 +122,7 @@ int main() {
     assert(summary.find("上游连接池容量不足") == std::string::npos);
     assert(summary.find("发现连接池等待时间明显升高") == std::string::npos);
     assert(summary.find("现场截图.png") == std::string::npos);
-    const auto userFile = markdownFolder / "人工补充.md";
+    const auto userFile = markdownFolder / u8"人工补充.md";
     {
         std::ofstream outputFile(userFile, std::ios::binary);
         outputFile << "该文件不应被重复导出删除";
@@ -130,12 +131,12 @@ int main() {
         store, *store.findIssue(issue.id), form, summaryTemplate, output);
     assert(repeatedFolder == markdownFolder);
     assert(readText(userFile) == "该文件不应被重复导出删除");
-    assert(std::filesystem::is_regular_file(markdownFolder / "事件记录.md"));
+    assert(std::filesystem::is_regular_file(markdownFolder / u8"事件记录.md"));
 
     const auto xlsx = IssueExportService::exportXlsx(
-        store, {}, form, output / "问题清单.XLSX");
+        store, {}, form, output / u8"问题清单.XLSX");
     assert(xlsx.issueCount == 1);
-    assert(xlsx.path.filename() == "问题清单.XLSX");
+    assert(xlsx.path.filename() == u8"问题清单.XLSX");
     assert(std::filesystem::file_size(xlsx.path) > 1000);
     std::ifstream xlsxInput(xlsx.path, std::ios::binary);
     std::array<char, 2> signature{};
@@ -147,4 +148,7 @@ int main() {
     }));
 
     std::cout << "All issue export service tests passed.\n";
+} catch (const std::exception& error) {
+    std::cerr << "Export service test failed: " << error.what() << '\n';
+    return 1;
 }
