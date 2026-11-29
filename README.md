@@ -243,7 +243,7 @@ git push origin v2.1.3
 `.sha256`。已有同标签的 Release 会阻止自动创建。进入 **Releases** 核对
 附件与发布说明，并按[发布检查清单](docs/release-checklist.md)验收后发布。
 
-Desk 便携包与源码包保存到 `build/desk/artifacts/`，历史压缩包仍可从旧的 `build/artifacts/` 获取。Relay 运行包保存到 `build/relay/artifacts/`，由独立的 **Relay packages and release** 工作流测试、打包和创建预发布草稿。Desk 标签使用 `v*`，Relay 标签使用 `relay-v*`。
+Desk 便携包与源码包保存到 `build/desk/artifacts/`，历史压缩包仍可从旧的 `build/artifacts/` 获取。Relay 运行包保存到 `build/relay/artifacts/`，由独立的 **Relay packages and release** 工作流测试、打包和创建预发布草稿。Desk 标签使用 `v*`，Relay 标签使用 `relay-v*`。两个产品均以 Windows x64、Linux x64/arm64 和 macOS Apple Silicon 为首批稳定发布目标。稳定验收见[发布检查清单](docs/release-checklist.md)。
 
 单独构建、测试与打包 Relay：
 

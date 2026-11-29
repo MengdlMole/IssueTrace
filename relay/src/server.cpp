@@ -2,8 +2,13 @@
 #include "event_store.hpp"
 
 #include <httplib.h>
-#include <openssl/crypto.h>
+#if defined(_WIN32)
+#include <bcrypt.h>
+#elif defined(__APPLE__)
+#include <CommonCrypto/CommonDigest.h>
+#else
 #include <openssl/evp.h>
+#endif
 
 #include <charconv>
 #include <climits>
@@ -28,9 +33,25 @@ using issuetrace::relay::Forbidden;
 
 std::string sha256(std::string_view input) {
     unsigned char digest[32];
+#if defined(_WIN32)
+    BCRYPT_ALG_HANDLE algorithm{};
+    if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0) {
+        throw std::runtime_error("Cannot open SHA-256 provider");
+    }
+    const auto status = BCryptHash(algorithm, nullptr, 0,
+        reinterpret_cast<PUCHAR>(const_cast<char*>(input.data())),
+        static_cast<ULONG>(input.size()), digest, sizeof digest);
+    BCryptCloseAlgorithmProvider(algorithm, 0);
+    if (status != 0) throw std::runtime_error("SHA-256 failed");
+#elif defined(__APPLE__)
+    if (!CC_SHA256(input.data(), static_cast<CC_LONG>(input.size()), digest)) {
+        throw std::runtime_error("SHA-256 failed");
+    }
+#else
     if (!EVP_Digest(input.data(), input.size(), digest, nullptr, EVP_sha256(), nullptr)) {
         throw std::runtime_error("SHA-256 failed");
     }
+#endif
     constexpr char hex[] = "0123456789abcdef";
     std::string result;
     for (const auto byte : digest) {
@@ -38,6 +59,16 @@ std::string sha256(std::string_view input) {
         result += hex[byte & 15];
     }
     return result;
+}
+
+bool sameHash(std::string_view left, std::string_view right) {
+    if (left.size() != right.size()) return false;
+    volatile unsigned int difference = 0;
+    for (std::size_t index = 0; index < left.size(); ++index) {
+        difference = difference | (static_cast<unsigned char>(left[index]) ^
+                                   static_cast<unsigned char>(right[index]));
+    }
+    return difference == 0;
 }
 
 struct Member {
@@ -92,7 +123,7 @@ struct Config {
         const auto token = std::string_view(header).substr(7);
         const auto digest = sha256(token);
         for (const auto& [id, member] : members) {
-            if (CRYPTO_memcmp(member.tokenHash.data(), digest.data(), digest.size()) == 0) return member;
+            if (sameHash(member.tokenHash, digest)) return member;
         }
         throw Unauthorized("A valid bearer token is required");
     }
@@ -238,10 +269,9 @@ void serve(EventStore& store, const Config& config, const std::filesystem::path&
     if (!server.listen_after_bind()) throw std::runtime_error("HTTP listener stopped unexpectedly");
 }
 
-}  // namespace
-
-int main(int argc, char** argv) try {
-    if (argc == 2 && std::string_view(argv[1]) == "--version") {
+template<typename Char>
+int run(int argc, Char** argv) try {
+    if (argc == 2 && std::filesystem::path(argv[1]) == "--version") {
         std::cout << "issuetrace-relay " << ISSUETRACE_RELAY_VERSION << '\n';
         return 0;
     }
@@ -249,7 +279,7 @@ int main(int argc, char** argv) try {
         std::cerr << "Usage: issuetrace-relay DATABASE MEMBERS_JSON WEB_DIRECTORY [PORT]\n";
         return 2;
     }
-    const auto port = argc == 5 ? positiveNumber(argv[4]) : 8400;
+    const auto port = argc == 5 ? positiveNumber(std::filesystem::path(argv[4]).string()) : 8400;
     if (port > 65535) throw std::invalid_argument("Invalid port");
     const Config config(argv[2]);
     EventStore store(argv[1]);
@@ -259,3 +289,11 @@ int main(int argc, char** argv) try {
     std::cerr << "Relay startup failed: " << error.what() << '\n';
     return 1;
 }
+
+}  // namespace
+
+#ifdef _WIN32
+int wmain(int argc, wchar_t** argv) { return run(argc, argv); }
+#else
+int main(int argc, char** argv) { return run(argc, argv); }
+#endif

@@ -24,7 +24,7 @@ def free_port():
         return listener.getsockname()[1]
 
 
-with tempfile.TemporaryDirectory() as directory:
+with tempfile.TemporaryDirectory(prefix="issuetrace-测试-") as directory:
     root = Path(directory)
     config = root / "members.json"
     config.write_text(json.dumps({

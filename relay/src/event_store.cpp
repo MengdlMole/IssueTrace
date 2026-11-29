@@ -180,9 +180,14 @@ Json present(const Event& event, Timestamp at, bool detail) {
 }  // namespace
 
 struct EventStore::Impl {
-    explicit Impl(const std::string& database) {
-        if (sqlite3_open_v2(database.c_str(), &db,
-                SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) != SQLITE_OK) {
+    explicit Impl(const std::filesystem::path& database) {
+#ifdef _WIN32
+        const auto result = sqlite3_open16(database.c_str(), &db);
+#else
+        const auto result = sqlite3_open_v2(database.c_str(), &db,
+            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr);
+#endif
+        if (result != SQLITE_OK) {
             const std::string error = db ? sqlite3_errmsg(db) : "Unable to open database";
             sqlite3_close(db);
             throw std::runtime_error(error);
@@ -243,7 +248,7 @@ struct EventStore::Impl {
     std::mutex mutex;
 };
 
-EventStore::EventStore(const std::string& database) : impl_(std::make_unique<Impl>(database)) {}
+EventStore::EventStore(const std::filesystem::path& database) : impl_(std::make_unique<Impl>(database)) {}
 EventStore::~EventStore() = default;
 
 Json EventStore::submit(const std::string& actor, const Json& input) {

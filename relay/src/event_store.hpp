@@ -5,6 +5,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <filesystem>
 #include <memory>
 #include <string>
 
@@ -19,7 +20,7 @@ struct Forbidden final : std::runtime_error {
 
 class EventStore final {
 public:
-    explicit EventStore(const std::string& database);
+    explicit EventStore(const std::filesystem::path& database);
     ~EventStore();
     [[nodiscard]] nlohmann::json submit(const std::string& actor, const nlohmann::json& input);
     [[nodiscard]] nlohmann::json list(std::int64_t before, std::string_view status, bool followup);

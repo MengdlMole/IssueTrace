@@ -1,16 +1,29 @@
 cmake_minimum_required(VERSION 3.24)
-project(IssueTraceRelay VERSION 0.1.0 LANGUAGES CXX)
+project(IssueTraceRelay VERSION 0.1.1 LANGUAGES C CXX)
 
 add_library(issuetrace_relay_workflow STATIC src/workflow.cpp)
 target_compile_features(issuetrace_relay_workflow PUBLIC cxx_std_20)
 target_include_directories(issuetrace_relay_workflow PUBLIC src)
 
 include(FetchContent)
-find_package(SQLite3 REQUIRED)
-if(NOT TARGET SQLite3::SQLite3)
-    add_library(SQLite3::SQLite3 ALIAS SQLite::SQLite3)
+if(WIN32)
+    FetchContent_Declare(relay_sqlite
+        URL https://www.sqlite.org/2026/sqlite-amalgamation-3530400.zip
+        URL_HASH SHA3_256=628a44cfe82c66aed1ccbbe85a562d2e33ebe64b3288981ed76285612227934e
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+    FetchContent_MakeAvailable(relay_sqlite)
+    add_library(relay_sqlite STATIC "${relay_sqlite_SOURCE_DIR}/sqlite3.c")
+    target_include_directories(relay_sqlite PUBLIC "${relay_sqlite_SOURCE_DIR}")
+    add_library(SQLite3::SQLite3 ALIAS relay_sqlite)
+else()
+    find_package(SQLite3 REQUIRED)
+    if(NOT TARGET SQLite3::SQLite3)
+        add_library(SQLite3::SQLite3 ALIAS SQLite::SQLite3)
+    endif()
 endif()
-find_package(OpenSSL 3 REQUIRED COMPONENTS Crypto)
+if(NOT WIN32 AND NOT APPLE)
+    find_package(OpenSSL 3 REQUIRED COMPONENTS Crypto)
+endif()
 find_package(Threads REQUIRED)
 FetchContent_Declare(relay_http
     URL https://codeload.github.com/yhirose/cpp-httplib/tar.gz/refs/tags/v0.68.0
@@ -28,11 +41,16 @@ target_include_directories(issuetrace-relay SYSTEM PRIVATE
 target_compile_definitions(issuetrace-relay PRIVATE
     ISSUETRACE_RELAY_VERSION="${PROJECT_VERSION}")
 target_link_libraries(issuetrace-relay PRIVATE issuetrace_relay_workflow
-    SQLite3::SQLite3 OpenSSL::Crypto Threads::Threads)
+    SQLite3::SQLite3 Threads::Threads)
 target_compile_options(issuetrace-relay PRIVATE
     $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall;-Wextra;-Wpedantic>)
 if(WIN32)
-    target_link_libraries(issuetrace-relay PRIVATE ws2_32)
+    target_link_libraries(issuetrace-relay PRIVATE ws2_32 bcrypt)
+    if(MINGW)
+        target_link_options(issuetrace-relay PRIVATE -static -municode)
+    endif()
+elseif(NOT APPLE)
+    target_link_libraries(issuetrace-relay PRIVATE OpenSSL::Crypto)
 endif()
 install(TARGETS issuetrace-relay RUNTIME DESTINATION bin)
 install(PROGRAMS cli/issuetrace-relay-cli DESTINATION bin)

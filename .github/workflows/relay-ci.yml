@@ -19,37 +19,49 @@ jobs:
       matrix:
         include:
           - runner: ubuntu-24.04
+            platform: linux
             architecture: x86_64
           - runner: ubuntu-24.04-arm
+            platform: linux
             architecture: arm64
+          - runner: macos-15
+            platform: macos
+            architecture: arm64
+          - runner: windows-2025
+            platform: windows
+            architecture: x86_64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - name: Verify version and build Relay
-        shell: bash
+      - name: Install Linux development libraries
+        if: runner.os == 'Linux'
         run: |
-          set -euo pipefail
-          version=$(sed -nE 's/^project\(IssueTraceRelay VERSION ([0-9]+\.[0-9]+\.[0-9]+) LANGUAGES .*/\1/p' relay/CMakeLists.txt)
-          test -n "$version"
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then test "$GITHUB_REF_NAME" = "relay-v$version"; fi
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libsqlite3-dev libssl-dev
-          cmake -S relay -B build/relay -DCMAKE_BUILD_TYPE=Release
-          cmake --build build/relay --parallel 2
-          ctest --test-dir build/relay --output-on-failure
-          bash relay/package.sh build/relay
-          if [[ '${{ matrix.architecture }}' == x86_64 ]]; then
-            archive="build/relay/artifacts/IssueTrace-Relay-$version-source.tar.gz"
-            git archive --format=tar.gz --prefix="IssueTrace-Relay-$version-source/" \
-              -o "$archive" HEAD relay LICENSE packaging/generate-archive-checksum.cmake
-            cmake -DARTIFACT="$archive" -P packaging/generate-archive-checksum.cmake
-          fi
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends libsqlite3-dev libssl-dev
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
+        if: runner.os == 'Windows'
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-python
+      - name: Build and smoke-test Relay on Linux or macOS
+        if: runner.os != 'Windows'
+        shell: bash
+        run: bash relay/build-ci.sh
+      - name: Build and smoke-test Relay on Windows
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: bash relay/build-ci.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: relay-linux-${{ matrix.architecture }}
+          name: relay-${{ matrix.platform }}-${{ matrix.architecture }}
           path: build/relay/artifacts/*
           if-no-files-found: error
 
@@ -62,7 +74,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          pattern: relay-linux-*
+          pattern: relay-*
           path: release-assets
           merge-multiple: true
       - name: Verify and create Relay draft
@@ -73,9 +85,19 @@ jobs:
           set -euo pipefail
           cd release-assets
           version="${GITHUB_REF_NAME#relay-v}"
-          sha256sum --check "IssueTrace-Relay-$version-linux-x86_64.tar.gz.sha256" \
-            "IssueTrace-Relay-$version-linux-arm64.tar.gz.sha256" \
-            "IssueTrace-Relay-$version-source.tar.gz.sha256"
-          test "$(find . -mindepth 1 -maxdepth 1 | wc -l)" -eq 6
+          archives=(
+            "IssueTrace-Relay-$version-linux-x86_64.tar.gz"
+            "IssueTrace-Relay-$version-linux-arm64.tar.gz"
+            "IssueTrace-Relay-$version-macos-arm64.tar.gz"
+            "IssueTrace-Relay-$version-windows-x86_64.zip"
+            "IssueTrace-Relay-$version-source.tar.gz"
+          )
+          for archive in "${archives[@]}"; do
+            test -s "$archive"
+            digest=$(sha256sum "$archive" | cut -d ' ' -f 1)
+            test "$(tr -d '\r' < "$archive.sha256")" = "$digest  $archive"
+            printf '%s  %s\n' "$digest" "$archive" > "$archive.sha256"
+          done
+          test "$(find . -mindepth 1 -maxdepth 1 | wc -l)" -eq 10
           gh release create "$GITHUB_REF_NAME" ./* --repo "$GITHUB_REPOSITORY" \
             --verify-tag --draft --prerelease --title "IssueTrace Relay $version"

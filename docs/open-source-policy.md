@@ -63,6 +63,12 @@ credentials, not linked software dependencies.
 | SQLite | Local workspace and FTS5 search | Public domain |
 | libxlsxwriter | XLSX export | BSD-2-Clause |
 | System tar (libarchive/bsdtar or GNU tar) | Offline archive listing and extraction | BSD-2-Clause/GPL-3.0-or-later |
+| cpp-httplib | Relay HTTP server, 0.68.0 | MIT |
+| nlohmann/json | Relay JSON, 3.12.0 | MIT |
+| OpenSSL 3 | Relay token hashing on Linux, supplied by the OS | Apache-2.0 |
+
+Relay uses Windows CNG and macOS CommonCrypto for token hashing on their target
+systems, under the platform exception above.
 
 IssueTrace's direct Qt dependencies are Qt Core, Gui, Qml, Quick, Quick Controls
 2 and Widgets. Widgets is used only for the system tray menu; all visible main
