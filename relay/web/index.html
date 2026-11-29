@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>IssueTrace Relay</title>
+  <link rel="stylesheet" href="/relay.css">
+  <script src="/relay.js" defer></script>
+</head>
+<body>
+<header><div class="shell brand"><strong>IssueTrace Relay</strong><span id="identity"></span><button id="logout" hidden>退出</button></div></header>
+<main class="shell">
+  <p id="notice" role="status" aria-live="polite"></p>
+  <section id="login" class="panel narrow">
+    <h1>团队事件箱</h1>
+    <form id="login-form">
+      <label for="token">成员访问令牌</label>
+      <input id="token" type="password" required autocomplete="off" spellcheck="false">
+      <button class="primary">进入事件箱</button>
+    </form>
+  </section>
+  <div id="workspace" hidden>
+    <div class="toolbar"><h1>事件箱</h1><button id="open-submit" class="primary">提交事件</button></div>
+    <div class="workspace">
+      <section class="panel list" aria-labelledby="list-title">
+        <h2 id="list-title">团队事件</h2>
+        <div class="toolbar filters">
+          <label>状态 <select id="status-filter"><option value="">全部</option><option value="queued">待认领</option><option value="inProgress">处理中</option><option value="completed">已结案</option></select></label>
+          <label class="checkbox"><input id="followup-filter" type="checkbox">仅需跟催</label>
+        </div>
+        <ul id="events" class="events"></ul>
+        <button id="more" hidden>加载更多</button>
+      </section>
+      <section class="panel" aria-label="事件详情"><div id="detail"><p>选择一个事件查看详情。</p></div></section>
+    </div>
+  </div>
+</main>
+<dialog id="submit-dialog" aria-labelledby="submit-title">
+  <h2 id="submit-title">提交事件</h2>
+  <form id="submit-form">
+    <label>标题 <input name="title" required maxlength="150"></label>
+    <label>队列 <select name="queue" required></select></label>
+    <label>标签 <input name="tags" placeholder="例如：回调,超时" maxlength="500"></label>
+    <label>描述 <textarea name="description" rows="5" maxlength="5000"></textarea></label>
+    <p id="submit-error" role="alert"></p>
+    <div class="toolbar"><button id="close-submit" type="button">取消</button><button class="primary">提交</button></div>
+  </form>
+</dialog>
+</body>
+</html>

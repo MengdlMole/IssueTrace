@@ -126,6 +126,12 @@ void Workflow::setEffort(Revision expected, const std::string& member, Timestamp
     changed(now);
 }
 
+void Workflow::recordProgress(Revision expected, const std::string& member, Timestamp now) {
+    check(expected, now);
+    requireOwner(member);
+    changed(now);
+}
+
 void Workflow::returnToQueue(Revision expected, const std::string& member, std::string queue, Timestamp now) {
     check(expected, now);
     requireOwner(member);

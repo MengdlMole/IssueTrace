@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+import argparse
+import json
+import os
+import sys
+from urllib import error, parse, request
+
+
+class NoRedirect(request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def main():
+    parser = argparse.ArgumentParser(description="IssueTrace Relay team commands")
+    parser.add_argument("--url", default=os.getenv("ISSUETRACE_RELAY_URL", "http://127.0.0.1:8400"))
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("context", help="Show the authenticated actor, queues and members")
+    listing = commands.add_parser("list")
+    listing.add_argument("--status", choices=["queued", "inProgress", "completed"])
+    listing.add_argument("--followup", action="store_true")
+    listing.add_argument("--before", type=int)
+    commands.add_parser("show").add_argument("id", type=int)
+    submit = commands.add_parser("submit")
+    submit.add_argument("--title", required=True)
+    submit.add_argument("--queue", required=True)
+    submit.add_argument("--description", default="")
+    submit.add_argument("--tag", action="append", default=[])
+    act = commands.add_parser("act", help="Read an action JSON object from stdin")
+    act.add_argument("id", type=int)
+    args = parser.parse_args()
+
+    token = os.getenv("ISSUETRACE_RELAY_TOKEN")
+    if not token:
+        parser.error("Set ISSUETRACE_RELAY_TOKEN")
+    endpoint = parse.urlsplit(args.url)
+    if (not endpoint.hostname or endpoint.username or endpoint.query or endpoint.fragment or
+            endpoint.path.rstrip("/") or endpoint.scheme not in ("https", "http") or
+            (endpoint.scheme == "http" and endpoint.hostname not in ("127.0.0.1", "localhost", "::1"))):
+        parser.error("Use an HTTPS service origin or loopback HTTP")
+    path = "/api/v1/"
+    payload = None
+    if args.command == "context":
+        path += "context"
+    elif args.command == "list":
+        filters = {}
+        if args.status:
+            filters["status"] = args.status
+        if args.followup:
+            filters["followup"] = 1
+        if args.before is not None:
+            filters["before"] = args.before
+        path += "events?" + parse.urlencode(filters)
+    elif args.command == "show":
+        path += f"events/{args.id}"
+    elif args.command == "submit":
+        path += "events"
+        payload = {"title": args.title, "queue": args.queue,
+                   "description": args.description, "tags": args.tag}
+    elif args.command == "act":
+        path += f"events/{args.id}/actions"
+        try:
+            raw = sys.stdin.buffer.read(65537)
+            if len(raw) > 65536:
+                parser.error("Action JSON exceeds 64 KiB")
+            payload = json.loads(raw)
+        except (ValueError, UnicodeError):
+            parser.error("Expected a JSON object on stdin")
+        if not isinstance(payload, dict):
+            parser.error("Expected a JSON object on stdin")
+
+    headers = {"Authorization": "Bearer " + token, "Accept": "application/json"}
+    data = None
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    call = request.Request(args.url.rstrip("/") + path, data=data, headers=headers)
+    handlers = [NoRedirect()]
+    if endpoint.hostname in ("127.0.0.1", "localhost", "::1"):
+        handlers.append(request.ProxyHandler({}))
+    try:
+        with request.build_opener(*handlers).open(call, timeout=15) as response:
+            print(json.dumps(json.load(response), ensure_ascii=False))
+    except error.HTTPError as exc:
+        print(json.dumps({"status": exc.code, "error": exc.read(4096).decode("utf-8", "replace")},
+                         ensure_ascii=False), file=sys.stderr)
+        return 1
+    except (OSError, ValueError) as exc:
+        print(f"Relay request failed: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

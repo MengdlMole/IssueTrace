@@ -11,7 +11,7 @@ Desk 可独立离线使用，无需账号或服务端。个人数据保存在本
 - **IssueTrace Relay（团队事件箱）**是团队服务的正式名称，替代设计中的临时名称 Box，负责提交、分流、认领、接力、跟催和结案。
 - **IssueTrace CLI** 的本地命令已在开发构建提供，使用 `issuetrace-cli local …`。团队命令随 Relay 交付。`issuetrace-cli` 可避免在不区分大小写的文件系统上与桌面程序名冲突。
 
-当前提供 Desk 和首批本地 CLI 命令，Relay 已开始实现独立的接力内核。现有便携包、可执行文件和工作区使用 `IssueTrace` 标识，与 Desk 的界面显示名称分别管理。
+当前提供 Desk、首批本地 CLI 命令和 Relay 0.1.0 服务预览。Relay 提供 Web、JSON API、团队 CLI 与 SQLite 持久化，运行方式见 [Relay 预览文档](relay/README.md)。Desk 便携包与 Relay 服务包分别构建和发布。
 
 Desk、Relay 和 CLI 统一遵循 [开源策略](docs/open-source-policy.md)。Relay 必须可用开源组件自托管。本地命令和核心团队流程无需闭源 AI、商业 SDK 或付费服务。
 
@@ -243,14 +243,15 @@ git push origin v2.1.3
 `.sha256`。已有同标签的 Release 会阻止自动创建。进入 **Releases** 核对
 附件与发布说明，并按[发布检查清单](docs/release-checklist.md)验收后发布。
 
-Desk 的本地便携包、源码包保存到 `build/desk/artifacts/`，暂存目录和包内冒烟目录也在 `build/desk/` 下。历史压缩包仍可从旧的 `build/artifacts/` 获取。Relay 用独立的 **Relay core tests** 工作流和 `build/relay/` 验证内核。后续 Relay 发布使用 `relay-v*` 标签和独立工作流。现有 Desk 工作流只处理 Desk 标签与包。
+Desk 便携包与源码包保存到 `build/desk/artifacts/`，历史压缩包仍可从旧的 `build/artifacts/` 获取。Relay 运行包保存到 `build/relay/artifacts/`，由独立的 **Relay packages and release** 工作流测试、打包和创建预发布草稿。Desk 标签使用 `v*`，Relay 标签使用 `relay-v*`。
 
-单独构建与测试 Relay 领域内核：
+单独构建、测试与打包 Relay：
 
 ```sh
 cmake -S relay -B build/relay -DCMAKE_BUILD_TYPE=Release
 cmake --build build/relay
 ctest --test-dir build/relay --output-on-failure
+bash relay/package.sh build/relay
 ```
 
 纯核心构建：

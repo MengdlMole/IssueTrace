@@ -2,7 +2,7 @@
 
 IssueTrace Desk 是单用户、本地优先的个人工作台。程序包与用户工作区严格分离，运行时无需账号、网络、数据库服务或云 API。
 
-IssueTrace 是总品牌。团队事件箱命名为 IssueTrace Relay，目前已有独立 C++ 接力规则内核。IssueTrace CLI 已提供本地命令。本文主体记录 Desk 的运行架构。Desk 的显示名称与现有 `IssueTrace` 程序、设置和工作区标识独立。
+IssueTrace 是总品牌。IssueTrace Relay 提供单团队自托管预览服务，通过 Web 和团队 CLI 调用同一套 JSON API，将经过 C++ 接力规则校验的操作事务性写入独立 SQLite 数据库。服务从成员令牌识别操作者并记录操作版本。部署与权限范围见 [Relay 预览文档](../relay/README.md)。本文主体记录 Desk 的运行架构。
 
 Relay 和 CLI 的选型遵循同一份 [开源策略](open-source-policy.md)。Relay 使用可自托管的开源部署方案，CLI 本地命令无需外部服务，团队 AI 使用可选的标准接口。规则分流、跟催和人工处理流程独立于 AI。
 

@@ -1,13 +1,54 @@
 cmake_minimum_required(VERSION 3.24)
-project(IssueTraceRelay LANGUAGES CXX)
+project(IssueTraceRelay VERSION 0.1.0 LANGUAGES CXX)
 
 add_library(issuetrace_relay_workflow STATIC src/workflow.cpp)
 target_compile_features(issuetrace_relay_workflow PUBLIC cxx_std_20)
 target_include_directories(issuetrace_relay_workflow PUBLIC src)
+
+include(FetchContent)
+find_package(SQLite3 REQUIRED)
+if(NOT TARGET SQLite3::SQLite3)
+    add_library(SQLite3::SQLite3 ALIAS SQLite::SQLite3)
+endif()
+find_package(OpenSSL 3 REQUIRED COMPONENTS Crypto)
+find_package(Threads REQUIRED)
+FetchContent_Declare(relay_http
+    URL https://codeload.github.com/yhirose/cpp-httplib/tar.gz/refs/tags/v0.68.0
+    URL_HASH SHA256=637eb1e976c613b035bfa36f158bb4710eb48127da6947c20cda24c19d43f4d8
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE SOURCE_SUBDIR unused)
+FetchContent_Declare(relay_json
+    URL https://codeload.github.com/nlohmann/json/tar.gz/refs/tags/v3.12.0
+    URL_HASH SHA256=4b92eb0c06d10683f7447ce9406cb97cd4b453be18d7279320f7b2f025c10187
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE SOURCE_SUBDIR unused)
+FetchContent_MakeAvailable(relay_http relay_json)
+
+add_executable(issuetrace-relay src/server.cpp src/event_store.cpp)
+target_include_directories(issuetrace-relay SYSTEM PRIVATE
+    "${relay_http_SOURCE_DIR}" "${relay_json_SOURCE_DIR}/single_include")
+target_compile_definitions(issuetrace-relay PRIVATE
+    ISSUETRACE_RELAY_VERSION="${PROJECT_VERSION}")
+target_link_libraries(issuetrace-relay PRIVATE issuetrace_relay_workflow
+    SQLite3::SQLite3 OpenSSL::Crypto Threads::Threads)
+target_compile_options(issuetrace-relay PRIVATE
+    $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall;-Wextra;-Wpedantic>)
+if(WIN32)
+    target_link_libraries(issuetrace-relay PRIVATE ws2_32)
+endif()
+install(TARGETS issuetrace-relay RUNTIME DESTINATION bin)
+install(PROGRAMS cli/issuetrace-relay-cli DESTINATION bin)
+install(DIRECTORY web/ DESTINATION share/issuetrace-relay)
+install(FILES README.md config.example.json "${CMAKE_CURRENT_SOURCE_DIR}/../LICENSE" DESTINATION .)
+install(FILES "${relay_http_SOURCE_DIR}/LICENSE" DESTINATION licenses RENAME cpp-httplib.txt)
+install(FILES "${relay_json_SOURCE_DIR}/LICENSE.MIT" DESTINATION licenses RENAME nlohmann-json.txt)
 
 include(CTest)
 if(BUILD_TESTING)
     add_executable(issuetrace_relay_workflow_tests tests/workflow_tests.cpp)
     target_link_libraries(issuetrace_relay_workflow_tests PRIVATE issuetrace_relay_workflow)
     add_test(NAME issuetrace_relay_workflow_tests COMMAND issuetrace_relay_workflow_tests)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    add_test(NAME issuetrace_relay_http
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/http_smoke.py"
+            $<TARGET_FILE:issuetrace-relay> "${CMAKE_CURRENT_SOURCE_DIR}")
+    set_tests_properties(issuetrace_relay_http PROPERTIES TIMEOUT 35)
 endif()

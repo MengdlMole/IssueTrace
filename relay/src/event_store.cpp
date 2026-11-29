@@ -1,0 +1,327 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "event_store.hpp"
+
+#include <sqlite3.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <mutex>
+#include <utility>
+
+namespace issuetrace::relay {
+namespace {
+
+using Json = nlohmann::json;
+
+Timestamp currentTime() {
+    return std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+void execute(sqlite3* db, const char* sql) {
+    if (sqlite3_exec(db, sql, nullptr, nullptr, nullptr) != SQLITE_OK) {
+        throw std::runtime_error(sqlite3_errmsg(db));
+    }
+}
+
+class Statement final {
+public:
+    Statement(sqlite3* db, const char* sql) : db_(db) {
+        check(sqlite3_prepare_v2(db, sql, -1, &statement_, nullptr));
+    }
+    ~Statement() { sqlite3_finalize(statement_); }
+    Statement(const Statement&) = delete;
+    Statement& operator=(const Statement&) = delete;
+    void bind(int index, std::string_view value) {
+        check(sqlite3_bind_text(statement_, index, value.data(),
+                                static_cast<int>(value.size()), SQLITE_TRANSIENT));
+    }
+    void bind(int index, std::int64_t value) { check(sqlite3_bind_int64(statement_, index, value)); }
+    bool next() {
+        const auto result = sqlite3_step(statement_);
+        if (result == SQLITE_ROW) return true;
+        if (result == SQLITE_DONE) return false;
+        throw std::runtime_error(sqlite3_errmsg(db_));
+    }
+    std::int64_t number(int index) const { return sqlite3_column_int64(statement_, index); }
+    std::string text(int index) const {
+        const auto* value = sqlite3_column_text(statement_, index);
+        return value ? std::string(reinterpret_cast<const char*>(value),
+                                   sqlite3_column_bytes(statement_, index)) : std::string{};
+    }
+
+private:
+    void check(int result) const {
+        if (result != SQLITE_OK) throw std::runtime_error(sqlite3_errmsg(db_));
+    }
+    sqlite3* db_;
+    sqlite3_stmt* statement_{};
+};
+
+class Transaction final {
+public:
+    Transaction(sqlite3* db, bool write) : db_(db) {
+        execute(db_, write ? "BEGIN IMMEDIATE" : "BEGIN");
+    }
+    ~Transaction() {
+        if (!committed_) sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
+    }
+    Transaction(const Transaction&) = delete;
+    Transaction& operator=(const Transaction&) = delete;
+    void commit() {
+        execute(db_, "COMMIT");
+        committed_ = true;
+    }
+
+private:
+    sqlite3* db_;
+    bool committed_{};
+};
+
+std::string field(const Json& input, const char* name, std::size_t limit, bool required = true) {
+    auto value = input.value(name, std::string{});
+    if (value.size() > limit || value.find('\0') != std::string::npos ||
+        (required && value.find_first_not_of(" \t\n\r") == std::string::npos)) {
+        throw std::invalid_argument(std::string("Invalid ") + name);
+    }
+    return value;
+}
+
+std::int64_t integer(const Json& input, const char* name, std::int64_t low, std::int64_t high) {
+    const auto& value = input.at(name);
+    if (!value.is_number_integer() || (value.is_number_unsigned() && value.get<std::uint64_t>() >
+        static_cast<std::uint64_t>(high))) {
+        throw std::invalid_argument(std::string("Invalid ") + name);
+    }
+    const auto number = value.get<std::int64_t>();
+    if (number < low || number > high) throw std::invalid_argument(std::string("Invalid ") + name);
+    return number;
+}
+
+void enact(Workflow& workflow, const std::string& actor, Timestamp at, const Json& input) {
+    const auto revision = static_cast<Revision>(integer(input, "revision", 0, INT64_MAX));
+    const auto type = field(input, "type", 40);
+    const auto checkpoint = [&] { return at + 60 * integer(input, "checkpointMinutes", 1, 43200); };
+    if (type == "claim") workflow.claim(revision, actor, at, checkpoint());
+    else if (type == "propose") workflow.propose(revision, actor, field(input, "recipient", 80),
+        at, at + 60 * integer(input, "offerMinutes", 1, 43200));
+    else if (type == "accept") workflow.accept(revision, actor, at, checkpoint());
+    else if (type == "cancelOffer") workflow.cancelOffer(revision, actor, at);
+    else if (type == "checkpoint") workflow.setCheckpoint(revision, actor, at, checkpoint());
+    else if (type == "effort") workflow.setEffort(revision, actor, at,
+        static_cast<int>(integer(input, "minutes", 0, 525600)));
+    else if (type == "progress") {
+        static_cast<void>(field(input, "text", 16384));
+        workflow.recordProgress(revision, actor, at);
+    } else if (type == "return") workflow.returnToQueue(revision, actor, field(input, "queue", 80), at);
+    else if (type == "complete") workflow.complete(revision, actor, at, field(input, "text", 16384));
+    else throw std::invalid_argument("Unknown action");
+}
+
+struct Event {
+    std::int64_t id;
+    std::string title;
+    std::string description;
+    std::string reporter;
+    Json tags;
+    Timestamp createdAt;
+    Workflow workflow;
+    Json history = Json::array();
+    Timestamp lastActionAt{};
+    std::string progress;
+};
+
+Json withNullableTime(std::optional<Timestamp> value) {
+    return value ? Json(*value) : Json(nullptr);
+}
+
+Json present(const Event& event, Timestamp at, bool detail) {
+    const auto& workflow = event.workflow;
+    const auto status = workflow.status();
+    const auto overdue = workflow.followups(at, 24 * 60 * 60);
+    const auto* offer = workflow.activeOffer(at);
+    const bool owned = status == Status::inProgress;
+    const auto stageStartedAt = owned ? workflow.stages().back().startedAt : workflow.queuedAt();
+    const auto statusName = owned ? "inProgress" : (status == Status::queued ? "queued" : "completed");
+    Json result{
+        {"id", event.id}, {"title", event.title}, {"reporter", event.reporter},
+        {"tags", event.tags}, {"queue", workflow.queue()}, {"status", statusName},
+        {"revision", workflow.revision()}, {"createdAt", event.createdAt},
+        {"updatedAt", std::max(event.createdAt, event.lastActionAt)},
+        {"completedAt", withNullableTime(workflow.completedAt())},
+        {"owner", owned ? Json(workflow.stages().back().owner) : Json(nullptr)},
+        {"dwellSeconds", status == Status::completed ? 0 : std::max<Timestamp>(0, at - stageStartedAt)},
+        {"progress", event.progress}, {"conclusion", workflow.conclusion()},
+        {"followup", {{"queue", overdue.queueOverdue}, {"checkpoint", overdue.checkpointOverdue},
+                      {"offer", overdue.offerOverdue}}},
+        {"offer", offer ? Json{{"sender", offer->sender}, {"recipient", offer->recipient},
+                              {"dueAt", offer->dueAt}} : Json(nullptr)}
+    };
+    std::int64_t totalEffort = 0;
+    Json stages = Json::array();
+    for (const auto& stage : workflow.stages()) {
+        totalEffort += stage.effortMinutes;
+        if (detail) stages.push_back({
+            {"owner", stage.owner}, {"startedAt", stage.startedAt},
+            {"checkpointAt", stage.checkpointAt}, {"endedAt", withNullableTime(stage.endedAt)},
+            {"effortMinutes", stage.effortMinutes}
+        });
+    }
+    result["effortMinutes"] = totalEffort;
+    if (detail) {
+        result["description"] = event.description;
+        result["stages"] = std::move(stages);
+        result["history"] = event.history;
+    }
+    return result;
+}
+
+}  // namespace
+
+struct EventStore::Impl {
+    explicit Impl(const std::string& database) {
+        if (sqlite3_open_v2(database.c_str(), &db,
+                SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) != SQLITE_OK) {
+            const std::string error = db ? sqlite3_errmsg(db) : "Unable to open database";
+            sqlite3_close(db);
+            throw std::runtime_error(error);
+        }
+        try {
+            sqlite3_busy_timeout(db, 5000);
+            execute(db, "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;");
+            Transaction transaction(db, true);
+            int version;
+            {
+                Statement schema(db, "PRAGMA user_version");
+                if (!schema.next()) throw std::runtime_error("Cannot read database schema");
+                version = static_cast<int>(schema.number(0));
+            }
+            if (version > 1) throw std::runtime_error("Unsupported Relay database schema");
+            if (version == 0) execute(db,
+                "CREATE TABLE events(id INTEGER PRIMARY KEY,title TEXT NOT NULL,description TEXT NOT NULL,"
+                "reporter TEXT NOT NULL,tags TEXT NOT NULL,created_at INTEGER NOT NULL,initial_queue TEXT NOT NULL);"
+                "CREATE TABLE actions(event_id INTEGER NOT NULL REFERENCES events(id),"
+                "revision INTEGER NOT NULL,actor TEXT NOT NULL,time INTEGER NOT NULL,payload TEXT NOT NULL,"
+                "PRIMARY KEY(event_id,revision));"
+                "PRAGMA user_version=1;");
+            transaction.commit();
+        } catch (...) {
+            sqlite3_close(db);
+            throw;
+        }
+    }
+    ~Impl() { sqlite3_close(db); }
+
+    Event load(std::int64_t id, bool includeHistory) {
+        Statement row(db, "SELECT title,description,reporter,tags,created_at,initial_queue "
+                          "FROM events WHERE id=?");
+        row.bind(1, id);
+        if (!row.next()) throw NotFound("Event not found");
+        const auto created = row.number(4);
+        Event event{id, row.text(0), row.text(1), row.text(2), Json::parse(row.text(3)),
+                    created, Workflow(row.text(5), created), Json::array(), created, {}};
+        Statement actions(db, "SELECT actor,time,payload FROM actions WHERE event_id=? ORDER BY revision");
+        actions.bind(1, id);
+        while (actions.next()) {
+            const auto actor = actions.text(0);
+            const auto at = actions.number(1);
+            auto command = Json::parse(actions.text(2));
+            enact(event.workflow, actor, at, command);
+            if (command.at("type") == "progress") event.progress = command.at("text").get<std::string>();
+            if (includeHistory) {
+                command["actor"] = actor;
+                command["at"] = at;
+                event.history.push_back(std::move(command));
+            }
+            event.lastActionAt = at;
+        }
+        return event;
+    }
+
+    sqlite3* db{};
+    std::mutex mutex;
+};
+
+EventStore::EventStore(const std::string& database) : impl_(std::make_unique<Impl>(database)) {}
+EventStore::~EventStore() = default;
+
+Json EventStore::submit(const std::string& actor, const Json& input) {
+    const auto title = field(input, "title", 512);
+    const auto description = field(input, "description", 16384, false);
+    const auto queue = field(input, "queue", 80);
+    const auto tags = input.value("tags", Json::array());
+    if (!tags.is_array() || tags.size() > 20) throw std::invalid_argument("Invalid tags");
+    for (const auto& tag : tags) static_cast<void>(field(Json{{"tag", tag}}, "tag", 80));
+    std::scoped_lock guard(impl_->mutex);
+    Transaction transaction(impl_->db, true);
+    Statement insert(impl_->db, "INSERT INTO events(title,description,reporter,tags,created_at,initial_queue)"
+                                "VALUES(?,?,?,?,?,?)");
+    const auto at = currentTime();
+    insert.bind(1, title);
+    insert.bind(2, description);
+    insert.bind(3, actor);
+    insert.bind(4, tags.dump());
+    insert.bind(5, at);
+    insert.bind(6, queue);
+    insert.next();
+    const auto id = sqlite3_last_insert_rowid(impl_->db);
+    auto result = present(impl_->load(id, true), at, true);
+    transaction.commit();
+    return result;
+}
+
+Json EventStore::list(std::int64_t before, std::string_view status, bool followup) {
+    std::scoped_lock guard(impl_->mutex);
+    Transaction transaction(impl_->db, false);
+    Statement rows(impl_->db, "SELECT id FROM events WHERE id<? ORDER BY id DESC LIMIT 101");
+    rows.bind(1, before);
+    Json events = Json::array();
+    Json next;
+    const auto at = currentTime();
+    int scanned = 0;
+    std::int64_t last = 0;
+    while (rows.next()) {
+        if (++scanned > 100) {
+            next = last;
+            break;
+        }
+        last = rows.number(0);
+        auto event = present(impl_->load(last, false), at, false);
+        if (!status.empty() && event.at("status") != status) continue;
+        if (followup && std::ranges::none_of(event.at("followup"),
+                [](const Json& value) { return value == true; })) continue;
+        events.push_back(std::move(event));
+    }
+    return {{"events", std::move(events)}, {"nextBefore", std::move(next)}};
+}
+
+Json EventStore::show(std::int64_t id) {
+    std::scoped_lock guard(impl_->mutex);
+    Transaction transaction(impl_->db, false);
+    return present(impl_->load(id, true), currentTime(), true);
+}
+
+Json EventStore::act(std::int64_t id, const std::string& actor, bool automation, const Json& input) {
+    std::scoped_lock guard(impl_->mutex);
+    Transaction transaction(impl_->db, true);
+    auto event = impl_->load(id, false);
+    if (automation && input.at("type") == "propose" &&
+        event.workflow.status() == Status::queued && event.reporter != actor) {
+        throw Forbidden("Automation may route only queue items it submitted");
+    }
+    const auto at = std::max(event.lastActionAt, currentTime());
+    enact(event.workflow, actor, at, input);
+    Statement insert(impl_->db, "INSERT INTO actions(event_id,revision,actor,time,payload) VALUES(?,?,?,?,?)");
+    insert.bind(1, id);
+    insert.bind(2, static_cast<std::int64_t>(event.workflow.revision()));
+    insert.bind(3, actor);
+    insert.bind(4, at);
+    insert.bind(5, input.dump());
+    insert.next();
+    auto result = present(impl_->load(id, true), at, true);
+    transaction.commit();
+    return result;
+}
+
+}  // namespace issuetrace::relay

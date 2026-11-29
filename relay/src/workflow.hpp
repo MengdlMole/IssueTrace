@@ -50,6 +50,8 @@ public:
     [[nodiscard]] const std::vector<Stage>& stages() const { return stages_; }
     [[nodiscard]] const Offer* activeOffer(Timestamp now) const;
     [[nodiscard]] const std::string& conclusion() const { return conclusion_; }
+    [[nodiscard]] Timestamp queuedAt() const { return queuedAt_; }
+    [[nodiscard]] std::optional<Timestamp> completedAt() const { return completedAt_; }
     [[nodiscard]] Followups followups(Timestamp now, Timestamp queueLimit) const;
 
     void claim(Revision expected, std::string member, Timestamp now, Timestamp checkpoint);
@@ -59,6 +61,7 @@ public:
     void cancelOffer(Revision expected, const std::string& actor, Timestamp now);
     void setCheckpoint(Revision expected, const std::string& member, Timestamp now, Timestamp dueAt);
     void setEffort(Revision expected, const std::string& member, Timestamp now, int minutes);
+    void recordProgress(Revision expected, const std::string& member, Timestamp now);
     void returnToQueue(Revision expected, const std::string& member, std::string queue, Timestamp now);
     void complete(Revision expected, const std::string& member, Timestamp now, std::string conclusion);
 
