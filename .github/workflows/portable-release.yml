@@ -147,18 +147,42 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $qtInstall = Join-Path $env:RUNNER_TEMP 'qt'
-          python -m venv (Join-Path $env:RUNNER_TEMP 'aqt')
-          $aqtPython = Join-Path $env:RUNNER_TEMP 'aqt/Scripts/python.exe'
-          & $aqtPython -m pip install "aqtinstall==$env:AQT_VERSION"
-          ./packaging/portable/windows/install-qt-ci.ps1 -InstallRoot $qtInstall -Version $env:QT_VERSION
-          & $aqtPython -m aqt install-tool windows desktop tools_mingw1310 qt.tools.win64_mingw1310 --outputdir $qtInstall
-          $buildArgs = @{
-            QtRoot = Join-Path $qtInstall "$env:QT_VERSION/mingw_64"
-            MinGwRoot = Join-Path $qtInstall 'Tools/mingw1310_64'
-            Version = $env:RELEASE_VERSION
+          $buildLog = Join-Path $env:RUNNER_TEMP 'windows-portable.log'
+          try {
+            $phase = 'Install aqt'
+            python -m venv (Join-Path $env:RUNNER_TEMP 'aqt')
+            $aqtPython = Join-Path $env:RUNNER_TEMP 'aqt/Scripts/python.exe'
+            & $aqtPython -m pip install "aqtinstall==$env:AQT_VERSION"
+            $phase = 'Download and verify Qt'
+            ./packaging/portable/windows/install-qt-ci.ps1 -InstallRoot $qtInstall -Version $env:QT_VERSION
+            $phase = 'Install MinGW'
+            & $aqtPython -m aqt install-tool windows desktop tools_mingw1310 qt.tools.win64_mingw1310 --outputdir $qtInstall
+            $buildArgs = @{
+              QtRoot = Join-Path $qtInstall "$env:QT_VERSION/mingw_64"
+              MinGwRoot = Join-Path $qtInstall 'Tools/mingw1310_64'
+              Version = $env:RELEASE_VERSION
+            }
+            $env:PATH = "$(Join-Path $buildArgs.MinGwRoot 'bin');$env:PATH"
+            $phase = 'Build and test the Windows portable archive'
+            ./packaging/portable/windows/build-native.ps1 @buildArgs 2>&1 |
+              Tee-Object -FilePath $buildLog
+          } catch {
+            $details = @("$phase failed: $($_.Exception.Message)")
+            $failedTests = 'build/windows-x86_64-native-release/Testing/Temporary/LastTestsFailed.log'
+            if (Test-Path -LiteralPath $failedTests) {
+              $details += Get-Content -LiteralPath $failedTests
+            }
+            if (Test-Path -LiteralPath $buildLog) {
+              $summary = Get-Content -LiteralPath $buildLog -Tail 80 |
+                Select-String -Pattern 'error|failed|assert|not found|could not'
+              $details += $summary | Select-Object -Last 10 | ForEach-Object { $_.Line.Trim() }
+            }
+            $annotation = $details -join "`n"
+            if ($annotation.Length -gt 2500) { $annotation = $annotation.Substring(0, 2500) }
+            $annotation = $annotation.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+            Write-Host "::error::$annotation"
+            throw
           }
-          $env:PATH = "$(Join-Path $buildArgs.MinGwRoot 'bin');$env:PATH"
-          ./packaging/portable/windows/build-native.ps1 @buildArgs
 
       - name: Check the archive and its checksum exist
         shell: bash
