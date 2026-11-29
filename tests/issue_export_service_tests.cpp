@@ -123,14 +123,19 @@ int main() try {
     assert(summary.find("发现连接池等待时间明显升高") == std::string::npos);
     assert(summary.find("现场截图.png") == std::string::npos);
     const auto userFile = markdownFolder / u8"人工补充.md";
+    const auto repeatedImage = markdownFolder / u8"图片" / exportedAttachmentName;
+    const auto originalImage = readText(repeatedImage);
     {
         std::ofstream outputFile(userFile, std::ios::binary);
         outputFile << "该文件不应被重复导出删除";
+        std::ofstream imageFile(repeatedImage, std::ios::binary | std::ios::trunc);
+        imageFile << "旧图片";
     }
     const auto repeatedFolder = IssueExportService::exportMarkdown(
         store, *store.findIssue(issue.id), form, summaryTemplate, output);
     assert(repeatedFolder == markdownFolder);
     assert(readText(userFile) == "该文件不应被重复导出删除");
+    assert(readText(repeatedImage) == originalImage);
     assert(std::filesystem::is_regular_file(markdownFolder / u8"事件记录.md"));
 
     const auto xlsx = IssueExportService::exportXlsx(

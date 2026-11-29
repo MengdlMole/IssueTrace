@@ -4,10 +4,12 @@
 #include "issuetrace/xlsx_exporter.hpp"
 
 #include <QDateTime>
+#include <QFile>
 #include <QHash>
 #include <QSaveFile>
 
 #include <algorithm>
+#include <array>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
@@ -165,6 +167,32 @@ void writeText(const std::filesystem::path& path, const std::string& content) {
     if (!output) throw std::runtime_error("Markdown 文件写入失败");
 }
 
+void replaceExportFile(const std::filesystem::path& from,
+                       const std::filesystem::path& to) {
+    QFile source(fromNativePath(from));
+    QSaveFile destination(fromNativePath(to));
+    if (!source.open(QIODevice::ReadOnly)) {
+        throw std::runtime_error("无法读取导出文件：" + source.errorString().toStdString());
+    }
+    if (!destination.open(QIODevice::WriteOnly)) {
+        throw std::runtime_error("无法打开导出目标：" + destination.errorString().toStdString());
+    }
+    std::array<char, 64 * 1024> buffer{};
+    for (;;) {
+        const auto size = source.read(buffer.data(), buffer.size());
+        if (size == 0) break;
+        if (size < 0) {
+            throw std::runtime_error("读取导出文件失败：" + source.errorString().toStdString());
+        }
+        if (destination.write(buffer.data(), size) != size) {
+            throw std::runtime_error("写入导出文件失败：" + destination.errorString().toStdString());
+        }
+    }
+    if (!destination.commit()) {
+        throw std::runtime_error("无法替换导出文件：" + destination.errorString().toStdString());
+    }
+}
+
 void publishExportDirectory(const std::filesystem::path& staging,
                             const std::filesystem::path& target) {
     // Publish files into their final paths instead of renaming the whole
@@ -176,16 +204,13 @@ void publishExportDirectory(const std::filesystem::path& staging,
         std::filesystem::create_directories(target / category);
         for (const auto& item : std::filesystem::directory_iterator(staging / category)) {
             if (!item.is_regular_file()) continue;
-            std::filesystem::copy_file(item.path(), target / category /
-                item.path().filename(), std::filesystem::copy_options::overwrite_existing);
+            replaceExportFile(item.path(), target / category / item.path().filename());
         }
     }
     // Write Markdown last so a vault never observes a note before its linked
     // images and attachments are present.
-    std::filesystem::copy_file(staging / u8"事件记录.md", target / u8"事件记录.md",
-                               std::filesystem::copy_options::overwrite_existing);
-    std::filesystem::copy_file(staging / u8"事件总结.md", target / u8"事件总结.md",
-                               std::filesystem::copy_options::overwrite_existing);
+    replaceExportFile(staging / u8"事件记录.md", target / u8"事件记录.md");
+    replaceExportFile(staging / u8"事件总结.md", target / u8"事件总结.md");
 }
 
 }  // namespace
