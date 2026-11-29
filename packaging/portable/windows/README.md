@@ -36,8 +36,8 @@
 输出位置：
 
 ```text
-build\artifacts\IssueTrace-<version>-windows-x86_64-dev.zip
-build\artifacts\IssueTrace-<version>-windows-x86_64-dev.zip.sha256
+build\desk\artifacts\IssueTrace-<version>-windows-x86_64-dev.zip
+build\desk\artifacts\IssueTrace-<version>-windows-x86_64-dev.zip.sha256
 ```
 
 原生脚本默认保留 `-dev` 标记。只有完成 `docs/release-checklist.md` 中的真实 Windows 11 人工验收、安全软件检查和发布者身份方案后，才能将其作为稳定发布候选物。

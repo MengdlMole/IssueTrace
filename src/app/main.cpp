@@ -1,6 +1,7 @@
 #include "app_controller.hpp"
 
 #include <QApplication>
+#include <QClipboard>
 #include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
@@ -17,17 +18,120 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QPainter>
+#include <QProcess>
 #include <qqml.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <memory>
 
+#ifdef Q_OS_MACOS
+#include <mach-o/dyld.h>
+
+namespace {
+QString deployedBundleContents() {
+    std::uint32_t size{};
+    _NSGetExecutablePath(nullptr, &size);
+    if (!size) return {};
+    QByteArray buffer(size, Qt::Uninitialized);
+    if (_NSGetExecutablePath(buffer.data(), &size) != 0) return {};
+    QDir contents = QFileInfo(QString::fromUtf8(buffer.constData())).dir();
+    if (contents.dirName() != QStringLiteral("MacOS") || !contents.cdUp() ||
+        !contents.exists(QStringLiteral("Frameworks/QtCore.framework")) ||
+        !contents.exists(QStringLiteral("PlugIns/platforms"))) {
+        return {};
+    }
+    return contents.absolutePath();
+}
+}  // namespace
+#endif
+
+namespace {
+
+void verifyTimelineDraftRefresh(QApplication& app, QQuickWindow* window,
+                                AppController& controller, const QString& rowId) {
+    auto* composer = window->findChild<QObject*>(QStringLiteral("timelineComposerInput"));
+    const auto draft = QStringLiteral("CLI 刷新不应清除这条草稿");
+    auto* list = window->findChild<QQuickItem*>(QStringLiteral("detailScroll"));
+    const auto findCard = [list, rowId]() -> QQuickItem* {
+        auto* content = list ? list->property("contentItem").value<QQuickItem*>() : nullptr;
+        if (!content) return nullptr;
+        for (auto* child : content->childItems()) {
+            if (child->objectName() == QStringLiteral("timelineFrame") &&
+                child->property("recordId").toString() == rowId) return child;
+        }
+        return nullptr;
+    };
+    auto* row = findCard();
+    auto* edit = row ? row->findChild<QObject*>(QStringLiteral("timelineEditButton")) : nullptr;
+    auto* editor = row ? row->findChild<QObject*>(QStringLiteral("timelineContentEditor")) : nullptr;
+    auto* time = row ? row->findChild<QObject*>(QStringLiteral("timelineOccurredAtEditor")) : nullptr;
+    auto* type = row ? row->findChild<QObject*>(QStringLiteral("timelineTypeEditor")) : nullptr;
+    const auto rowDraft = QStringLiteral("未保存的既有记录修改");
+    const auto timeDraft = QStringLiteral("2026-10-23 10:30:00");
+    if (!composer || !composer->setProperty("text", draft) ||
+        !edit || !editor || !time || !type || !QMetaObject::invokeMethod(edit, "clicked") ||
+        !editor->setProperty("text", rowDraft) || !time->setProperty("text", timeDraft) ||
+        !type->setProperty("currentIndex", 2)) {
+        QTextStream(stderr) << "Unable to prepare timeline editor drafts\n";
+        app.exit(12);
+        return;
+    }
+    auto* cli = new QProcess(&app);
+    QObject::connect(cli, &QProcess::finished, &app,
+        [&app, &controller, list, composer, draft, findCard, rowDraft, timeDraft](
+            int code, QProcess::ExitStatus status) {
+            QTimer::singleShot(1800, &app, [&app, &controller, list, composer, draft,
+                                           findCard, rowDraft, timeDraft, code, status] {
+                list->setProperty("currentIndex", 1);
+                QTimer::singleShot(100, &app, [&app, &controller, composer, draft,
+                                               findCard, rowDraft, timeDraft, code, status] {
+                    const auto entry = controller.timeline().value(0).toMap();
+                    auto* card = findCard();
+                    auto* text = card ? card->findChild<QObject*>(QStringLiteral("timelineContentEditor")) : nullptr;
+                    auto* at = card ? card->findChild<QObject*>(QStringLiteral("timelineOccurredAtEditor")) : nullptr;
+                    auto* kind = card ? card->findChild<QObject*>(QStringLiteral("timelineTypeEditor")) : nullptr;
+                    const bool refreshed = code == 0 && status == QProcess::NormalExit &&
+                        controller.timeline().size() == 2 &&
+                        entry.value(QStringLiteral("content")).toString() ==
+                            QStringLiteral("外部 CLI 进展") &&
+                        composer->property("text").toString() == draft &&
+                        card && card->property("editing").toBool() &&
+                        text && text->property("text").toString() == rowDraft &&
+                        at && at->property("text").toString() == timeDraft &&
+                        kind && kind->property("currentValue").toString() == QStringLiteral("conclusion");
+                    if (!refreshed) QTextStream(stderr) << "CLI refresh or draft preservation failed\n";
+                    app.exit(refreshed ? 0 : 12);
+                });
+            });
+        });
+    QObject::connect(cli, &QProcess::errorOccurred, &app, [&app] {
+        QTextStream(stderr) << "Unable to start workspace CLI for refresh check\n";
+        app.exit(12);
+    });
+    cli->start(qEnvironmentVariable("ISSUETRACE_TEST_CLI"), {
+        QStringLiteral("local"), QStringLiteral("record"), QStringLiteral("--workspace"),
+        controller.workspacePath(), QStringLiteral("--event"),
+        controller.selectedIssue().value(QStringLiteral("id")).toString(),
+        QStringLiteral("--type"), QStringLiteral("progress"),
+        QStringLiteral("--text"), QStringLiteral("外部 CLI 进展")});
+}
+
+}  // namespace
+
 int main(int argc, char* argv[]) {
+#ifdef Q_OS_MACOS
+    const auto bundleContents = deployedBundleContents();
+    if (!bundleContents.isEmpty()) {
+        qputenv("QT_PLUGIN_PATH", (bundleContents + QStringLiteral("/PlugIns")).toUtf8());
+    }
+#endif
     QQuickStyle::setStyle(QStringLiteral("Fusion"));
     QApplication app(argc, argv);
     QApplication::setApplicationName(QStringLiteral("IssueTrace"));
+    QApplication::setApplicationDisplayName(QStringLiteral("IssueTrace Desk"));
     QApplication::setOrganizationName(QStringLiteral("IssueTrace"));
     QApplication::setWindowIcon(
         QIcon(QStringLiteral(":/issuetrace/resources/icons/issuetrace-256.png")));
@@ -35,6 +139,12 @@ int main(int argc, char* argv[]) {
     AppController controller;
     qmlRegisterSingletonInstance("IssueTrace", 1, 0, "App", &controller);
     QQmlApplicationEngine engine;
+#ifdef Q_OS_MACOS
+    if (!bundleContents.isEmpty()) {
+        engine.addImportPath(bundleContents + QStringLiteral("/Resources/qml"));
+        engine.addPluginPath(bundleContents + QStringLiteral("/PlugIns"));
+    }
+#endif
     QQmlComponent component(&engine);
     component.loadFromModule("IssueTrace", "Main");
     std::unique_ptr<QObject> rootObject(component.create(engine.rootContext()));
@@ -70,7 +180,8 @@ int main(int argc, char* argv[]) {
         tray = std::make_unique<QSystemTrayIcon>(QIcon(pixmap));
         trayMenu = std::make_unique<QMenu>();
         auto* menu = trayMenu.get();
-        menu->addAction(QStringLiteral("显示 IssueTrace"), window, [window] {
+        const auto displayName = QApplication::applicationDisplayName();
+        menu->addAction(QStringLiteral("显示 %1").arg(displayName), window, [window] {
             window->show();
             window->raise();
             window->requestActivate();
@@ -78,7 +189,7 @@ int main(int argc, char* argv[]) {
         menu->addSeparator();
         menu->addAction(QStringLiteral("退出"), &app, &QCoreApplication::quit);
         tray->setContextMenu(menu);
-        tray->setToolTip(QStringLiteral("IssueTrace 事件提醒"));
+        tray->setToolTip(QStringLiteral("%1 事件提醒").arg(displayName));
         QObject::connect(tray.get(), &QSystemTrayIcon::activated, window,
             [window](QSystemTrayIcon::ActivationReason reason) {
                 if (reason == QSystemTrayIcon::Trigger ||
@@ -101,8 +212,82 @@ int main(int argc, char* argv[]) {
     QObject::connect(&reminderTimer, &QTimer::timeout,
                      &controller, &AppController::checkReminders);
     reminderTimer.start();
+    QTimer workspaceRefreshTimer;
+    workspaceRefreshTimer.setInterval(1500);
+    QObject::connect(&workspaceRefreshTimer, &QTimer::timeout,
+                     &controller, &AppController::refreshExternalChanges);
+    workspaceRefreshTimer.start();
     QTimer::singleShot(0, &controller, &AppController::checkReminders);
     const auto arguments = QCoreApplication::arguments();
+    if (arguments.contains(QStringLiteral("--verify-material-import"))) {
+        window->setWidth(900);
+        window->setProperty("currentPage", 1);
+        const auto created = controller.createQuickIssue(QStringLiteral("材料导入验证"), QString{});
+        QTimer::singleShot(12000, &app, [&app] {
+            QTextStream(stderr) << "Material import verification timed out\n";
+            app.exit(12);
+        });
+        QTimer::singleShot(100, &app, [&app, window, &controller, created] {
+            auto* open = window->findChild<QObject*>(QStringLiteral("openMaterialImportButton"));
+            auto* dialog = window->findChild<QObject*>(QStringLiteral("materialImportDialog"));
+            auto* body = window->findChild<QObject*>(QStringLiteral("materialImportBody"));
+            auto files = std::make_shared<QTemporaryDir>();
+            QFile log(files->filePath(QStringLiteral("验证日志.log")));
+            const auto prepared = files->isValid() && log.open(QIODevice::WriteOnly) &&
+                log.write("sample diagnostic log") > 0;
+            log.close();
+            const auto invokeFiles = [dialog](const QUrl& url) {
+                return dialog && QMetaObject::invokeMethod(dialog, "addFiles",
+                    Q_ARG(QVariant, QVariant(QVariantList{url})));
+            };
+            const auto opened = created && open && dialog && body && prepared &&
+                QMetaObject::invokeMethod(open, "clicked") && dialog->property("visible").toBool();
+            const auto description = QStringLiteral("保留待提交的材料说明");
+            if (!opened || !body->setProperty("text", description) ||
+                !invokeFiles(QUrl::fromLocalFile(files->filePath(QStringLiteral("缺失.log"))))) {
+                app.exit(12);
+                return;
+            }
+            QObject::connect(&controller, &AppController::materialJobFinished, &app,
+                [&app, window, &controller, open, dialog, body, description, invokeFiles,
+                 files, logPath = log.fileName(), retried = false](bool importing, const QString& error) mutable {
+                if (!importing) return;
+                if (!retried) {
+                    retried = true;
+                    QTimer::singleShot(0, &app, [&app, &controller, open, dialog, body,
+                                               description, invokeFiles, files, logPath, error] {
+                        const auto preserved = !error.isEmpty() && dialog->property("visible").toBool() &&
+                            !dialog->property("errorText").toString().isEmpty() &&
+                            body->property("text").toString() == description && controller.timeline().isEmpty();
+                        if (!preserved || !QMetaObject::invokeMethod(dialog, "close") ||
+                            !QMetaObject::invokeMethod(open, "clicked") ||
+                            !body->setProperty("text", description) ||
+                            !invokeFiles(QUrl::fromLocalFile(logPath)) ||
+                            !QMetaObject::invokeMethod(dialog, "submit") || !controller.materialJobActive()) {
+                            QTextStream(stderr) << "Failed import did not preserve its draft\n";
+                            app.exit(12);
+                        }
+                    });
+                    return;
+                }
+                QTimer::singleShot(100, &app, [&app, window, &controller, description, error] {
+            const auto record = controller.timeline().value(0).toMap();
+                    if (!error.isEmpty() || record.value(QStringLiteral("content")).toString() != description ||
+                        record.value(QStringLiteral("attachments")).toList().size() != 1) {
+                        QTextStream(stderr) << "Material import check failed: " << error << '\n';
+                        app.exit(12);
+                        return;
+                    }
+                    verifyTimelineDraftRefresh(app, window, controller,
+                        record.value(QStringLiteral("id")).toString());
+                });
+            });
+            if (!QMetaObject::invokeMethod(dialog, "submit") || !controller.materialJobActive()) {
+                QTextStream(stderr) << "Material import did not start in background\n";
+                app.exit(12);
+            }
+        });
+    }
     if (arguments.contains(QStringLiteral("--verify-scroll-layout"))) {
         window->setWidth(900);
         window->setProperty("currentPage", 1);
@@ -223,9 +408,18 @@ int main(int argc, char* argv[]) {
                 const auto added = imageSaved && controller.addDescriptionImage(
                     QUrl::fromLocalFile(imagePath));
                 const auto projected = controller.descriptionAttachments();
+                const auto attachment = projected.value(0).toMap();
+                const auto attachmentUrl = attachment.value(QStringLiteral("url")).toUrl();
+                const auto pathCopied = controller.copyAttachmentAbsolutePath(
+                    attachment.value(QStringLiteral("id")).toString());
+                const auto expectedPath = QDir::toNativeSeparators(
+                    QFileInfo(attachmentUrl.toLocalFile()).absoluteFilePath());
+                const auto clipboardPath = QGuiApplication::clipboard()->text(
+                    QClipboard::Clipboard);
                 if (!opened || !chooseButton || !chooseButton->property("visible").toBool() ||
                     !quickChooseButton || !staged || !stagedPersisted ||
-                    !added || projected.size() != 2) {
+                    !added || projected.size() != 2 || !pathCopied ||
+                    expectedPath.isEmpty() || clipboardPath != expectedPath) {
                     QTextStream(stderr)
                         << "IssueTrace description image check failed: opened=" << opened
                         << ", button=" << (chooseButton != nullptr)
@@ -233,12 +427,84 @@ int main(int argc, char* argv[]) {
                         << ", imageSaved=" << imageSaved << ", staged=" << staged
                         << ", stagedPersisted=" << stagedPersisted
                         << ", added=" << added
-                        << ", projected=" << projected.size() << '\n';
+                        << ", projected=" << projected.size()
+                        << ", pathCopied=" << pathCopied
+                        << ", clipboardMatches=" << (clipboardPath == expectedPath)
+                        << '\n';
                     app.exit(6);
                     return;
                 }
                 app.exit(0);
             });
+    }
+    if (arguments.contains(QStringLiteral("--verify-timeline-edit"))) {
+        window->setProperty("currentPage", 1);
+        const auto created = controller.createQuickIssue(
+            QStringLiteral("时间线编辑验证"), QString{});
+        const auto added = created && controller.addTimelineEntry(
+            QStringLiteral("progress"), QStringLiteral("现场数据已确认"));
+        const auto entry = controller.timeline().value(0).toMap();
+        const auto attached = added && controller.attachText(
+            entry.value(QStringLiteral("id")).toString(),
+            QStringLiteral("排查 日志.txt"), QStringLiteral("timeline smoke"));
+        QTimer::singleShot(100, &app, [&app, window, &controller, entry, attached] {
+            auto* list = window->findChild<QQuickItem*>(QStringLiteral("detailScroll"));
+            auto* content = list ? list->property("contentItem").value<QQuickItem*>() : nullptr;
+            QQuickItem* card = nullptr;
+            if (content) {
+                for (auto* child : content->childItems()) {
+                    if (child->objectName() == QStringLiteral("timelineFrame")) {
+                        card = child;
+                        break;
+                    }
+                }
+            }
+            // Repeater delegates are visual children but need not share their
+            // visual parent's QObject ownership tree.
+            const auto findCopyAction = [](auto&& self, QQuickItem* item) -> QObject* {
+                if (!item) return nullptr;
+                if (auto* action = item->findChild<QObject*>(
+                        QStringLiteral("copyTimelineAttachmentPath"))) return action;
+                for (auto* child : item->childItems()) {
+                    if (auto* action = self(self, child)) return action;
+                }
+                return nullptr;
+            };
+            auto* copy = findCopyAction(findCopyAction, card);
+            const auto attachment = controller.timeline().value(0).toMap()
+                .value(QStringLiteral("attachments")).toList().value(0).toMap();
+            const auto path = attachment.value(QStringLiteral("url")).toUrl().toLocalFile();
+            const auto copied = attached && copy &&
+                QMetaObject::invokeMethod(copy, "triggered") &&
+                QFileInfo(path).isFile() && controller.clipboardText() ==
+                    QDir::toNativeSeparators(QFileInfo(path).absoluteFilePath());
+            auto* edit = card ? card->findChild<QObject*>(
+                QStringLiteral("timelineEditButton")) : nullptr;
+            auto* type = card ? card->findChild<QObject*>(
+                QStringLiteral("timelineTypeEditor")) : nullptr;
+            auto* save = card ? card->findChild<QObject*>(
+                QStringLiteral("timelineSaveButton")) : nullptr;
+            const auto saved = edit && type && save &&
+                QMetaObject::invokeMethod(edit, "clicked") &&
+                type->property("count").toInt() == 3 &&
+                type->property("currentValue").toString() == QStringLiteral("progress") &&
+                type->setProperty("currentIndex", 2) &&
+                QMetaObject::invokeMethod(save, "clicked");
+            const auto updated = controller.timeline().value(0).toMap();
+            if (!copied || !saved ||
+                updated.value(QStringLiteral("type")).toString() != QStringLiteral("conclusion") ||
+                updated.value(QStringLiteral("id")) != entry.value(QStringLiteral("id")) ||
+                updated.value(QStringLiteral("occurredAtMs")) !=
+                    entry.value(QStringLiteral("occurredAtMs")) ||
+                updated.value(QStringLiteral("attachments")).toList().size() != 1) {
+                QTextStream(stderr) << "IssueTrace timeline edit check failed: card="
+                    << (card != nullptr) << ", copyAction=" << (copy != nullptr)
+                    << ", copied=" << copied << ", saved=" << saved << '\n';
+                app.exit(11);
+                return;
+            }
+            app.exit(0);
+        });
     }
     if (arguments.contains(QStringLiteral("--verify-tracked-duration-edit"))) {
         controller.createQuickIssue(QStringLiteral("计时修正验证"), QString{});

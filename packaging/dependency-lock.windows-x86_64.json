@@ -30,7 +30,7 @@
       "version": "6.11.1",
       "license": "LGPL-3.0-only OR GPL-3.0-only",
       "source": "https://download.qt.io/official_releases/qt/6.11/6.11.1/submodules/qtbase-everywhere-src-6.11.1.tar.xz",
-      "binary_url": "https://download.qt.io/online/qtsdkrepository/windows_x86/desktop/qt6_6111/qt.qt6.6111.win64_mingw/6.11.1-0-202608181346qtbase-Windows-Windows_11_24H2-Mingw-w64-Mingw-w64-MSVC2022-Windows-Windows_11_24H2-X86_64.7z",
+      "binary_url": "https://download.qt.io/online/qtsdkrepository/windows_x86/desktop/qt6_6111/qt6_6111_mingw/qt.qt6.6111.win64_mingw/6.11.1-0-202605090529qtbase-Windows-Windows_11_24H2-Mingw-Windows-Windows_11_24H2-X86_64.7z",
       "binary_sha1": "60f5e56c9baa52941145b25e3ff40d017b08595b"
     },
     {
@@ -38,6 +38,7 @@
       "version": "6.11.1",
       "license": "LGPL-3.0-only OR GPL-3.0-only",
       "source": "https://download.qt.io/official_releases/qt/6.11/6.11.1/submodules/qtdeclarative-everywhere-src-6.11.1.tar.xz",
+      "binary_url": "https://download.qt.io/online/qtsdkrepository/windows_x86/desktop/qt6_6111/qt6_6111_mingw/qt.qt6.6111.win64_mingw/6.11.1-0-202605090529qtdeclarative-Windows-Windows_11_24H2-Mingw-Windows-Windows_11_24H2-X86_64.7z",
       "binary_sha1": "d1c7b27b0a64320aac87c2a51346394e49004e5a"
     },
     {
@@ -45,6 +46,7 @@
       "version": "6.11.1",
       "license": "LGPL-3.0-only OR GPL-3.0-only",
       "source": "https://download.qt.io/official_releases/qt/6.11/6.11.1/submodules/qtsvg-everywhere-src-6.11.1.tar.xz",
+      "binary_url": "https://download.qt.io/online/qtsdkrepository/windows_x86/desktop/qt6_6111/qt6_6111_mingw/qt.qt6.6111.win64_mingw/6.11.1-0-202605090529qtsvg-Windows-Windows_11_24H2-Mingw-Windows-Windows_11_24H2-X86_64.7z",
       "binary_sha1": "b9bd417522b2a83d69f5db22fe8953fc515dc1d8"
     },
     {
@@ -52,6 +54,7 @@
       "version": "6.11.1",
       "license": "LGPL-3.0-only OR GPL-3.0-only",
       "source": "https://download.qt.io/official_releases/qt/6.11/6.11.1/submodules/qtshadertools-everywhere-src-6.11.1.tar.xz",
+      "binary_url": "https://download.qt.io/online/qtsdkrepository/windows_x86/desktop/qt6_6111/qt6_6111_mingw/qt.qt6.6111.addons.qtshadertools.win64_mingw/6.11.1-0-202605090529qtshadertools-Windows-Windows_11_24H2-Mingw-Windows-Windows_11_24H2-X86_64.7z",
       "binary_sha1": "a9070aedea57ed159b2d42357b94bdfa54e2690f"
     },
     {

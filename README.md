@@ -1,16 +1,27 @@
 # IssueTrace
 
-> 本地事件轨迹与停滞提醒：快速收下事件，随手留下排查过程，在该继续处理时提醒你。
+> 个人快速记录，团队接力处理。
 
-IssueTrace 是一个本地优先的轻量事件收件箱，面向需要排查数据、日志和代码的程序员。它聚焦四件高频的事：几秒钟记下事件、连续追加处理记录、记录实际投入时间、提醒长时间没有推进的事件。完成后可以导出 Markdown 总结或 XLSX 清单。
+**IssueTrace Desk（个人工作台）**是当前可用的桌面端，面向需要排查数据、日志和代码的开发者，支持快速记录、追加排查过程、计时、停滞提醒，以及 Markdown 和 XLSX 导出。
 
-IssueTrace 不需要账号、服务端和网络，不接管 Obsidian，也不与团队 XLSX 双向同步。SQLite 工作区是唯一数据源；Markdown 与 XLSX 只是可携带的导出结果。
+Desk 可独立离线使用，无需账号或服务端。个人数据保存在本地 SQLite 工作区，Markdown 和 XLSX 可用于导出和回顾。
+
+### 规划中的组件
+
+- **IssueTrace Relay（团队事件箱）**是团队服务的正式名称，替代设计中的临时名称 Box，负责提交、分流、认领、接力、跟催和结案。
+- **IssueTrace CLI** 的本地命令已在开发构建提供，使用 `issuetrace-cli local …`。团队命令随 Relay 交付。`issuetrace-cli` 可避免在不区分大小写的文件系统上与桌面程序名冲突。
+
+当前提供 Desk 和首批本地 CLI 命令，Relay 已开始实现独立的接力内核。现有便携包、可执行文件和工作区使用 `IssueTrace` 标识，与 Desk 的界面显示名称分别管理。
+
+Desk、Relay 和 CLI 统一遵循 [开源策略](docs/open-source-policy.md)。Relay 必须可用开源组件自托管。本地命令和核心团队流程无需闭源 AI、商业 SDK 或付费服务。
+
+明确可验证的规则由程序执行，需要理解上下文或处理歧义的任务由 AI 辅助。详见 [程序化能力与 AI 能力](docs/architecture.md#程序化能力与-ai-能力)。
 
 ## 当前版本与定位
 
 | 项目 | 当前值 |
 |---|---|
-| 应用版本 | `2.1.0`，由 `CMakeLists.txt` 的 `project(... VERSION ...)` 唯一定义 |
+| 应用版本 | `2.1.1`，由 `CMakeLists.txt` 的 `project(... VERSION ...)` 唯一定义 |
 | 工作区 schema | `10`；打开旧 schema 前自动创建迁移快照，schema 10 将历史累计计时迁移为可统计的计时段，并拒绝打开未来 schema |
 | 产品阶段 | 内部预览版，不是面向公众的稳定版本 |
 | 数据模式 | 单用户、本地优先；SQLite 是唯一事实来源，不要求账号或网络 |
@@ -71,7 +82,7 @@ IssueTrace 不需要账号、服务端和网络，不接管 Obsidian，也不与
 - 在线自动更新和后台下载；
 - Windows ARM64 发布包。
 
-这些边界是刻意的：2.1.0 优先保证个人开发者能快速记录、持续跟踪、避免停滞并完成导出，而不把应用扩展成团队工单平台。
+Desk 2.1.1 聚焦个人事件记录、跟踪、提醒和材料整理。团队接力流程由独立的 Relay 负责。
 
 ## 发布状态
 
@@ -83,7 +94,7 @@ IssueTrace 不需要账号、服务端和网络，不接管 Obsidian，也不与
 
 所有未签名、未公证或未经目标系统原生验收的压缩包均带 `-dev`。稳定发布前必须完成 [发布检查清单](docs/release-checklist.md)，不得仅删除文件名中的 `-dev`。
 
-当前 macOS 开发构建的 13 项自动化测试全部通过，覆盖核心 CRUD、搜索筛选、schema 迁移、XLSX/Markdown 导出、更新包边界、升级回滚、长页面滚动、状态即时刷新、自定义提醒、描述图片、计时段与累计时间一致性、耗时分布、显式详情保存、回收站恢复与永久删除、记录时间修正、事件时间修正、日历区间投影、分组迁移和三页面导航。自动化通过不等同于三个目标系统的人工发布验收。
+自动化测试覆盖工作区备份和恢复、离线升级回滚、XLSX/Markdown 导出、时间线编辑、CLI 并行写入、材料导入与归档等。各平台人工验收按[发布检查清单](docs/release-checklist.md)执行。
 
 ## 三分钟上手
 
@@ -104,7 +115,7 @@ IssueTrace 不需要账号、服务端和网络，不接管 Obsidian，也不与
 
 ### Windows 11
 
-1. 校验 `IssueTrace-2.1.0-windows-x86_64-dev.zip.sha256`。
+1. 校验 `IssueTrace-2.1.1-windows-x86_64-dev.zip.sha256`。
 2. 完整解压 ZIP 到任意可写目录，不要在压缩软件预览窗口中运行。
 3. 双击 `IssueTrace.exe`。EXE、DLL、`plugins/` 和 `qml/` 必须保持原相对位置。
 
@@ -112,12 +123,12 @@ IssueTrace 不需要账号、服务端和网络，不接管 Obsidian，也不与
 
 ### macOS
 
-1. 完整解压 `IssueTrace-2.1.0-macos-<架构>-dev.zip`。
+1. 完整解压 `IssueTrace-2.1.1-macos-<架构>-dev.zip`。
 2. 打开 `IssueTrace.app`。开源开发包没有 Apple 商业签名；如被拦截，请在 Finder 中右键“打开”。
 
 ### Linux
 
-1. 解压 `IssueTrace-2.1.0-linux-<架构>.tar.gz`。
+1. 解压 `IssueTrace-2.1.1-linux-<架构>-dev.tar.gz`。
 2. 运行目录中的 `./IssueTrace` 启动脚本。正式分发前应分别在 X11 和 Wayland 验证通知、托盘、剪贴板和文件对话框。
 
 首次启动默认使用“文档/IssueTraceWorkspace”，也可以从“工具 → 切换工作区”选择其他目录。工作区应放在程序解压目录之外。本项目尚未发布，因此不提供其他产品名称、数据库文件名或工作区目录的兼容入口。
@@ -136,6 +147,8 @@ IssueTraceWorkspace/
 ```
 
 不要手工编辑 `issuetrace.db`。附件以事件为目录归档，数据库只保存相对路径；删除采用软删除，原文件保留。工具菜单可以验证数据库完整性和附件大小，也可以创建或恢复完整备份。
+
+恢复前请关闭使用同一工作区的其他 Desk 实例，并等待 CLI 和材料操作结束。Desk 取得独占锁后会在 `backups/` 写入恢复前快照。若进程在替换过程中中断，应用会暂停打开工作区，并提示保留原文件的恢复目录。
 
 Markdown 导出结构：
 
@@ -180,7 +193,57 @@ IssueTrace 是原生 C++/Qt 桌面程序，Windows、macOS 和 Linux 都无法�
 
 IssueTrace 使用 `GPL-3.0-or-later`，运行时代码只使用开源许可的组件，不包含闭源 SDK、遥测、商业 Qt 模块或在线更新服务。构建 macOS/Windows 原生程序仍不可避免地使用目标操作系统提供的 SDK 和签名设施，详见 [开源策略](docs/open-source-policy.md)。发布包包含许可证、第三方声明、依赖锁、CycloneDX SBOM、逐文件清单和 SHA-256；正式分发时还必须同时提供对应源码包。
 
+## 个人材料工作流
+
+在事件记录页选择「导入材料」，可批量添加文件或剪贴板截图，填写说明后保存为一条时间线记录。从记录区拖入文件或粘贴截图也会进入同一预览。记录保存后可以修改类型。
+
+「导入材料」和「归档材料」在后台运行，弹窗会显示处理状态。导入失败时可在原弹窗调整材料并重试。归档按所选记录生成独立目录，写入 `事件.md`、`时间线.md`，并按需生成 `attachment/` 和 `logs/`。事件描述、描述图片与结论随归档一起生成。清空记录选择后可仅归档事件概要。原有的「导出事件」仍可用于重复导出到 Obsidian。
+
+启用桌面构建后会同时编译 `issuetrace-cli`。命令需要显式工作区目录，正常结果使用 JSON。常用命令如下：
+
+```sh
+issuetrace-cli local list --workspace "/path/to/IssueTraceWorkspace"
+issuetrace-cli local show --workspace "/path/to/IssueTraceWorkspace" --event "<事件 ID>"
+issuetrace-cli local import --workspace "/path/to/IssueTraceWorkspace" \
+  --event "<事件 ID>" --type progress --file "callback.log" --text "已定位到回调延迟"
+issuetrace-cli local archive --workspace "/path/to/IssueTraceWorkspace" \
+  --event "<事件 ID>" --entry "<记录 ID>" --output "/path/to/existing/output"
+```
+
+`local init` 初始化工作区，`local create --title` 新建事件，`local record` 追加文本记录。`record` 和 `import` 支持 `--stdin`。`archive` 默认包含全部时间线记录，可重复指定 `--entry` 选择记录，或用 `--overview-only` 仅归档事件概要。默认查询仅返回事件和材料清单，需主动加 `--include-content` 才返回正文。CLI 不调用外部 AI 服务。将命令输出交给云端助手之前，应由调用方按任务范围选择可共享内容。
+
 ## 构建与测试
+
+### GitHub Actions 打包和发布
+
+打开仓库 **Actions → Desk portable packages and release → Run workflow**，选择分支或标签。
+运行结束后，在该次运行的 **Artifacts** 下载便携包和 SHA-256 校验文件。
+工作流构建 Windows x86_64、macOS arm64、Linux x86_64 和 Linux arm64，
+并从同一提交生成 Desk 对应源码包。手动运行只生成 `desk-portable-*` 构建产物。
+
+推送新版本标签时，工作流要求标签为 `vMAJOR.MINOR.PATCH`，且与
+`CMakeLists.txt` 中的版本一致。以下以 `2.1.1` 为例，
+先提交对应版本和工作流，再在该提交上打标签：
+
+```sh
+git tag -a v2.1.1 -m "IssueTrace 2.1.1"
+git push origin v2.1.1
+```
+
+全部平台的编译、测试、便携包冒烟及校验通过后，GitHub 会生成一个带自动
+变更说明的 **预发布草稿**，附上四个 `-dev` 便携包、项目源码包及各自的
+`.sha256`。已有同标签的 Release 会阻止自动创建。进入 **Releases** 核对
+附件与发布说明，并按[发布检查清单](docs/release-checklist.md)验收后发布。
+
+Desk 的本地便携包、源码包保存到 `build/desk/artifacts/`，暂存目录和包内冒烟目录也在 `build/desk/` 下。历史压缩包仍可从旧的 `build/artifacts/` 获取。Relay 用独立的 **Relay core tests** 工作流和 `build/relay/` 验证内核。后续 Relay 发布使用 `relay-v*` 标签和独立工作流。现有 Desk 工作流只处理 Desk 标签与包。
+
+单独构建与测试 Relay 领域内核：
+
+```sh
+cmake -S relay -B build/relay -DCMAKE_BUILD_TYPE=Release
+cmake --build build/relay
+ctest --test-dir build/relay --output-on-failure
+```
 
 纯核心构建：
 
@@ -204,7 +267,7 @@ ctest --preset macos-homebrew-debug --output-on-failure
 应用显示版本、离线升级比较、压缩包名称、SBOM 和发布清单必须使用同一个版本号。正式打包前先修改 `CMakeLists.txt`：
 
 ```cmake
-project(IssueTrace VERSION 2.1.0 LANGUAGES C CXX)
+project(IssueTrace VERSION 2.1.1 LANGUAGES C CXX)
 ```
 
 版本只支持 `1`、`1.2`、`1.2.3` 或 `1.2.3.4` 这样的纯数字格式。打包脚本虽然提供版本参数，但该参数只覆盖归档名称和发布元数据，不能覆盖已经编译进程序的 `PROJECT_VERSION`；因此不要只靠脚本参数发布新版本。
@@ -222,7 +285,7 @@ project(IssueTrace VERSION 2.1.0 LANGUAGES C CXX)
 ./packaging/build-source-archive.sh
 ```
 
-输出统一位于 `build/artifacts/`。未经签名、公证或目标系统原生验收的包保留 `-dev` 后缀。
+Desk 输出位于 `build/desk/artifacts/`。未经签名、公证或目标系统原生验收的包保留 `-dev` 后缀。
 
 `build-native.sh` 必须在名称对应的目标系统上运行：macOS 脚本在 macOS
 运行，Linux 脚本在 Linux 实机、虚拟机或 Linux CI 中运行。给 Linux
@@ -259,13 +322,13 @@ podman machine start
 
 ```sh
 ISSUETRACE_CONTAINER_ENGINE=docker ISSUETRACE_BUILD_JOBS=4 \
-  ./packaging/portable/linux/build-cross-macos.sh x86_64 2.1.0
+  ./packaging/portable/linux/build-cross-macos.sh x86_64 2.1.1
 ```
 
 首次运行会构建包含 Qt 6.11.1、GCC、CMake 和 Ninja 的 Linux 构建镜像，
 需要联网下载容器基础镜像及 Qt 开源二进制包；后续会复用本地镜像缓存。
 容器内会完成 Release 编译、自动化测试、Qt 依赖部署、完整归档以及包内
-升级和界面冒烟验证。输出位于 `build/artifacts/` 并保留 `-dev` 标记；
+升级和界面冒烟验证。输出位于 `build/desk/artifacts/` 并保留 `-dev` 标记；
 公开发布前仍需在真实 Linux X11 和 Wayland 环境中人工验收。
 
 ### 在 macOS 交叉构建 Windows 11 包
@@ -285,8 +348,8 @@ brew install cmake ninja mingw-w64
 输出为：
 
 ```text
-build/artifacts/IssueTrace-<version>-windows-x86_64-dev.zip
-build/artifacts/IssueTrace-<version>-windows-x86_64-dev.zip.sha256
+build/desk/artifacts/IssueTrace-<version>-windows-x86_64-dev.zip
+build/desk/artifacts/IssueTrace-<version>-windows-x86_64-dev.zip.sha256
 ```
 Ter
 交叉构建会生成 EXE、Qt/MinGW 运行库、插件、QML 模块、许可证、SBOM、逐文件清单和校验和，并检查 PE 依赖闭包。macOS 不能完成 Windows GUI 运行验证；发布前仍必须在真实 Windows 11 x86_64 上验证首次启动、中文路径、工作区读写、剪贴板、文件对话框、通知、托盘、升级和回滚。当前不支持 Windows ARM64。

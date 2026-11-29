@@ -87,4 +87,4 @@ image="issuetrace-linux-build:qt-$qt_version-$target_architecture"
   ./packaging/portable/linux/build-native.sh "$qt_prefix" "$version"
 
 printf 'Linux cross-build artifact: %s\n' \
-  "$repo_dir/build/artifacts/IssueTrace-$version-linux-$target_architecture-dev.tar.gz"
+  "$repo_dir/build/desk/artifacts/IssueTrace-$version-linux-$target_architecture-dev.tar.gz"

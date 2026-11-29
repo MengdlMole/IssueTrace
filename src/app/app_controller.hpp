@@ -11,6 +11,9 @@
 #include <QSet>
 
 #include <memory>
+#include <functional>
+
+class QThread;
 
 class AppController final : public QObject {
     Q_OBJECT
@@ -37,9 +40,12 @@ class AppController final : public QObject {
     Q_PROPERTY(QString defaultExportPath READ defaultExportPath NOTIFY defaultExportPathChanged)
     Q_PROPERTY(QString appVersion READ appVersion CONSTANT)
     Q_PROPERTY(QString status READ status NOTIFY statusChanged)
+    Q_PROPERTY(bool materialJobActive READ materialJobActive NOTIFY materialJobActiveChanged)
 
 public:
     explicit AppController(QObject* parent = nullptr);
+    ~AppController() override;
+    [[nodiscard]] bool materialJobActive() const { return materialJob_ != nullptr; }
 
     [[nodiscard]] QVariantList issues() const { return issues_; }
     [[nodiscard]] QVariantList attentionIssues() const { return attentionIssues_; }
@@ -86,11 +92,15 @@ public:
                                     const QString& targetPath,
                                     const QString& placement);
     Q_INVOKABLE bool addTimelineEntry(const QString& type, const QString& content);
-    Q_INVOKABLE bool addTimelineEntryWithClipboardImage(const QString& type,
-                                                        const QString& content);
-    Q_INVOKABLE bool addTimelineEntryWithFiles(const QString& type,
-                                               const QString& content,
-                                               const QVariantList& files);
+    Q_INVOKABLE QVariantMap materialFile(const QUrl& url) const;
+    Q_INVOKABLE bool captureMaterialScreenshot();
+    Q_INVOKABLE void clearMaterialScreenshot();
+    Q_INVOKABLE QString importMaterials(const QString& issueId, const QString& type,
+                                        const QString& content, const QVariantList& files,
+                                        bool includeScreenshot);
+    Q_INVOKABLE QString archiveLocalIssue(const QString& issueId, const QUrl& destination,
+                                          const QStringList& entryIds);
+    void refreshExternalChanges();
     Q_INVOKABLE bool saveTimelineEntry(const QString& id, const QString& type,
                                        const QString& content,
                                        const QString& occurredAt);
@@ -105,7 +115,7 @@ public:
                                 const QString& content);
     Q_INVOKABLE bool renameAttachment(const QString& id,
                                       const QString& displayName);
-    Q_INVOKABLE void copyAttachmentAbsolutePath(const QUrl& file);
+    Q_INVOKABLE bool copyAttachmentAbsolutePath(const QString& id);
     Q_INVOKABLE void openAttachment(const QUrl& file);
     Q_INVOKABLE void deleteAttachment(const QString& id);
     Q_INVOKABLE bool addDescriptionClipboardImage();
@@ -185,10 +195,15 @@ signals:
     void workspacePathChanged();
     void defaultExportPathChanged();
     void statusChanged();
+    void materialJobActiveChanged();
+    void materialJobFinished(bool importing, const QString& error);
     void reminderDue(const QString& issueId, const QString& title,
                      const QString& message);
 
 private:
+    void startMaterialJob(bool importing,
+                          std::function<QString(issuetrace::IssueStore&)> operation);
+    QThread* materialJob_{};
     void openWorkspace(const QString& path);
     void loadDefaultFormTemplate();
     void rebuildVisibleFormFields();
@@ -206,6 +221,8 @@ private:
     QVariantMap toVariantMap(const issuetrace::StoredIssue& issue) const;
 
     std::unique_ptr<issuetrace::IssueStore> store_;
+    std::int64_t workspaceDataVersion_{};
+    QByteArray materialScreenshot_;
     QVariantList issues_;
     QVariantList attentionIssues_;
     QVariantList editorIssues_;

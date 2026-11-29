@@ -9,8 +9,8 @@ project_version="$(sed -n 's/^project(IssueTrace VERSION \([^ ]*\).*/\1/p' "$rep
 version="${3:-$project_version}"
 build_dir="$repo_dir/build/windows-x86_64"
 stage_name="IssueTrace-$version-windows-x86_64"
-stage_dir="$repo_dir/build/portable/$stage_name"
-artifact_dir="$repo_dir/build/artifacts"
+stage_dir="$repo_dir/build/desk/portable/$stage_name"
+artifact_dir="$repo_dir/build/desk/artifacts"
 artifact="$artifact_dir/$stage_name-dev.zip"
 toolchain="$repo_dir/cmake/toolchains/windows-mingw-x86_64.cmake"
 cached_xlsxwriter="$repo_dir/build/core-debug/_deps/libxlsxwriter-src"
@@ -37,21 +37,18 @@ fi
 # A stale staged QML tree can be discovered by Qt's import scanner during the
 # next configure. Remove it before configuration as well as before installation.
 cmake -E rm -rf "$stage_dir"
-configure_args=()
+configure_args=(-S "$repo_dir" -B "$build_dir" -G Ninja
+  -DCMAKE_BUILD_TYPE=Release -DISSUETRACE_BUILD_DESKTOP=ON
+  -DQT_QML_NO_CACHEGEN=ON
+  -DCMAKE_TOOLCHAIN_FILE="$qt_target/lib/cmake/Qt6/qt.toolchain.cmake"
+  -DQT_CHAINLOAD_TOOLCHAIN_FILE="$toolchain"
+  -DQT_HOST_PATH="$qt_host" -DQT_HOST_PATH_CMAKE_DIR="$qt_host/lib/cmake")
 xlsxwriter_source="$build_dir/_deps/libxlsxwriter-src"
 if test -f "$cached_xlsxwriter/License.txt"; then
   configure_args+=("-DFETCHCONTENT_SOURCE_DIR_LIBXLSXWRITER=$cached_xlsxwriter")
   xlsxwriter_source="$cached_xlsxwriter"
 fi
-cmake -S "$repo_dir" -B "$build_dir" -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DISSUETRACE_BUILD_DESKTOP=ON \
-  -DQT_QML_NO_CACHEGEN=ON \
-  -DCMAKE_TOOLCHAIN_FILE="$qt_target/lib/cmake/Qt6/qt.toolchain.cmake" \
-  -DQT_CHAINLOAD_TOOLCHAIN_FILE="$toolchain" \
-  -DQT_HOST_PATH="$qt_host" \
-  -DQT_HOST_PATH_CMAKE_DIR="$qt_host/lib/cmake" \
-  "${configure_args[@]}"
+cmake "${configure_args[@]}"
 cmake --build "$build_dir" --parallel
 
 cmake -E rm -rf "$stage_dir"

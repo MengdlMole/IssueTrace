@@ -20,8 +20,8 @@ case "$machine" in
 esac
 build_dir="$repo_dir/build/linux-$architecture-release"
 stage_name="IssueTrace-$version-linux-$architecture"
-stage_dir="$repo_dir/build/portable/$stage_name"
-artifact_dir="$repo_dir/build/artifacts"
+stage_dir="$repo_dir/build/desk/portable/$stage_name"
+artifact_dir="$repo_dir/build/desk/artifacts"
 artifact_suffix="${ISSUETRACE_ARTIFACT_SUFFIX:-}"
 artifact="$artifact_dir/$stage_name$artifact_suffix.tar.gz"
 cached_xlsxwriter="$repo_dir/build/core-debug/_deps/libxlsxwriter-src"
@@ -39,15 +39,15 @@ if test -f "$cache_file"; then
   fi
 fi
 
-configure_args=()
+configure_args=(-S "$repo_dir" -B "$build_dir" -G Ninja
+  -DCMAKE_BUILD_TYPE=Release -DISSUETRACE_BUILD_DESKTOP=ON
+  -DCMAKE_PREFIX_PATH="$qt_prefix")
 xlsxwriter_source="$build_dir/_deps/libxlsxwriter-src"
 if test -f "$cached_xlsxwriter/License.txt"; then
   configure_args+=("-DFETCHCONTENT_SOURCE_DIR_LIBXLSXWRITER=$cached_xlsxwriter")
   xlsxwriter_source="$cached_xlsxwriter"
 fi
-cmake -S "$repo_dir" -B "$build_dir" -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release -DISSUETRACE_BUILD_DESKTOP=ON \
-  -DCMAKE_PREFIX_PATH="$qt_prefix" "${configure_args[@]}"
+cmake "${configure_args[@]}"
 cmake --build "$build_dir" --parallel
 for test_workspace in \
     scroll-workspace status-workspace custom-reminder-workspace \
@@ -122,7 +122,7 @@ cmake -E chdir "$(dirname "$stage_dir")" cmake -E tar czf "$artifact" \
   -- "$stage_name"
 cmake -DARTIFACT="$artifact" \
   -P "$repo_dir/packaging/generate-archive-checksum.cmake"
-cmake -DTEST_ROOT="$repo_dir/build/portable-smoke/linux-$architecture" \
+cmake -DTEST_ROOT="$repo_dir/build/desk/portable-smoke/linux-$architecture" \
   -DARCHIVE="$artifact" -DPACKAGE_NAME="$stage_name" -DVERSION="$version" \
   -DEXECUTABLE_RELATIVE=bin/IssueTrace \
   -DUPDATER_RELATIVE=bin/IssueTraceUpdater \

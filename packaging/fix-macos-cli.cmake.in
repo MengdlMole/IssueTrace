@@ -1,0 +1,15 @@
+set(cli "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/@CMAKE_INSTALL_BINDIR@/issuetrace-cli")
+execute_process(COMMAND otool -L "${cli}"
+    OUTPUT_VARIABLE dependencies COMMAND_ERROR_IS_FATAL ANY)
+string(REGEX MATCH "[\t ]+([^\n]+/QtCore\\.framework/Versions/[^/]+/QtCore) \\(compatibility"
+    qt_line "${dependencies}")
+if(NOT qt_line)
+    message(FATAL_ERROR "Could not find the CLI QtCore dependency")
+endif()
+string(STRIP "${CMAKE_MATCH_1}" old_qt_core)
+set(bundled_qt "@rpath/QtCore.framework/Versions/A/QtCore")
+if(NOT old_qt_core STREQUAL bundled_qt)
+    execute_process(COMMAND install_name_tool -change "${old_qt_core}" "${bundled_qt}" "${cli}"
+        COMMAND_ERROR_IS_FATAL ANY)
+    execute_process(COMMAND codesign --force --sign - "${cli}" COMMAND_ERROR_IS_FATAL ANY)
+endif()

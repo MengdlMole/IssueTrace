@@ -1,0 +1,225 @@
+name: Desk portable packages and release
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desk-portable-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  QT_VERSION: '6.11.1'
+  AQT_VERSION: '3.2.1'
+  CMAKE_BUILD_PARALLEL_LEVEL: '2'
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Verify tag and application version
+        id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(sed -nE 's/^project\(IssueTrace VERSION ([0-9]+\.[0-9]+\.[0-9]+) LANGUAGES .*/\1/p' CMakeLists.txt)
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo 'Expected a three-part CMake project version' >&2
+            exit 1
+          fi
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "Tag $GITHUB_REF_NAME does not match CMake version $version" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  package:
+    name: Package ${{ matrix.platform }}
+    needs: version
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x86_64
+            runner: windows-2025
+            extension: zip
+          - platform: macos-arm64
+            runner: macos-15
+            extension: zip
+          - platform: linux-x86_64
+            runner: ubuntu-24.04
+            qt_host: linux
+            qt_arch: linux_gcc_64
+            qt_dir: gcc_64
+            extension: tar.gz
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            qt_host: linux_arm64
+            qt_arch: linux_gcc_arm64
+            qt_dir: gcc_arm64
+            extension: tar.gz
+    env:
+      RELEASE_VERSION: ${{ needs.version.outputs.version }}
+      ISSUETRACE_ARTIFACT_SUFFIX: -dev
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - name: Build Linux portable archive
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          QT_HOST: ${{ matrix.qt_host }}
+          QT_ARCH: ${{ matrix.qt_arch }}
+          QT_DIR: ${{ matrix.qt_dir }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build patchelf pkg-config python3-venv p7zip-full \
+            sqlite3 libsqlite3-dev zlib1g-dev libgl1-mesa-dev libegl1 libdbus-1-3 \
+            libfontconfig1 libglib2.0-0t64 libicu74 libssl3t64 libx11-xcb1 \
+            libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 \
+            libxcb-randr0 libxcb-shape0 libxcb-shm0 libxcb-sync1 libxcb-util1 \
+            libxcb-xfixes0 libxcb-xinerama0 libxcb-xkb1 libxkbcommon-x11-0 libxrender1
+          python3 -m venv "$RUNNER_TEMP/aqt"
+          "$RUNNER_TEMP/aqt/bin/python" -m pip install "aqtinstall==$AQT_VERSION"
+          "$RUNNER_TEMP/aqt/bin/aqt" install-qt "$QT_HOST" desktop "$QT_VERSION" "$QT_ARCH" \
+            --outputdir "$RUNNER_TEMP/qt" --external 7z --modules qtshadertools
+          ./packaging/portable/linux/build-native.sh "$RUNNER_TEMP/qt/$QT_VERSION/$QT_DIR" "$RELEASE_VERSION"
+
+      - name: Build macOS portable archive
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          python3 -m venv "$RUNNER_TEMP/aqt"
+          "$RUNNER_TEMP/aqt/bin/python" -m pip install "aqtinstall==$AQT_VERSION"
+          "$RUNNER_TEMP/aqt/bin/aqt" install-qt mac desktop "$QT_VERSION" clang_64 \
+            --outputdir "$RUNNER_TEMP/qt" --modules qtshadertools
+          qt_root="$RUNNER_TEMP/qt/$QT_VERSION/macos"
+          if [[ ! -x "$qt_root/bin/qtpaths" ]]; then
+            qt_root="$RUNNER_TEMP/qt/$QT_VERSION/clang_64"
+          fi
+          ./packaging/portable/macos/build-native.sh "$qt_root" "$RELEASE_VERSION"
+
+      - name: Build Windows portable archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $qtInstall = Join-Path $env:RUNNER_TEMP 'qt'
+          python -m venv (Join-Path $env:RUNNER_TEMP 'aqt')
+          $aqtPython = Join-Path $env:RUNNER_TEMP 'aqt/Scripts/python.exe'
+          & $aqtPython -m pip install "aqtinstall==$env:AQT_VERSION"
+          ./packaging/portable/windows/install-qt-ci.ps1 -InstallRoot $qtInstall -Version $env:QT_VERSION
+          & $aqtPython -m aqt install-tool windows desktop tools_mingw1310 qt.tools.win64_mingw1310 --outputdir $qtInstall
+          $buildArgs = @{
+            QtRoot = Join-Path $qtInstall "$env:QT_VERSION/mingw_64"
+            MinGwRoot = Join-Path $qtInstall 'Tools/mingw1310_64'
+            Version = $env:RELEASE_VERSION
+          }
+          $env:PATH = "$(Join-Path $buildArgs.MinGwRoot 'bin');$env:PATH"
+          ./packaging/portable/windows/build-native.ps1 @buildArgs
+
+      - name: Check the archive and its checksum exist
+        shell: bash
+        env:
+          PACKAGE_PLATFORM: ${{ matrix.platform }}
+          PACKAGE_EXTENSION: ${{ matrix.extension }}
+        run: |
+          archive="build/desk/artifacts/IssueTrace-$RELEASE_VERSION-$PACKAGE_PLATFORM-dev.$PACKAGE_EXTENSION"
+          test -s "$archive" && test -s "$archive.sha256"
+
+      - name: Upload portable archive and checksum
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: desk-portable-${{ matrix.platform }}
+          path: |
+            build/desk/artifacts/IssueTrace-${{ needs.version.outputs.version }}-${{ matrix.platform }}-dev.${{ matrix.extension }}
+            build/desk/artifacts/IssueTrace-${{ needs.version.outputs.version }}-${{ matrix.platform }}-dev.${{ matrix.extension }}.sha256
+          if-no-files-found: error
+          compression-level: 0
+
+  source:
+    name: Package corresponding source
+    needs: version
+    runs-on: ubuntu-24.04
+    env:
+      RELEASE_VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: ./packaging/build-source-archive.sh "$RELEASE_VERSION"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: desk-portable-source
+          path: |
+            build/desk/artifacts/IssueTrace-${{ needs.version.outputs.version }}-source.tar.gz
+            build/desk/artifacts/IssueTrace-${{ needs.version.outputs.version }}-source.tar.gz.sha256
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    name: Draft GitHub Release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [version, package, source]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      RELEASE_VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: desk-portable-*
+          path: release-assets
+          merge-multiple: true
+      - name: Verify every archive and checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          archives=(
+            "IssueTrace-$RELEASE_VERSION-windows-x86_64-dev.zip"
+            "IssueTrace-$RELEASE_VERSION-macos-arm64-dev.zip"
+            "IssueTrace-$RELEASE_VERSION-linux-x86_64-dev.tar.gz"
+            "IssueTrace-$RELEASE_VERSION-linux-arm64-dev.tar.gz"
+            "IssueTrace-$RELEASE_VERSION-source.tar.gz"
+          )
+          for archive in "${archives[@]}"; do
+            test -s "$archive"
+            digest=$(sha256sum "$archive" | cut -d ' ' -f 1)
+            test "$(cat "$archive.sha256")" = "$digest  $archive"
+          done
+          test "$(find . -mindepth 1 -maxdepth 1 | wc -l)" -eq 10
+      - name: Create draft prerelease
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "A release already exists for $GITHUB_REF_NAME" >&2
+            exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" release-assets/* \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --draft --prerelease \
+            --title "IssueTrace Desk $GITHUB_REF_NAME" --generate-notes

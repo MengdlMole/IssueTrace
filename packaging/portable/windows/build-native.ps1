@@ -111,8 +111,8 @@ if ($null -eq $cmake -or $null -eq $ninja -or $null -eq $git) {
 
 $buildDir = Join-Path $repoRoot "build\windows-x86_64-native-release"
 $stageName = "IssueTrace-$Version-windows-x86_64"
-$stageDir = Join-Path $repoRoot "build\portable\$stageName"
-$artifactDir = Join-Path $repoRoot "build\artifacts"
+$stageDir = Join-Path $repoRoot "build\desk\portable\$stageName"
+$artifactDir = Join-Path $repoRoot "build\desk\artifacts"
 $artifact = Join-Path $artifactDir "$stageName-dev.zip"
 $cachedXlsxwriter = Join-Path $repoRoot "build\core-debug\_deps\libxlsxwriter-src"
 $xlsxwriterSource = Join-Path $buildDir "_deps\libxlsxwriter-src"
@@ -137,7 +137,7 @@ if (Test-Path -LiteralPath (Join-Path $cachedXlsxwriter "License.txt")) {
 
 Invoke-Native $cmake @configureArguments
 Invoke-Native $cmake --build $buildDir --parallel
-Invoke-Native $cmake -E env "PATH=$mingwBin;$env:PATH" ctest --test-dir $buildDir `
+Invoke-Native $cmake -E env "PATH=$(Join-Path $QtRoot 'bin');$env:PATH" ctest --test-dir $buildDir `
     --output-on-failure
 
 if (Test-Path -LiteralPath $stageDir) {
@@ -176,6 +176,7 @@ Get-ChildItem $stageDir -File -Recurse | Where-Object {
 foreach ($requiredPayload in @(
     "IssueTrace.exe",
     "IssueTraceUpdater.exe",
+    "issuetrace-cli.exe",
     "Qt6Core.dll",
     "plugins\platforms\qwindows.dll",
     "qml\QtQuick\qmldir"
@@ -197,8 +198,14 @@ Copy-Item (Join-Path $repoRoot "README.md") $stageDir -Force
 Copy-Item (Join-Path $repoRoot "docs") $stageDir -Recurse -Force
 Copy-Item (Join-Path $PSScriptRoot "README.md") `
     (Join-Path $stageDir "PORTABLE_README.md") -Force
-Copy-Item (Join-Path $repoRoot "packaging\dependency-lock.windows-x86_64.json") `
-    $stageDir -Force
+$lockName = "dependency-lock.windows-x86_64.json"
+$lock = Get-Content -LiteralPath (Join-Path $repoRoot "packaging\$lockName") -Raw |
+    ConvertFrom-Json -AsHashtable
+$compilerVersion = (& $gpp -dumpfullversion -dumpversion).Trim()
+$toolchain = $lock.components | Where-Object { $_.name -eq "MinGW-w64 toolchain" }
+$toolchain.version = "GCC $compilerVersion"
+$toolchain.target = $compilerTarget
+$lock | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath (Join-Path $stageDir $lockName) -Encoding utf8NoBOM
 
 $licensesDir = Join-Path $stageDir "licenses"
 New-Item -ItemType Directory -Path $licensesDir -Force | Out-Null
@@ -246,7 +253,7 @@ Invoke-Native $cmake -E chdir (Split-Path $stageDir -Parent) $cmake -E tar cf `
 Invoke-Native $cmake "-DARTIFACT=$artifact" `
     -P (Join-Path $repoRoot "packaging\generate-archive-checksum.cmake")
 Invoke-Native (Join-Path $repoRoot "tests\portable_package_smoke_windows.ps1") `
-    -TestRoot (Join-Path $repoRoot "build\portable-smoke\windows-x86_64") `
+    -TestRoot (Join-Path $repoRoot "build\desk\portable-smoke\windows-x86_64") `
     -Archive $artifact -PackageName $stageName -Version $Version
 
 Write-Host "Windows portable package: $artifact"

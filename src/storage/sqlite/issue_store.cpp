@@ -5,18 +5,110 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <exception>
 #include <fstream>
 #include <iomanip>
 #include <random>
 #include <sstream>
 #include <stdexcept>
+#include <system_error>
 #include <thread>
 #include <utility>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
 
 namespace issuetrace {
 namespace {
 
 constexpr int kSchemaVersion = 10;
+constexpr auto restoreRollbackPrefix = ".restore-rollback-";
+
+std::string pathUtf8(const std::filesystem::path& path) {
+    const auto value = path.u8string();
+    return std::string(value.begin(), value.end());
+}
+
+class WorkspaceLease final {
+public:
+    WorkspaceLease(const std::filesystem::path& root, bool exclusive) {
+        const auto path = root / ".issuetrace-workspace.lock";
+#ifdef _WIN32
+        handle_ = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                              OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (handle_ == INVALID_HANDLE_VALUE) {
+            throw std::system_error(GetLastError(), std::system_category(),
+                                    "无法打开工作区锁");
+        }
+        OVERLAPPED lock{};
+        const DWORD flags = LOCKFILE_FAIL_IMMEDIATELY |
+                            (exclusive ? LOCKFILE_EXCLUSIVE_LOCK : 0);
+        if (LockFileEx(handle_, flags, 0, 1, 0, &lock)) return;
+        const auto error = GetLastError();
+        CloseHandle(handle_);
+        if (error != ERROR_LOCK_VIOLATION && error != ERROR_IO_PENDING) {
+            throw std::system_error(error, std::system_category(), "无法锁定工作区");
+        }
+#else
+        fd_ = open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        if (fd_ == -1) {
+            throw std::system_error(errno, std::generic_category(), "无法打开工作区锁");
+        }
+        int result;
+        do {
+            result = flock(fd_, (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB);
+        } while (result == -1 && errno == EINTR);
+        if (result == 0) return;
+        const auto error = errno;
+        close(fd_);
+        if (error != EWOULDBLOCK && error != EAGAIN) {
+            throw std::system_error(error, std::generic_category(), "无法锁定工作区");
+        }
+#endif
+        throw std::runtime_error(exclusive
+            ? "工作区仍在使用，请关闭其他 IssueTrace 窗口或等待 CLI 退出后重试"
+            : "工作区正在恢复，请稍后重试");
+    }
+    ~WorkspaceLease() {
+#ifdef _WIN32
+        OVERLAPPED lock{};
+        UnlockFileEx(handle_, 0, 1, 0, &lock);
+        CloseHandle(handle_);
+#else
+        close(fd_);
+#endif
+    }
+    WorkspaceLease(const WorkspaceLease&) = delete;
+    WorkspaceLease& operator=(const WorkspaceLease&) = delete;
+
+private:
+#ifdef _WIN32
+    HANDLE handle_{INVALID_HANDLE_VALUE};
+#else
+    int fd_{-1};
+#endif
+};
+
+void requireNoInterruptedRestore(const std::filesystem::path& root) {
+    const auto backups = root / "backups";
+    if (!std::filesystem::exists(backups)) return;
+    for (const auto& entry : std::filesystem::directory_iterator(backups)) {
+        if (pathUtf8(entry.path().filename()).starts_with(restoreRollbackPrefix)) {
+            throw std::runtime_error("工作区恢复未完成，恢复文件保存在 " +
+                                     pathUtf8(entry.path()));
+        }
+    }
+}
 
 class Statement final {
 public:
@@ -353,6 +445,68 @@ bool pathIsWithin(const std::filesystem::path& candidate,
     return true;
 }
 
+Attachment insertAttachment(sqlite3* db, const std::filesystem::path& root,
+    const std::string& issueId, const std::string& entryId, const AttachmentInput& input,
+    const std::int64_t now, std::vector<std::filesystem::path>& written) {
+    if (!safeStorageId(issueId) || input.name.empty() || input.bytes.empty()) {
+        throw std::invalid_argument("附件名称、内容或归属无效");
+    }
+    const auto id = createUuid();
+    const auto relative = std::filesystem::path("attachments") / issueId /
+        (id + safeExtension(input.name));
+    const auto destination = root / relative;
+    const auto temporary = root / "attachments" / ".tmp" / (id + ".tmp");
+    for (const auto& directory : {root / "attachments", destination.parent_path(),
+                                  temporary.parent_path()}) {
+        if (std::filesystem::is_symlink(directory)) {
+            throw std::runtime_error("附件目录不能使用符号链接");
+        }
+    }
+    std::filesystem::create_directories(destination.parent_path());
+    std::filesystem::create_directories(temporary.parent_path());
+    const auto canonicalRoot = std::filesystem::canonical(root);
+    for (const auto& directory : {destination.parent_path(), temporary.parent_path()}) {
+        if (!pathIsWithin(std::filesystem::canonical(directory), canonicalRoot)) {
+            throw std::runtime_error("附件目录超出工作区");
+        }
+    }
+    written.push_back(temporary);
+    {
+        std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+        output.write(reinterpret_cast<const char*>(input.bytes.data()),
+                     static_cast<std::streamsize>(input.bytes.size()));
+        output.close();
+        if (!output) throw std::runtime_error("附件写入失败");
+    }
+    written.push_back(destination);
+    std::filesystem::rename(temporary, destination);
+    Attachment attachment{id, entryId, relative.generic_string(), input.name,
+                          input.mimeType, static_cast<std::int64_t>(input.bytes.size()),
+                          input.sha256, now};
+    Statement insert(db,
+        "INSERT INTO attachments(id,timeline_entry_id,relative_path,original_name,"
+        "mime_type,byte_size,sha256,created_at) VALUES(?,?,?,?,?,?,?,?)");
+    bindText(insert.get(), 1, attachment.id);
+    bindText(insert.get(), 2, attachment.timelineEntryId);
+    bindText(insert.get(), 3, attachment.relativePath);
+    bindText(insert.get(), 4, attachment.originalName);
+    bindText(insert.get(), 5, attachment.mimeType);
+    sqlite3_bind_int64(insert.get(), 6, attachment.byteSize);
+    bindText(insert.get(), 7, attachment.sha256);
+    sqlite3_bind_int64(insert.get(), 8, now);
+    if (sqlite3_step(insert.get()) != SQLITE_DONE) {
+        throw std::runtime_error(sqlite3_errmsg(db));
+    }
+    return attachment;
+}
+
+void removeUncommittedFiles(const std::vector<std::filesystem::path>& written) noexcept {
+    for (const auto& path : written) {
+        std::error_code ignored;
+        std::filesystem::remove(path, ignored);
+    }
+}
+
 WorkspaceVerification verifyWorkspaceFiles(const std::filesystem::path& root) {
     WorkspaceVerification result;
     const auto databasePath = root / "issuetrace.db";
@@ -500,8 +654,12 @@ void backupDatabase(sqlite3* source, const std::filesystem::path& destination) {
 
 class IssueStore::Impl final {
 public:
-    explicit Impl(std::filesystem::path root) : root_(std::move(root)) {
+    explicit Impl(std::filesystem::path root, bool alreadyLocked = false)
+        : root_(std::move(root)) {
         if (root_.empty()) throw std::invalid_argument("Workspace path is empty");
+        std::filesystem::create_directories(root_);
+        if (!alreadyLocked) lease_.emplace(root_, false);
+        requireNoInterruptedRestore(root_);
         std::filesystem::create_directories(root_ / "attachments");
         std::filesystem::create_directories(root_ / "backups");
         std::filesystem::create_directories(root_ / "exports");
@@ -523,6 +681,7 @@ public:
         }
         std::optional<std::filesystem::path> preMigrationBackup;
         try {
+            sqlite3_busy_timeout(db_, 3000);
             execute(db_, "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; "
                          "PRAGMA synchronous=NORMAL; PRAGMA secure_delete=ON;");
             const auto existingVersion = existingSchemaVersion(db_);
@@ -709,10 +868,12 @@ public:
 
     std::filesystem::path root_;
     sqlite3* db_{};
+    std::optional<WorkspaceLease> lease_;
 };
 
 IssueStore::IssueStore(const std::filesystem::path& workspaceRoot)
     : impl_(std::make_unique<Impl>(workspaceRoot)) {}
+IssueStore::IssueStore(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 IssueStore::~IssueStore() = default;
 IssueStore::IssueStore(IssueStore&&) noexcept = default;
 IssueStore& IssueStore::operator=(IssueStore&&) noexcept = default;
@@ -1536,9 +1697,18 @@ void IssueStore::permanentlyDeleteIssue(const std::string& id) {
     }
 }
 
+std::int64_t IssueStore::dataVersion() const {
+    Statement version(impl_->db_, "PRAGMA data_version");
+    if (sqlite3_step(version.get()) != SQLITE_ROW) {
+        throw std::runtime_error(sqlite3_errmsg(impl_->db_));
+    }
+    return sqlite3_column_int64(version.get(), 0);
+}
+
 TimelineEntry IssueStore::createTimelineEntry(const std::string& issueId,
                                               std::string type,
-                                              std::string contentMarkdown) {
+                                              std::string contentMarkdown,
+                                              const std::span<const AttachmentInput> attachments) {
     if (contentMarkdown.find_first_not_of(" \t\r\n") == std::string::npos) {
         throw std::invalid_argument("记录内容不能为空");
     }
@@ -1546,6 +1716,7 @@ TimelineEntry IssueStore::createTimelineEntry(const std::string& issueId,
     const auto now = nowMilliseconds();
     TimelineEntry entry{createUuid(), issueId, std::move(type),
                         std::move(contentMarkdown), now, now, now, std::nullopt};
+    std::vector<std::filesystem::path> written;
     execute(impl_->db_, "BEGIN IMMEDIATE");
     try {
         Statement insert(impl_->db_,
@@ -1569,9 +1740,14 @@ TimelineEntry IssueStore::createTimelineEntry(const std::string& issueId,
             sqlite3_changes(impl_->db_) != 1) {
             throw std::runtime_error("Issue does not exist");
         }
+        for (const auto& attachment : attachments) {
+            static_cast<void>(insertAttachment(
+                impl_->db_, impl_->root_, issueId, entry.id, attachment, now, written));
+        }
         refreshSearchDocument(impl_->db_, issueId);
         execute(impl_->db_, "COMMIT");
     } catch (...) {
+        removeUncommittedFiles(written);
         execute(impl_->db_, "ROLLBACK");
         throw;
     }
@@ -1814,60 +1990,22 @@ Attachment IssueStore::addAttachment(
     const std::string& timelineEntryId, const std::string& originalName,
     const std::string& mimeType, const std::string& sha256,
     const std::span<const unsigned char> content) {
-    if (content.empty()) throw std::invalid_argument("附件内容不能为空");
-    if (originalName.empty()) throw std::invalid_argument("附件名称不能为空");
-
-    Statement owner(impl_->db_,
-        "SELECT issue_id FROM timeline_entries WHERE id=? AND deleted_at IS NULL");
-    bindText(owner.get(), 1, timelineEntryId);
-    if (sqlite3_step(owner.get()) != SQLITE_ROW) {
-        throw std::runtime_error("Timeline entry does not exist");
-    }
-    const auto issueId = columnText(owner.get(), 0);
-    const auto id = createUuid();
-    const auto extension = safeExtension(originalName);
-    const auto relative = std::filesystem::path("attachments") / issueId /
-                          (id + extension);
-    const auto finalPath = impl_->root_ / relative;
-    const auto temporaryDirectory = impl_->root_ / "attachments" / ".tmp";
-    const auto temporaryPath = temporaryDirectory / (id + ".tmp");
-    std::filesystem::create_directories(finalPath.parent_path());
-    std::filesystem::create_directories(temporaryDirectory);
-    {
-        std::ofstream output(temporaryPath, std::ios::binary | std::ios::trunc);
-        if (!output) throw std::runtime_error("无法创建附件临时文件");
-        output.write(reinterpret_cast<const char*>(content.data()),
-                     static_cast<std::streamsize>(content.size()));
-        if (!output) {
-            output.close();
-            std::filesystem::remove(temporaryPath);
-            throw std::runtime_error("附件写入失败");
-        }
-    }
-
     const auto now = nowMilliseconds();
-    Attachment attachment{id, timelineEntryId, relative.generic_string(),
-                          originalName, mimeType, static_cast<std::int64_t>(content.size()),
-                          sha256, now};
-    bool moved = false;
+    std::vector<std::filesystem::path> written;
     execute(impl_->db_, "BEGIN IMMEDIATE");
     try {
-        Statement insert(impl_->db_,
-            "INSERT INTO attachments(id,timeline_entry_id,relative_path,original_name,"
-            "mime_type,byte_size,sha256,created_at) VALUES(?,?,?,?,?,?,?,?)");
-        bindText(insert.get(), 1, attachment.id);
-        bindText(insert.get(), 2, attachment.timelineEntryId);
-        bindText(insert.get(), 3, attachment.relativePath);
-        bindText(insert.get(), 4, attachment.originalName);
-        bindText(insert.get(), 5, attachment.mimeType);
-        sqlite3_bind_int64(insert.get(), 6, attachment.byteSize);
-        bindText(insert.get(), 7, attachment.sha256);
-        sqlite3_bind_int64(insert.get(), 8, attachment.createdAt);
-        if (sqlite3_step(insert.get()) != SQLITE_DONE) {
-            throw std::runtime_error(sqlite3_errmsg(impl_->db_));
+        std::string issueId;
+        {
+            Statement owner(impl_->db_,
+                "SELECT issue_id FROM timeline_entries WHERE id=? AND deleted_at IS NULL");
+            bindText(owner.get(), 1, timelineEntryId);
+            if (sqlite3_step(owner.get()) != SQLITE_ROW) {
+                throw std::runtime_error("Timeline entry does not exist");
+            }
+            issueId = columnText(owner.get(), 0);
         }
-        std::filesystem::rename(temporaryPath, finalPath);
-        moved = true;
+        auto attachment = insertAttachment(impl_->db_, impl_->root_, issueId, timelineEntryId,
+            {originalName, mimeType, sha256, content}, now, written);
         Statement touch(impl_->db_,
             "UPDATE issues SET updated_at=? WHERE deleted_at IS NULL AND id=?");
         sqlite3_bind_int64(touch.get(), 1, now);
@@ -1878,13 +2016,12 @@ Attachment IssueStore::addAttachment(
         }
         refreshSearchDocument(impl_->db_, issueId);
         execute(impl_->db_, "COMMIT");
+        return attachment;
     } catch (...) {
+        removeUncommittedFiles(written);
         execute(impl_->db_, "ROLLBACK");
-        std::error_code ignored;
-        std::filesystem::remove(moved ? finalPath : temporaryPath, ignored);
         throw;
     }
-    return attachment;
 }
 
 std::vector<Attachment> IssueStore::listAttachments(
@@ -2219,21 +2356,40 @@ WorkspaceVerification IssueStore::verifyBackup(
     return result;
 }
 
-void IssueStore::restoreBackup(const std::filesystem::path& backupRoot,
-                               const std::filesystem::path& workspaceRoot) {
+std::optional<std::filesystem::path> IssueStore::restoreBackup(
+    const std::filesystem::path& backupRoot, const std::filesystem::path& workspaceRoot,
+    bool preserveCurrent) {
     if (backupRoot.empty() || workspaceRoot.empty()) {
         throw std::invalid_argument("备份或工作区位置不能为空");
     }
+    std::filesystem::create_directories(workspaceRoot);
+    const WorkspaceLease lease(workspaceRoot, true);
+    requireNoInterruptedRestore(workspaceRoot);
     const auto verification = verifyBackup(backupRoot);
     if (!verification.ok) {
         throw std::runtime_error("备份不可恢复：" + verification.errors.front());
     }
-    std::filesystem::create_directories(workspaceRoot / "backups");
+    std::optional<std::filesystem::path> safetyBackup;
+    if (preserveCurrent && std::filesystem::is_regular_file(workspaceRoot / "issuetrace.db")) {
+        IssueStore current(std::make_unique<Impl>(workspaceRoot, true));
+        safetyBackup = current.createBackup(workspaceRoot / "backups");
+    }
+    std::filesystem::create_directories(workspaceRoot / "exports");
     const auto suffix = createUuid();
     const auto staging = workspaceRoot / (".issuetrace-restore-" + suffix);
     const auto rollback = workspaceRoot / "backups" /
-                          (".restore-rollback-" + suffix);
-    bool switchStarted = false;
+                          (restoreRollbackPrefix + suffix);
+    const auto retired = workspaceRoot / "backups" / (".restore-cleanup-" + suffix);
+    struct RestoreFile {
+        std::filesystem::path name;
+        bool hasReplacement;
+        bool moved{};
+        bool installed{};
+    };
+    std::array<RestoreFile, 5> files{{
+        {"issuetrace.db", true}, {"issuetrace.db-wal", false},
+        {"issuetrace.db-shm", false}, {"workspace.json", true}, {"attachments", true},
+    }};
     try {
         std::filesystem::create_directories(staging);
         std::filesystem::copy_file(backupRoot / "issuetrace.db",
@@ -2247,51 +2403,40 @@ void IssueStore::restoreBackup(const std::filesystem::path& backupRoot,
         }
 
         std::filesystem::create_directories(rollback);
-        switchStarted = true;
-        const auto moveExisting = [&](const std::filesystem::path& relative) {
-            const auto source = workspaceRoot / relative;
-            if (!std::filesystem::exists(source)) return;
-            const auto destination = rollback / relative;
-            std::filesystem::create_directories(destination.parent_path());
-            std::filesystem::rename(source, destination);
-        };
-        moveExisting("issuetrace.db");
-        moveExisting("issuetrace.db-wal");
-        moveExisting("issuetrace.db-shm");
-        moveExisting("workspace.json");
-        moveExisting("attachments");
-
-        std::filesystem::rename(staging / "issuetrace.db", workspaceRoot / "issuetrace.db");
-        std::filesystem::rename(staging / "workspace.json", workspaceRoot / "workspace.json");
-        std::filesystem::rename(staging / "attachments", workspaceRoot / "attachments");
-        std::filesystem::remove_all(staging);
-        std::filesystem::remove_all(rollback);
-        std::filesystem::create_directories(workspaceRoot / "exports");
-    } catch (...) {
-        std::error_code ignored;
-        if (switchStarted) {
-            std::filesystem::remove(workspaceRoot / "issuetrace.db", ignored);
-            std::filesystem::remove(workspaceRoot / "issuetrace.db-wal", ignored);
-            std::filesystem::remove(workspaceRoot / "issuetrace.db-shm", ignored);
-            std::filesystem::remove(workspaceRoot / "workspace.json", ignored);
-            std::filesystem::remove_all(workspaceRoot / "attachments", ignored);
-            const auto restoreExisting = [&](const std::filesystem::path& relative) {
-                const auto source = rollback / relative;
-                if (!std::filesystem::exists(source)) return;
-                const auto destination = workspaceRoot / relative;
-                std::filesystem::create_directories(destination.parent_path());
-                std::filesystem::rename(source, destination, ignored);
-            };
-            restoreExisting("issuetrace.db");
-            restoreExisting("issuetrace.db-wal");
-            restoreExisting("issuetrace.db-shm");
-            restoreExisting("workspace.json");
-            restoreExisting("attachments");
+        for (auto& file : files) {
+            const auto source = workspaceRoot / file.name;
+            if (!std::filesystem::exists(std::filesystem::symlink_status(source))) continue;
+            std::filesystem::rename(source, rollback / file.name);
+            file.moved = true;
         }
+        for (auto& file : files) {
+            if (!file.hasReplacement) continue;
+            std::filesystem::rename(staging / file.name, workspaceRoot / file.name);
+            file.installed = true;
+        }
+        std::filesystem::rename(rollback, retired);
+    } catch (...) {
+        bool rollbackFailed = false;
+        for (auto it = files.rbegin(); it != files.rend(); ++it) {
+            const auto live = workspaceRoot / it->name;
+            std::error_code error;
+            if (it->installed) std::filesystem::rename(live, staging / it->name, error);
+            if (!error && it->moved) std::filesystem::rename(rollback / it->name, live, error);
+            rollbackFailed |= static_cast<bool>(error);
+        }
+        if (rollbackFailed) {
+            std::throw_with_nested(std::runtime_error(
+                "自动回滚未完成，恢复文件保存在 " + pathUtf8(rollback)));
+        }
+        std::error_code ignored;
         std::filesystem::remove_all(staging, ignored);
         std::filesystem::remove_all(rollback, ignored);
         throw;
     }
+    std::error_code ignored;
+    std::filesystem::remove_all(staging, ignored);
+    std::filesystem::remove_all(retired, ignored);
+    return safetyBackup;
 }
 
 }  // namespace issuetrace

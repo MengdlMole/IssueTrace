@@ -10,10 +10,17 @@ ListView {
     required property var controller
     required property var typeOptions
     property var collapsedEntries: ({})
+    property var entryDrafts: ({})
     property string pendingAttachmentId: ""
     property string pendingAttachmentName: ""
     property string textAttachmentEntryId: ""
     signal deleteRequested(string entryId, string preview)
+    signal savedDraftCleared(string entryId)
+
+    Connections {
+        target: root.controller
+        function onWorkspacePathChanged() { root.entryDrafts = ({}) }
+    }
 
     function typeLabel(value) {
         for (let i = 0; i < typeOptions.length; ++i)
@@ -52,7 +59,30 @@ ListView {
         id: timelineFrame
         objectName: "timelineFrame"
         required property var modelData
+        readonly property string recordId: modelData.id
         property bool editing: false
+        property bool editorReady: false
+        property bool pooled: false
+        Component.onCompleted: {
+            editorReady = true
+            loadDraft()
+        }
+        onRecordIdChanged: loadDraft()
+        ListView.onPooled: {
+            pooled = true
+            editing = false
+        }
+        ListView.onReused: {
+            pooled = false
+            loadDraft()
+        }
+        Connections {
+            target: root
+            function onEntryDraftsChanged() { timelineFrame.loadDraft() }
+            function onSavedDraftCleared(entryId) {
+                if (timelineFrame.recordId === entryId) timelineFrame.loadDraft()
+            }
+        }
         readonly property bool collapsed: root.isCollapsed(modelData.id)
         readonly property bool longRecord: modelData.content.length > 420 ||
                                                    modelData.content.split("\n").length > 7
@@ -73,17 +103,41 @@ ListView {
 
         function toggleEditing() {
             if (editing) {
+                delete root.entryDrafts[recordId]
                 editing = false
             } else {
-                editContent.text = modelData.content
-                editOccurredAt.text = modelData.occurredAt
-                editing = true
+                root.entryDrafts[recordId] = {
+                    content: modelData.content, occurredAt: modelData.occurredAt,
+                    type: modelData.type
+                }
+                loadDraft()
             }
         }
+        function loadDraft() {
+            if (!editorReady || pooled) return
+            editing = false
+            const draft = root.entryDrafts[recordId]
+            if (!draft) return
+            editContent.text = draft.content
+            editOccurredAt.text = draft.occurredAt
+            editType.currentIndex = editType.indexOfValue(draft.type)
+            editing = true
+        }
+        function updateDraft(field, value) {
+            if (!editing) return
+            const draft = root.entryDrafts[recordId]
+            if (draft) draft[field] = value
+        }
         function saveEditing() {
-            if (editing && root.controller.saveTimelineEntry(
-                    modelData.id, modelData.type, editContent.text,
-                    editOccurredAt.text)) editing = false
+            const id = recordId
+            const draft = root.entryDrafts[id]
+            if (!editing || !draft) return
+            if (root.controller.saveTimelineEntry(id, draft.type, draft.content,
+                                                  draft.occurredAt)) {
+                delete root.entryDrafts[id]
+                // The controller can replace the delegate during the save.
+                Qt.callLater(root.savedDraftCleared, id)
+            }
         }
 
         Menu {
@@ -122,10 +176,12 @@ ListView {
                 Layout.preferredHeight: childrenRect.height
                 spacing: 6
                 QuietButton {
+                    objectName: "timelineEditButton"
                     text: timelineFrame.editing ? "取消编辑" : "编辑"
                     onClicked: timelineFrame.toggleEditing()
                 }
                 QuietButton {
+                    objectName: "timelineSaveButton"
                     visible: timelineFrame.editing
                     text: "保存"
                     highlighted: true
@@ -167,24 +223,39 @@ ListView {
             }
             TextArea {
                 id: editContent
+                objectName: "timelineContentEditor"
                 visible: timelineFrame.editing
                 Layout.fillWidth: true
-                text: timelineFrame.modelData.content
                 wrapMode: TextEdit.Wrap
                 implicitHeight: Math.max(80, contentHeight + 20)
+                onTextChanged: timelineFrame.updateDraft("content", text)
             }
             ColumnLayout {
                 visible: timelineFrame.editing
                 Layout.fillWidth: true
                 spacing: 4
+                Label { text: "记录类型"; font.bold: true }
+                ComboBox {
+                    id: editType
+                    objectName: "timelineTypeEditor"
+                    Accessible.name: "记录类型"
+                    Layout.preferredWidth: 140
+                    model: root.typeOptions
+                    textRole: "label"
+                    valueRole: "value"
+                    onCurrentValueChanged: {
+                        if (currentIndex >= 0)
+                            timelineFrame.updateDraft("type", currentValue)
+                    }
+                }
                 Label { text: "记录时间（本机时区）"; font.bold: true }
                 TextField {
                     id: editOccurredAt
                     objectName: "timelineOccurredAtEditor"
                     Layout.fillWidth: true
-                    text: timelineFrame.modelData.occurredAt
                     placeholderText: "yyyy-MM-dd HH:mm:ss"
                     selectByMouse: true
+                    onTextChanged: timelineFrame.updateDraft("occurredAt", text)
                 }
             }
             RowLayout {
@@ -234,9 +305,10 @@ ListView {
                                     attachmentRow.modelData.name)
                             }
                             MenuItem {
+                                objectName: "copyTimelineAttachmentPath"
                                 text: "复制绝对路径"
                                 onTriggered: root.controller.copyAttachmentAbsolutePath(
-                                    attachmentRow.modelData.url)
+                                    attachmentRow.modelData.id)
                             }
                             MenuSeparator {}
                             MenuItem {

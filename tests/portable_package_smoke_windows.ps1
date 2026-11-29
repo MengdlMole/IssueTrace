@@ -48,6 +48,7 @@ try {
     $oldExitAfterHealth = $env:ISSUETRACE_EXIT_AFTER_HEALTH
     $oldWorkspace = $env:ISSUETRACE_WORKSPACE
     $oldQpaPlatform = $env:QT_QPA_PLATFORM
+    $oldTestCli = $env:ISSUETRACE_TEST_CLI
     try {
         $env:ISSUETRACE_EXIT_AFTER_HEALTH = "1"
         $env:ISSUETRACE_WORKSPACE = Join-Path $TestRoot "workspace"
@@ -68,6 +69,11 @@ try {
             throw "Portable package did not retain the previous version."
         }
 
+        $cliVersion = & (Join-Path $installRoot "issuetrace-cli.exe") --version
+        if ($LASTEXITCODE -ne 0 -or $cliVersion -ne "issuetrace-cli $Version") {
+            throw "Packaged CLI could not start with the expected version."
+        }
+
         $env:ISSUETRACE_WORKSPACE = Join-Path $TestRoot "scroll-workspace"
         Invoke-Checked (Join-Path $installRoot "IssueTrace.exe") --verify-scroll-layout
         $env:ISSUETRACE_WORKSPACE = Join-Path $TestRoot "status-workspace"
@@ -78,10 +84,14 @@ try {
         Invoke-Checked (Join-Path $installRoot "IssueTrace.exe") --verify-explicit-metadata-save
         $env:ISSUETRACE_WORKSPACE = Join-Path $TestRoot "lifecycle-calendar-workspace"
         Invoke-Checked (Join-Path $installRoot "IssueTrace.exe") --verify-lifecycle-calendar
+        $env:ISSUETRACE_WORKSPACE = Join-Path $TestRoot "material-import-workspace"
+        $env:ISSUETRACE_TEST_CLI = Join-Path $installRoot "issuetrace-cli.exe"
+        Invoke-Checked (Join-Path $installRoot "IssueTrace.exe") --verify-material-import
     } finally {
         $env:ISSUETRACE_EXIT_AFTER_HEALTH = $oldExitAfterHealth
         $env:ISSUETRACE_WORKSPACE = $oldWorkspace
         $env:QT_QPA_PLATFORM = $oldQpaPlatform
+        $env:ISSUETRACE_TEST_CLI = $oldTestCli
     }
 } finally {
     if (Test-Path -LiteralPath $TestRoot) {

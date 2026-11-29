@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(IssueTrace VERSION 2.1.0 LANGUAGES C CXX)
+project(IssueTrace VERSION 2.1.1 LANGUAGES C CXX)
 
 # Placeholder identity for development archives. A stable release must override
 # this with an identifier controlled by the publisher.
@@ -158,6 +158,20 @@ if(ISSUETRACE_BUILD_DESKTOP)
     qt_policy(SET QTP0001 NEW)
     qt_policy(SET QTP0004 NEW)
 
+    add_library(issuetrace_local src/app/local_materials.cpp)
+    target_include_directories(issuetrace_local PUBLIC src/app)
+    target_link_libraries(issuetrace_local PUBLIC issuetrace_core Qt6::Core)
+    add_executable(issuetrace-cli src/cli/main.cpp)
+    target_link_libraries(issuetrace-cli PRIVATE issuetrace_local)
+    target_compile_definitions(issuetrace-cli PRIVATE ISSUETRACE_APP_VERSION="${PROJECT_VERSION}")
+    if(APPLE)
+        set_target_properties(issuetrace-cli PROPERTIES
+            INSTALL_RPATH "@executable_path/../IssueTrace.app/Contents/Frameworks")
+    elseif(UNIX)
+        set_target_properties(issuetrace-cli PROPERTIES
+            INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}")
+    endif()
+
     qt_add_executable(IssueTrace
         src/app/app_controller.cpp
         src/app/app_controller.hpp
@@ -217,6 +231,8 @@ if(ISSUETRACE_BUILD_DESKTOP)
             qml/IssueEditorList.qml
             qml/TimelineComposer.qml
             qml/TimelineList.qml
+            qml/MaterialImportDialog.qml
+            qml/MaterialArchiveDialog.qml
             qml/TrashDialog.qml
     )
     qt_add_resources(IssueTrace issuetrace_resources
@@ -228,7 +244,7 @@ if(ISSUETRACE_BUILD_DESKTOP)
             resources/templates/summaries/default-summary.md
     )
     target_link_libraries(IssueTrace PRIVATE
-        issuetrace_core
+        issuetrace_local
         Qt6::Core
         Qt6::Gui
         Qt6::Qml
@@ -265,6 +281,17 @@ if(ISSUETRACE_BUILD_DESKTOP)
     add_test(NAME issuetrace_issue_export_service_tests
         COMMAND issuetrace_issue_export_service_tests)
     if(NOT CMAKE_CROSSCOMPILING)
+        add_test(NAME issuetrace_local_cli_integration
+            COMMAND "${CMAKE_COMMAND}"
+                -DCLI=$<TARGET_FILE:issuetrace-cli>
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/local_cli_integration.cmake")
+        add_test(NAME issuetrace_material_import_smoke
+            COMMAND "${CMAKE_COMMAND}" -E env
+                QT_QPA_PLATFORM=offscreen
+                ISSUETRACE_WORKSPACE=${CMAKE_CURRENT_BINARY_DIR}/material-import-workspace
+                ISSUETRACE_TEST_CLI=$<TARGET_FILE:issuetrace-cli>
+                $<TARGET_FILE:IssueTrace> --verify-material-import)
+        set_tests_properties(issuetrace_material_import_smoke PROPERTIES TIMEOUT 15)
         add_test(NAME issuetrace_ui_scroll_smoke
             COMMAND "${CMAKE_COMMAND}" -E env
                 QT_QPA_PLATFORM=offscreen
@@ -293,6 +320,13 @@ if(ISSUETRACE_BUILD_DESKTOP)
                 $<TARGET_FILE:IssueTrace> --verify-description-image
         )
         set_tests_properties(issuetrace_description_image_smoke PROPERTIES TIMEOUT 15)
+        add_test(NAME issuetrace_timeline_edit_smoke
+            COMMAND "${CMAKE_COMMAND}" -E env
+                QT_QPA_PLATFORM=offscreen
+                ISSUETRACE_WORKSPACE=${CMAKE_CURRENT_BINARY_DIR}/timeline-edit-workspace
+                $<TARGET_FILE:IssueTrace> --verify-timeline-edit
+        )
+        set_tests_properties(issuetrace_timeline_edit_smoke PROPERTIES TIMEOUT 15)
         add_test(NAME issuetrace_tracked_duration_edit_smoke
             COMMAND "${CMAKE_COMMAND}" -E env
                 QT_QPA_PLATFORM=offscreen
@@ -331,7 +365,7 @@ if(ISSUETRACE_BUILD_DESKTOP)
         BUNDLE DESTINATION .
         RUNTIME DESTINATION "${issuetrace_runtime_destination}"
     )
-    install(TARGETS IssueTraceUpdater
+    install(TARGETS IssueTraceUpdater issuetrace-cli
         RUNTIME DESTINATION "${issuetrace_runtime_destination}"
     )
     install(FILES LICENSE THIRD_PARTY_NOTICES.md DESTINATION .)
@@ -346,5 +380,10 @@ if(ISSUETRACE_BUILD_DESKTOP)
             NO_UNSUPPORTED_PLATFORM_ERROR
         )
         install(SCRIPT "${issuetrace_deploy_script}")
+        if(APPLE)
+            configure_file(packaging/fix-macos-cli.cmake.in
+                "${CMAKE_CURRENT_BINARY_DIR}/fix-macos-cli.cmake" @ONLY)
+            install(SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/fix-macos-cli.cmake")
+        endif()
     endif()
 endif()

@@ -65,6 +65,13 @@ struct Attachment {
     std::int64_t createdAt{};
 };
 
+struct AttachmentInput {
+    std::string name;
+    std::string mimeType;
+    std::string sha256;
+    std::span<const unsigned char> bytes;
+};
+
 struct IssueQuery {
     std::string text;
     std::string status;
@@ -109,6 +116,7 @@ public:
     IssueStore& operator=(const IssueStore&) = delete;
 
     [[nodiscard]] const std::filesystem::path& workspaceRoot() const;
+    [[nodiscard]] std::int64_t dataVersion() const;
     [[nodiscard]] StoredIssue createIssue(std::string title,
                                           std::string reporter = {});
     [[nodiscard]] std::vector<StoredIssue> listIssues() const;
@@ -146,7 +154,8 @@ public:
     void restoreIssue(const std::string& id);
     void permanentlyDeleteIssue(const std::string& id);
     [[nodiscard]] TimelineEntry createTimelineEntry(
-        const std::string& issueId, std::string type, std::string contentMarkdown);
+        const std::string& issueId, std::string type, std::string contentMarkdown,
+        std::span<const AttachmentInput> attachments = {});
     [[nodiscard]] std::vector<TimelineEntry> listTimelineEntries(
         const std::string& issueId) const;
     [[nodiscard]] std::vector<TimelineEntry> listDeletedTimelineEntries() const;
@@ -183,11 +192,14 @@ public:
 
     [[nodiscard]] static WorkspaceVerification verifyBackup(
         const std::filesystem::path& backupRoot);
-    static void restoreBackup(const std::filesystem::path& backupRoot,
-                              const std::filesystem::path& workspaceRoot);
+    static std::optional<std::filesystem::path> restoreBackup(
+        const std::filesystem::path& backupRoot,
+        const std::filesystem::path& workspaceRoot,
+        bool preserveCurrent = false);
 
 private:
     class Impl;
+    explicit IssueStore(std::unique_ptr<Impl> impl);
     std::unique_ptr<Impl> impl_;
 };
 

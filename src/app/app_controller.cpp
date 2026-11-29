@@ -1,6 +1,7 @@
 #include "app_controller.hpp"
 #include "form_template.hpp"
 #include "issue_export_service.hpp"
+#include "local_materials.hpp"
 
 #include <QDateTime>
 #include <QBuffer>
@@ -23,6 +24,7 @@
 #include <QSettings>
 #include <QStandardPaths>
 #include <QTimeZone>
+#include <QThread>
 #include <QTimer>
 #include <QUuid>
 
@@ -109,14 +111,21 @@ std::string normalizedGroup(const QString& value) {
 }
 
 bool localPathIsWithin(QString candidate, QString parent) {
-    candidate = QDir::cleanPath(QFileInfo(candidate).absoluteFilePath());
-    parent = QDir::cleanPath(QFileInfo(parent).absoluteFilePath());
+    // QDir::cleanPath() always uses '/' separators, including on Windows.
+    // Appending QDir::separator() here therefore produced a mixed `C:/...\\...`
+    // prefix and rejected every valid child path on Windows.
+    candidate = QDir::fromNativeSeparators(
+        QDir::cleanPath(QFileInfo(candidate).absoluteFilePath()));
+    parent = QDir::fromNativeSeparators(
+        QDir::cleanPath(QFileInfo(parent).absoluteFilePath()));
 #ifdef _WIN32
-    candidate = candidate.toLower();
-    parent = parent.toLower();
+    constexpr auto caseSensitivity = Qt::CaseInsensitive;
+#else
+    constexpr auto caseSensitivity = Qt::CaseSensitive;
 #endif
-    return candidate == parent || candidate.startsWith(
-        parent + QDir::separator());
+    if (candidate.compare(parent, caseSensitivity) == 0) return true;
+    if (!parent.endsWith('/')) parent += '/';
+    return candidate.startsWith(parent, caseSensitivity);
 }
 
 qint64 parseLocalTimestamp(const QString& value, const char* fieldName) {
@@ -529,106 +538,121 @@ bool AppController::addTimelineEntry(const QString& type, const QString& content
     }
 }
 
-bool AppController::addTimelineEntryWithClipboardImage(const QString& type,
-                                                       const QString& content) {
-    std::string entryId;
+QVariantMap AppController::materialFile(const QUrl& url) const {
+    const QFileInfo info(url.toLocalFile());
+    return {{QStringLiteral("name"), info.fileName()},
+            {QStringLiteral("bytes"), url.isLocalFile() && info.isFile() ? info.size() : -1}};
+}
+
+bool AppController::captureMaterialScreenshot() {
+    const auto image = QGuiApplication::clipboard()->image();
+    QByteArray bytes;
+    QBuffer output(&bytes);
+    if (image.isNull() || !output.open(QIODevice::WriteOnly) || !image.save(&output, "PNG") ||
+        bytes.size() > local_materials::batchLimitBytes) return false;
+    materialScreenshot_ = std::move(bytes);
+    return true;
+}
+
+void AppController::clearMaterialScreenshot() { materialScreenshot_.clear(); }
+
+AppController::~AppController() {
+    if (materialJob_) materialJob_->wait();
+}
+
+void AppController::startMaterialJob(
+    bool importing, std::function<QString(issuetrace::IssueStore&)> operation) {
+    if (materialJob_) throw std::runtime_error("另一项材料操作正在进行");
+    struct Result {
+        QString message;
+        QString error;
+    };
+    const auto result = std::make_shared<Result>();
+    const auto workspace = store_->workspaceRoot();
+    auto* thread = QThread::create([workspace, result, operation = std::move(operation)] {
+        try {
+            issuetrace::IssueStore store(workspace);
+            result->message = operation(store);
+        } catch (const std::exception& error) {
+            result->error = QString::fromUtf8(error.what());
+        }
+    });
+    thread->setParent(this);
+    materialJob_ = thread;
+    connect(thread, &QThread::finished, this, [this, thread, result, importing] {
+        thread->wait();
+        materialJob_ = nullptr;
+        thread->deleteLater();
+        if (result->error.isEmpty()) {
+            if (importing) refreshExternalChanges();
+            setStatus(result->message);
+        }
+        emit materialJobActiveChanged();
+        emit materialJobFinished(importing, result->error);
+    });
+    emit materialJobActiveChanged();
+    thread->start();
+}
+
+QString AppController::importMaterials(const QString& issueId, const QString& type,
+                                       const QString& content, const QVariantList& files,
+                                       const bool includeScreenshot) {
     try {
-        if (!store_ || selectedIssue_.isEmpty()) {
-            throw std::runtime_error("请先选择一个事件");
+        if (!store_ || issueId.isEmpty() || issueId != selectedIssue_.value(QStringLiteral("id")).toString()) {
+            throw std::runtime_error("事件已切换，请重新打开导入窗口");
         }
-        const auto image = QGuiApplication::clipboard()->image();
-        if (image.isNull()) throw std::runtime_error("剪贴板中没有图片");
-        QByteArray bytes;
-        QBuffer buffer(&bytes);
-        if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer, "PNG")) {
-            throw std::runtime_error("无法编码剪贴板图片");
+        QStringList paths;
+        for (const auto& value : files) {
+            const auto url = value.toUrl();
+            if (!url.isLocalFile()) throw std::runtime_error("请选择本地附件");
+            paths.push_back(url.toLocalFile());
         }
-        const auto body = content.trimmed().isEmpty() ? QStringLiteral("截图记录")
-                                                       : content.trimmed();
-        const auto entry = store_->createTimelineEntry(
-            toUtf8(selectedIssue_, "id"), type.toUtf8().toStdString(),
-            body.toUtf8().toStdString());
-        entryId = entry.id;
-        const auto hash = QCryptographicHash::hash(bytes, QCryptographicHash::Sha256)
-                              .toHex().toStdString();
-        const auto now = QDateTime::currentDateTime().toString(
-            QStringLiteral("yyyyMMdd-HHmmss"));
-        static_cast<void>(store_->addAttachment(
-            entry.id, QStringLiteral("截图-%1.png").arg(now).toUtf8().toStdString(),
-            "image/png", hash,
-            {reinterpret_cast<const unsigned char*>(bytes.constData()),
-             static_cast<std::size_t>(bytes.size())}));
-        refreshTimeline();
-        refreshIssues();
-        refreshSelectedIssue();
-        setStatus(QStringLiteral("截图记录已添加"));
-        return true;
+        if (includeScreenshot && materialScreenshot_.isEmpty()) {
+            throw std::runtime_error("截图已失效，请重新粘贴");
+        }
+        startMaterialJob(true, [issueId, type, content, paths,
+                                screenshot = includeScreenshot ? materialScreenshot_ : QByteArray{}](
+                                   issuetrace::IssueStore& store) {
+            static_cast<void>(local_materials::importRecord(store, issueId, type, content,
+                                                            paths, screenshot));
+            return QStringLiteral("材料已导入时间线");
+        });
+        return {};
     } catch (const std::exception& error) {
-        if (store_ && !entryId.empty()) {
-            try { store_->softDeleteTimelineEntry(entryId); } catch (...) {}
-        }
-        setStatus(QStringLiteral("截图记录失败：") + QString::fromUtf8(error.what()));
-        return false;
+        return QString::fromUtf8(error.what());
     }
 }
 
-bool AppController::addTimelineEntryWithFiles(const QString& type,
-                                              const QString& content,
-                                              const QVariantList& files) {
-    struct PendingAttachment {
-        std::string name;
-        std::string mime;
-        std::string hash;
-        QByteArray bytes;
-    };
-    std::vector<PendingAttachment> pending;
-    std::string entryId;
+QString AppController::archiveLocalIssue(const QString& issueId, const QUrl& destination,
+                                         const QStringList& entryIds) {
     try {
-        if (!store_ || selectedIssue_.isEmpty()) {
-            throw std::runtime_error("请先选择一个事件");
+        if (!store_ || !destination.isLocalFile() ||
+            issueId != selectedIssue_.value(QStringLiteral("id")).toString()) {
+            throw std::runtime_error("请选择当前事件的本地归档目录");
         }
-        if (files.isEmpty()) throw std::runtime_error("请选择至少一个附件");
-        QMimeDatabase mimeDatabase;
-        for (const auto& value : files) {
-            const auto url = value.toUrl();
-            if (!url.isLocalFile()) throw std::runtime_error("附件必须是本地文件");
-            QFile file(url.toLocalFile());
-            if (!file.open(QIODevice::ReadOnly)) throw std::runtime_error("无法读取附件");
-            if (file.size() > 100LL * 1024 * 1024) {
-                throw std::runtime_error("单个附件不能超过 100 MB");
-            }
-            PendingAttachment item;
-            item.name = QFileInfo(file).fileName().toUtf8().toStdString();
-            item.mime = mimeDatabase.mimeTypeForFile(file.fileName())
-                            .name().toUtf8().toStdString();
-            item.bytes = file.readAll();
-            item.hash = QCryptographicHash::hash(item.bytes, QCryptographicHash::Sha256)
-                            .toHex().toStdString();
-            pending.push_back(std::move(item));
-        }
-        const auto body = content.trimmed().isEmpty() ? QStringLiteral("附件记录")
-                                                       : content.trimmed();
-        const auto entry = store_->createTimelineEntry(
-            toUtf8(selectedIssue_, "id"), type.toUtf8().toStdString(),
-            body.toUtf8().toStdString());
-        entryId = entry.id;
-        for (const auto& item : pending) {
-            static_cast<void>(store_->addAttachment(
-                entry.id, item.name, item.mime, item.hash,
-                {reinterpret_cast<const unsigned char*>(item.bytes.constData()),
-                 static_cast<std::size_t>(item.bytes.size())}));
-        }
-        refreshTimeline();
+        startMaterialJob(false, [issueId, path = destination.toLocalFile(), entryIds](
+                                    issuetrace::IssueStore& store) {
+            return QStringLiteral("材料已归档：") +
+                local_materials::archiveIssue(store, issueId, path, entryIds);
+        });
+        return {};
+    } catch (const std::exception& error) {
+        return QString::fromUtf8(error.what());
+    }
+}
+
+void AppController::refreshExternalChanges() {
+    if (!store_) return;
+    try {
+        const auto version = store_->dataVersion();
+        if (version == workspaceDataVersion_) return;
         refreshIssues();
         refreshSelectedIssue();
-        setStatus(QStringLiteral("记录和 %1 个附件已添加").arg(pending.size()));
-        return true;
-    } catch (const std::exception& error) {
-        if (store_ && !entryId.empty()) {
-            try { store_->softDeleteTimelineEntry(entryId); } catch (...) {}
-        }
-        setStatus(QStringLiteral("附件记录失败：") + QString::fromUtf8(error.what()));
-        return false;
+        refreshTimeline();
+        refreshFieldOptions();
+        workspaceDataVersion_ = version;
+    } catch (const std::exception&) {
+        // The next timer tick can retry while a second process holds the database.
     }
 }
 
@@ -637,18 +661,28 @@ bool AppController::saveTimelineEntry(const QString& id, const QString& type,
                                       const QString& occurredAt) {
     try {
         if (!store_) throw std::runtime_error("工作区尚未打开");
+        const auto timeText = occurredAt.trimmed();
         const auto occurred = QDateTime::fromString(
-            occurredAt.trimmed(), QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+            timeText, QStringLiteral("yyyy-MM-dd HH:mm:ss"));
         if (!occurred.isValid()) {
             throw std::runtime_error("记录时间格式应为 yyyy-MM-dd HH:mm:ss");
         }
         if (occurred > QDateTime::currentDateTime()) {
             throw std::runtime_error("记录时间不能晚于当前时间");
         }
+        auto occurredAtMs = occurred.toMSecsSinceEpoch();
+        for (const auto& value : timeline_) {
+            const auto entry = value.toMap();
+            if (entry.value(QStringLiteral("id")).toString() == id &&
+                entry.value(QStringLiteral("occurredAt")).toString() == timeText) {
+                occurredAtMs = entry.value(QStringLiteral("occurredAtMs")).toLongLong();
+                break;
+            }
+        }
         store_->updateTimelineEntry(id.toUtf8().toStdString(),
                                     type.toUtf8().toStdString(),
                                     content.trimmed().toUtf8().toStdString(),
-                                    occurred.toMSecsSinceEpoch());
+                                    occurredAtMs);
         refreshTimeline();
         refreshIssues();
         refreshSelectedIssue();
@@ -826,16 +860,45 @@ bool AppController::renameAttachment(const QString& id,
     }
 }
 
-void AppController::copyAttachmentAbsolutePath(const QUrl& file) {
-    if (!file.isLocalFile() ||
-        !localPathIsWithin(file.toLocalFile(), workspacePath_)) {
-        setStatus(QStringLiteral("无法复制无效的附件路径"));
-        return;
+bool AppController::copyAttachmentAbsolutePath(const QString& id) {
+    QUrl file;
+    const auto findUrl = [&id](const QVariantList& attachments) {
+        for (const auto& value : attachments) {
+            const auto item = value.toMap();
+            if (!id.isEmpty() && item.value(QStringLiteral("id")).toString() == id)
+                return item.value(QStringLiteral("url")).toUrl();
+        }
+        return QUrl{};
+    };
+    for (const auto& value : timeline_) {
+        file = findUrl(value.toMap().value(QStringLiteral("attachments")).toList());
+        if (!file.isEmpty()) break;
     }
-    const auto path = QDir::toNativeSeparators(
-        QFileInfo(file.toLocalFile()).absoluteFilePath());
-    QGuiApplication::clipboard()->setText(path);
+    if (file.isEmpty()) file = findUrl(descriptionAttachments_);
+
+    const QFileInfo attachment(file.toLocalFile());
+    const auto canonicalAttachment = attachment.canonicalFilePath();
+    const auto canonicalWorkspace = QFileInfo(workspacePath_).canonicalFilePath();
+    if (!file.isLocalFile() || !attachment.isFile() ||
+        canonicalAttachment.isEmpty() || canonicalWorkspace.isEmpty() ||
+        !localPathIsWithin(canonicalAttachment, canonicalWorkspace)) {
+        setStatus(QStringLiteral("无法复制无效的附件路径"));
+        return false;
+    }
+
+    auto* clipboard = QGuiApplication::clipboard();
+    if (!clipboard) {
+        setStatus(QStringLiteral("系统剪贴板不可用"));
+        return false;
+    }
+    const auto path = QDir::toNativeSeparators(attachment.absoluteFilePath());
+    clipboard->setText(path, QClipboard::Clipboard);
+    if (clipboard->text(QClipboard::Clipboard) != path) {
+        setStatus(QStringLiteral("无法写入系统剪贴板，请重试"));
+        return false;
+    }
     setStatus(QStringLiteral("附件绝对路径已复制"));
+    return true;
 }
 
 void AppController::openAttachment(const QUrl& file) {
@@ -1768,35 +1831,42 @@ void AppController::backupWorkspace(const QUrl& destination) {
 void AppController::restoreWorkspace(const QUrl& backupFolder) {
     const auto originalPath = workspacePath_;
     try {
+        if (materialJob_) throw std::runtime_error("请等待材料操作完成后再恢复工作区");
         if (!store_ || !backupFolder.isLocalFile()) {
             throw std::runtime_error("请选择 IssueTrace 备份目录");
         }
         const auto backup = nativePath(backupFolder.toLocalFile());
-        const auto verification = issuetrace::IssueStore::verifyBackup(backup);
-        if (!verification.ok) {
-            throw std::runtime_error(verification.errors.empty()
-                ? "备份验证失败" : verification.errors.front());
-        }
         const auto workspace = nativePath(workspacePath_);
-        const auto safetyBackup = store_->createBackup(workspace / "backups");
         store_.reset();
-        issuetrace::IssueStore::restoreBackup(backup, workspace);
+        const auto safetyBackup = issuetrace::IssueStore::restoreBackup(backup, workspace, true);
         openWorkspace(originalPath);
+        if (!safetyBackup) {
+            setStatus(QStringLiteral("工作区已恢复"));
+            return;
+        }
 #ifdef _WIN32
-        const auto safety = QString::fromStdWString(safetyBackup.wstring());
+        const auto safety = QString::fromStdWString(safetyBackup->wstring());
 #else
-        const auto safety = QString::fromUtf8(safetyBackup.string());
+        const auto safety = QString::fromUtf8(safetyBackup->string());
 #endif
         setStatus(QStringLiteral("工作区已恢复；恢复前快照保存在：") +
                   QDir::toNativeSeparators(safety));
     } catch (const std::exception& error) {
-        if (!store_ && !originalPath.isEmpty()) openWorkspace(originalPath);
+        if (!store_ && !originalPath.isEmpty()) {
+            try {
+                store_ = std::make_unique<issuetrace::IssueStore>(nativePath(originalPath));
+                refreshExternalChanges();
+            } catch (const std::exception&) {
+                // Keep the restore error and recovery location visible.
+            }
+        }
         setStatus(QStringLiteral("恢复失败：") + QString::fromUtf8(error.what()));
     }
 }
 
 void AppController::applyUpdate(const QUrl& archiveFile) {
     try {
+        if (materialJob_) throw std::runtime_error("请等待材料操作完成后再升级");
         if (!store_ || !archiveFile.isLocalFile()) {
             throw std::runtime_error("请选择完整的 IssueTrace 发布压缩包");
         }
@@ -1869,11 +1939,13 @@ void AppController::applyUpdate(const QUrl& archiveFile) {
 
 void AppController::openWorkspace(const QString& path) {
     try {
+        if (materialJob_) throw std::runtime_error("请等待材料操作完成后再切换工作区");
         const auto packageRoot = portablePackageRoot();
         if (!packageRoot.isEmpty() && localPathIsWithin(path, packageRoot)) {
             throw std::runtime_error("工作区不能位于 IssueTrace 便携程序目录中");
         }
         auto replacement = std::make_unique<issuetrace::IssueStore>(nativePath(path));
+        workspaceDataVersion_ = replacement->dataVersion();
         store_ = std::move(replacement);
         activateFormTemplate(defaultTemplate_);
         workspacePath_ = QDir::toNativeSeparators(path);
@@ -2008,6 +2080,7 @@ void AppController::refreshTimeline() {
             refreshed.push_back(std::move(value));
         }
     }
+    if (timeline_ == refreshed) return;
     timeline_ = std::move(refreshed);
     emit timelineChanged();
 }

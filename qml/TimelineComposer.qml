@@ -7,6 +7,7 @@ Frame {
     id: root
     required property var controller
     required property var typeOptions
+    property string loadedIssueId: ""
 
     function optionIndex(value) {
         for (let i = 0; i < typeOptions.length; ++i)
@@ -20,6 +21,8 @@ Frame {
     }
     function reloadDraft() {
         const issueId = controller.selectedIssue.id || ""
+        if (loadedIssueId === issueId) return
+        loadedIssueId = issueId
         timelineInput.text = controller.loadTimelineDraft(issueId)
         timelineType.currentIndex = optionIndex(controller.loadTimelineDraftType(issueId))
     }
@@ -33,6 +36,11 @@ Frame {
         }
     }
     function forceInputFocus() { timelineInput.forceActiveFocus() }
+    function openImport(files, captureImage) {
+        if (controller.selectedIssue.id)
+            materialImport.begin(controller.selectedIssue, timelineType.currentValue,
+                                 timelineInput.text, files, captureImage)
+    }
 
     Layout.fillWidth: true
 
@@ -44,6 +52,7 @@ Frame {
             ScrollBar.vertical.policy: ScrollBar.AsNeeded
             TextArea {
                 id: timelineInput
+                objectName: "timelineComposerInput"
                 wrapMode: TextEdit.Wrap
                 placeholderText: "随手记下发现、进展或下一步；可粘贴截图、拖入日志和附件"
                 onTextChanged: draftSaveTimer.restart()
@@ -53,20 +62,14 @@ Frame {
                         root.submit((event.modifiers & Qt.ShiftModifier) !== 0)
                         event.accepted = true
                     } else if (event.matches(StandardKey.Paste) && controller.clipboardHasImage()) {
-                        if (controller.addTimelineEntryWithClipboardImage(timelineType.currentValue, text)) {
-                            clear()
-                            forceActiveFocus()
-                        }
+                        root.openImport([], true)
                         event.accepted = true
                     }
                 }
                 DropArea {
                     anchors.fill: parent
                     onDropped: function(drop) {
-                        if (drop.hasUrls && controller.addTimelineEntryWithFiles(
-                                timelineType.currentValue, timelineInput.text, drop.urls)) {
-                            timelineInput.clear()
-                        }
+                        if (drop.hasUrls) root.openImport(drop.urls, false)
                     }
                 }
             }
@@ -95,11 +98,10 @@ Frame {
             Layout.preferredHeight: childrenRect.height
             spacing: 6
             QuietButton {
-                text: "粘贴截图"
-                onClicked: if (controller.addTimelineEntryWithClipboardImage(
-                    timelineType.currentValue, timelineInput.text)) timelineInput.clear()
+                objectName: "openMaterialImportButton"
+                text: "导入材料…"
+                onClicked: root.openImport([], false)
             }
-            QuietButton { text: "附件/日志…"; onClicked: attachmentDialog.open() }
             QuietButton {
                 text: "记录进展"
                 enabled: timelineInput.text.trim().length > 0
@@ -120,11 +122,13 @@ Frame {
         target: root.controller
         function onSelectedIssueChanged() { root.reloadDraft() }
     }
-    FileDialog {
-        id: attachmentDialog
-        title: "选择日志或附件（每个最大 100 MB）"
-        fileMode: FileDialog.OpenFiles
-        onAccepted: if (controller.addTimelineEntryWithFiles(
-            timelineType.currentValue, timelineInput.text, selectedFiles)) timelineInput.clear()
+    MaterialImportDialog {
+        id: materialImport
+        controller: root.controller
+        typeOptions: root.typeOptions
+        onImported: {
+            timelineInput.clear()
+            root.saveDraft()
+        }
     }
 }

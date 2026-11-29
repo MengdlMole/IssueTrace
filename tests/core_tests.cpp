@@ -14,6 +14,15 @@
 #include <string>
 #include <thread>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__APPLE__)
+#include <sys/stat.h>
+#endif
+
 namespace {
 
 void testSummaryRenderingPreservesManualContent() {
@@ -108,6 +117,23 @@ void testIssueStoreCrudAndPersistence() {
         const auto created = store.createIssue("支付接口偶发超时", "张三");
         id = created.id;
         assert(!id.empty());
+        {
+            const std::array<unsigned char, 1> bytes{42};
+            const std::array<issuetrace::AttachmentInput, 2> batch{{
+                {"first.log", "text/plain", "unused", bytes},
+                {"empty.log", "text/plain", "unused", {}}
+            }};
+            bool rejected = false;
+            try {
+                static_cast<void>(store.createTimelineEntry(id, "note", "batch rollback", batch));
+            } catch (const std::invalid_argument&) {
+                rejected = true;
+            }
+            assert(rejected);
+            assert(store.listTimelineEntries(id).empty());
+            const auto directory = root / "attachments" / id;
+            assert(!std::filesystem::exists(directory) || std::filesystem::is_empty(directory));
+        }
         assert(created.status == "pending");
         assert(created.statusChangedAt > 0);
         assert(std::filesystem::exists(root / "issuetrace.db"));
@@ -414,6 +440,78 @@ void testIssueStoreCrudAndPersistence() {
         assert(restored.currentProgress(id) == "正在检查连接池");
         assert(restored.verifyWorkspace().ok);
     }
+    std::string newerIssueId;
+    {
+        issuetrace::IssueStore current(restoredRoot);
+        issuetrace::IssueStore secondHandle(restoredRoot);
+        newerIssueId = secondHandle.createIssue("恢复前的改动", "").id;
+        bool busyRestoreRejected = false;
+        try {
+            issuetrace::IssueStore::restoreBackup(backupPath, restoredRoot, true);
+        } catch (const std::runtime_error& error) {
+            busyRestoreRejected = std::string(error.what()).find("工作区仍在使用") !=
+                std::string::npos;
+        }
+        assert(busyRestoreRejected);
+        assert(current.findIssue(newerIssueId).has_value());
+    }
+#if defined(_WIN32) || defined(__APPLE__)
+    // Fail the last move after the live database and workspace metadata moved.
+    const auto lockedAttachments = restoredRoot / "attachments";
+#ifdef _WIN32
+    const auto attachmentHandle = CreateFileW(lockedAttachments.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    assert(attachmentHandle != INVALID_HANDLE_VALUE);
+    const auto unlockAttachments = [attachmentHandle] {
+        assert(CloseHandle(attachmentHandle));
+    };
+#else
+    assert(chflags(lockedAttachments.c_str(), UF_IMMUTABLE) == 0);
+    const auto unlockAttachments = [&lockedAttachments] {
+        assert(chflags(lockedAttachments.c_str(), 0) == 0);
+    };
+#endif
+    bool moveRejected = false;
+    try {
+        issuetrace::IssueStore::restoreBackup(backupPath, restoredRoot);
+    } catch (const std::filesystem::filesystem_error&) {
+        moveRejected = true;
+    } catch (...) {
+        unlockAttachments();
+        throw;
+    }
+    unlockAttachments();
+    assert(moveRejected);
+    {
+        issuetrace::IssueStore restored(restoredRoot);
+        assert(restored.findIssue(newerIssueId).has_value());
+        assert(restored.verifyWorkspace().ok);
+    }
+#endif
+    const auto safetyBackup = issuetrace::IssueStore::restoreBackup(backupPath, restoredRoot, true);
+    assert(safetyBackup && issuetrace::IssueStore::verifyBackup(*safetyBackup).ok);
+    {
+        issuetrace::IssueStore restored(restoredRoot);
+        assert(!restored.findIssue(newerIssueId).has_value());
+        assert(restored.findIssue(id).has_value());
+    }
+    issuetrace::IssueStore::restoreBackup(*safetyBackup, restoredRoot);
+    {
+        issuetrace::IssueStore restored(restoredRoot);
+        assert(restored.findIssue(newerIssueId).has_value());
+    }
+    const auto interruptedRestore = restoredRoot / "backups" / ".restore-rollback-test";
+    std::filesystem::create_directory(interruptedRestore);
+    bool interruptedRestoreBlocked = false;
+    try {
+        issuetrace::IssueStore restored(restoredRoot);
+    } catch (const std::runtime_error& error) {
+        interruptedRestoreBlocked = std::string(error.what()).find(".restore-rollback-test") !=
+            std::string::npos;
+    }
+    assert(interruptedRestoreBlocked);
+    std::filesystem::remove(interruptedRestore);
     std::filesystem::remove(backupPath / attachmentRelativePath);
     assert(!issuetrace::IssueStore::verifyBackup(backupPath).ok);
     std::filesystem::remove_all(root);

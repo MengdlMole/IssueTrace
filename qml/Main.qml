@@ -10,8 +10,8 @@ ApplicationWindow {
     minimumWidth: 900
     minimumHeight: 600
     visible: true
-    title: "IssueTrace · " + (currentPage === 0 ? "事件管理"
-                               : currentPage === 1 ? "事件记录" : "事件日历")
+    title: Qt.application.displayName + " · "
+           + (currentPage === 0 ? "事件管理" : currentPage === 1 ? "事件记录" : "事件日历")
     property double clockNow: Date.now()
     property int currentPage: 0
     property var quickDraft: ({priority: "normal"})
@@ -411,6 +411,10 @@ ApplicationWindow {
                         font.pixelSize: 18
                         font.bold: true
                         Layout.fillWidth: true
+                    }
+                    QuietButton {
+                        text: "归档材料…"
+                        onClicked: materialArchive.begin()
                     }
                     Label {
                         text: "最近更新：" + (root.liveSelectedIssue().inactiveText || "刚刚") + "前"
@@ -830,6 +834,10 @@ ApplicationWindow {
         id: exportDialog
         title: "选择事件 Markdown 导出位置"
         onAccepted: App.exportMarkdown(selectedFolder)
+    }
+    MaterialArchiveDialog {
+        id: materialArchive
+        controller: App
     }
     FolderDialog {
         id: defaultExportDialog

@@ -4,9 +4,9 @@ set -euo pipefail
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 repo_dir="$(cd "$script_dir/.." && pwd)"
 version="${1:-$(sed -n 's/^project(IssueTrace VERSION \([^ ]*\).*/\1/p' "$repo_dir/CMakeLists.txt")}"
-artifact_dir="$repo_dir/build/artifacts"
+artifact_dir="$repo_dir/build/desk/artifacts"
 stage_name="IssueTrace-$version-source"
-stage_parent="$repo_dir/build/source-package"
+stage_parent="$repo_dir/build/desk/source-package"
 stage_dir="$stage_parent/$stage_name"
 artifact="$artifact_dir/$stage_name.tar.gz"
 
@@ -22,6 +22,10 @@ for entry in CMakeLists.txt CMakePresets.json LICENSE README.md \
     cmake -E copy "$repo_dir/$entry" "$stage_dir/$entry"
   fi
 done
+if test -f "$repo_dir/.github/workflows/portable-release.yml"; then
+  cmake -E make_directory "$stage_dir/.github/workflows"
+  cmake -E copy "$repo_dir/.github/workflows/portable-release.yml" "$stage_dir/.github/workflows/"
+fi
 
 # Source packages must not recursively contain previous artifacts or generated
 # build trees. Only the packaging scripts and dependency evidence are included.
