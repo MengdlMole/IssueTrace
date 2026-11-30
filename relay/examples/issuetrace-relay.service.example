@@ -1,0 +1,15 @@
+[Unit]
+Description=IssueTrace Relay
+After=network.target
+
+[Service]
+Type=simple
+User=issuetrace-relay
+StateDirectory=issuetrace-relay
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/opt/issuetrace-relay/current/bin/issuetrace-relay /var/lib/issuetrace-relay/relay.sqlite3 /var/lib/issuetrace-relay/members.json /opt/issuetrace-relay/current/share/issuetrace-relay 8400
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

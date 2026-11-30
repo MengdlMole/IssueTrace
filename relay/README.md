@@ -2,44 +2,284 @@
 
 Relay 是独立的团队事件箱。它提供团队 Web、JSON API 和 CLI，同一个事件可以由多位成员接力处理。每次状态变更和进展跟随事件写入 SQLite，记录操作者、服务时间与版本。个人 Desk 工作区继续保存在个人设备上。
 
-## 运行
+## 选择运行包
 
-0.1.0 已有 Ubuntu 24.04 的 x86_64 和 arm64 预发布包。0.1.1 构建矩阵增加 Windows 11 x64 和 macOS Apple Silicon，目标系统见[发布检查清单](../docs/release-checklist.md)。单个服务实例对应一个团队。
+从 [GitHub Releases](https://github.com/MengdlMole/IssueTrace/releases) 选择 Relay 版本。以下以 `0.1.1` 为例。服务只需在团队选定的主机上运行一份，成员通过浏览器访问。每个 Relay 实例对应一个团队。
 
-| 运行平台 | 服务运行依赖 |
+若版本仍处于草稿阶段，请由有仓库写权限的维护者下载并分发归档及对应的 `.sha256` 文件。
+
+| 服务主机 | 归档 | 运行依赖 |
+|---|---|---|
+| Windows 11 x64 | `IssueTrace-Relay-0.1.1-windows-x86_64.zip` | 系统 UCRT 和 CNG，包内已编译 SQLite |
+| Ubuntu 24.04 x64 | `IssueTrace-Relay-0.1.1-linux-x86_64.tar.gz` | 系统 SQLite 与 OpenSSL 3 |
+| Ubuntu 24.04 arm64 | `IssueTrace-Relay-0.1.1-linux-arm64.tar.gz` | 系统 SQLite 与 OpenSSL 3 |
+| macOS Apple Silicon | `IssueTrace-Relay-0.1.1-macos-arm64.tar.gz` | 系统 SQLite 与 CommonCrypto |
+
+启动服务和使用 Web 界面只需表中依赖。使用团队 CLI 时另准备 Python 3.8+。
+
+## 准备配置文件
+
+| 文件或目录 | 如何准备 | 用途 |
+|---|---|---|
+| `members.json` | 从包内 [`config.example.json`](config.example.json) 复制到数据目录，填入实际队列和成员令牌哈希 | 必填的身份与队列配置 |
+| `relay.sqlite3` | 首次启动时自动创建，预先创建其父目录 | 持久化团队事件、进展及接力历史 |
+| `share/issuetrace-relay/` | 随运行包解压，启动时传入该目录 | Web 页面与静态资源 |
+| `Caddyfile` | 按[团队 HTTPS](#团队-https)示例准备 | 多台机器通过同一 HTTPS 地址访问时使用 |
+| `issuetrace-relay.service` | 按 [Linux 后台运行](#linux-后台运行)示例准备 | 需要 Linux 开机启动时使用 |
+
+将数据目录放在解压目录之外，让 Relay 运行账号对数据目录有读写权限，对程序目录有读取和执行权限。SQLite 运行中还会在数据库旁创建 `-wal`、`-shm` 文件。升级时可直接切换到新程序目录。若现有包里缺少某个可选示例，可从上表链接下载到解压目录的 `examples/` 中，保留原文件名。
+
+### members.json 示例
+
+```json
+{
+  "queues": {
+    "triage": "归属还未确认，等待分流",
+    "payments": "支付链路、退款及回调"
+  },
+  "members": [
+    {
+      "id": "zhangsan",
+      "label": "张三",
+      "tokenSha256": "<替换为张三令牌的 SHA-256>"
+    },
+    {
+      "id": "lisi",
+      "label": "李四",
+      "tokenSha256": "<替换为李四令牌的 SHA-256>"
+    },
+    {
+      "id": "team-assistant",
+      "label": "团队助手",
+      "automation": true,
+      "tokenSha256": "<替换为团队助手令牌的 SHA-256>"
+    }
+  ]
+}
+```
+
+填写全部占位值，使用 UTF-8 保存文件。
+
+- `queues` 至少有一项。键是提交时用的队列 ID，值是给成员和助手看的队列说明。
+- `members` 至少有一位人工成员。队列和成员 ID 各自唯一，最长 64 个字符，首字符为英文字母或数字，其余可用英文字母、数字、`_`、`-`、`.`。成员显示名可用中文。
+- 每位成员使用不同的令牌。配置文件存 64 位小写十六进制哈希，网页和 CLI 使用原始令牌。助手专用账号设置 `automation: true`。
+- 成员改名时保留 `id`。变更配置后重启 Relay。停用成员前先处理其名下还在进行的事件，例如让本人移交或退回队列。
+
+在 Linux 或 macOS 中，为每位成员分别运行一次：
+
+```sh
+token="$(openssl rand -hex 32)"
+printf '原始令牌 %s\n' "$token"
+printf '%s' "$token" | openssl dgst -sha256 | awk '{print $NF}'
+unset token
+```
+
+Windows PowerShell 可以用 .NET 自带的随机数和 SHA-256：
+
+```powershell
+$bytes = New-Object byte[] 32
+$rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+$token = [BitConverter]::ToString($bytes).Replace('-', '').ToLowerInvariant()
+$sha256 = [System.Security.Cryptography.SHA256]::Create()
+try {
+    $hash = [BitConverter]::ToString(
+        $sha256.ComputeHash([Text.Encoding]::ASCII.GetBytes($token))
+    ).Replace('-', '').ToLowerInvariant()
+} finally { $sha256.Dispose() }
+Write-Output "原始令牌 $token"
+Write-Output "配置哈希 $hash"
+Remove-Variable token, hash, bytes
+```
+
+将原始令牌通过私密渠道交给对应成员。为团队助手接入 CLI 时，将原始令牌保存在助手的密钥配置中。
+
+## 分平台启动
+
+以下命令均假设运行包及其同名 `.sha256` 文件已下载到当前目录。通过 Actions 的 Artifacts 下载时，先解开 GitHub 外层下载文件。每个示例使用全新解压目录。首次启动前编辑生成的 `members.json`，将其中的占位值替换成实际哈希。
+
+### Windows 11 x64
+
+打开 PowerShell，校验、解压并创建数据目录：
+
+```powershell
+$archive = 'IssueTrace-Relay-0.1.1-windows-x86_64.zip'
+$expected = ((Get-Content -LiteralPath "$archive.sha256" -Raw).Trim() -split '\s+')[0]
+$actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+if ($actual -ne $expected) { throw 'Relay SHA-256 不匹配' }
+Expand-Archive -LiteralPath $archive -DestinationPath .
+
+$app = (Resolve-Path '.\IssueTrace-Relay-0.1.1-windows-x86_64').Path
+$data = Join-Path $env:LOCALAPPDATA 'IssueTrace\Relay'
+New-Item -ItemType Directory -Path $data -Force | Out-Null
+$members = Join-Path $data 'members.json'
+if (-not (Test-Path -LiteralPath $members)) {
+    Copy-Item -LiteralPath (Join-Path $app 'config.example.json') -Destination $members
+}
+notepad.exe $members
+```
+
+保存配置后，在同一窗口运行：
+
+```powershell
+& (Join-Path $app 'bin\issuetrace-relay.exe') `
+    (Join-Path $data 'relay.sqlite3') $members `
+    (Join-Path $app 'share\issuetrace-relay') 8400
+```
+
+该窗口保持运行，按 Ctrl+C 停止。在另一窗口用 `Invoke-RestMethod http://127.0.0.1:8400/health` 检查。部署到常开主机时，可在任务计划程序中设为登录时启动，使用同一账号、程序绝对路径和上面四个启动参数。参数有空格时分别用双引号括起。
+
+### Ubuntu 24.04
+
+用 `uname -m` 查看架构，按运行包表选 `x86_64` 或 `arm64`。安装缺少的运行库：
+
+```sh
+sudo apt-get update
+sudo apt-get install libsqlite3-0 libssl3t64
+```
+
+按主机架构自动选择归档：
+
+```sh
+case "$(uname -m)" in
+    x86_64) archive=IssueTrace-Relay-0.1.1-linux-x86_64.tar.gz ;;
+    aarch64|arm64) archive=IssueTrace-Relay-0.1.1-linux-arm64.tar.gz ;;
+    *) printf '当前架构没有对应的 Relay 包\n' >&2; exit 1 ;;
+esac
+sha256sum -c "$archive.sha256" && tar -xzf "$archive"
+app="$PWD/${archive%.tar.gz}"
+data="$HOME/.local/share/issuetrace-relay"
+umask 077
+mkdir -p "$data"
+test -f "$data/members.json" || cp "$app/config.example.json" "$data/members.json"
+chmod 600 "$data/members.json"
+```
+
+编辑 `$data/members.json`，保存后从当前终端启动：
+
+```sh
+"$app/bin/issuetrace-relay" "$data/relay.sqlite3" \
+  "$data/members.json" "$app/share/issuetrace-relay" 8400
+```
+
+用另一终端运行 `curl -fsS http://127.0.0.1:8400/health`。安装 `curl` 或使用浏览器即可检查该地址。
+
+#### Linux 后台运行
+
+团队服务可以使用 [`issuetrace-relay.service.example`](examples/issuetrace-relay.service.example)。示例以专用服务账号 `issuetrace-relay` 运行，使用程序目录 `/opt/issuetrace-relay/current` 和数据目录 `/var/lib/issuetrace-relay`。先创建账号及部署目录，保存成员配置并确保该账号可以读取配置和写入数据目录。已在终端启动 Relay 时先停止终端中的实例。将示例调整为实际路径后放到 `/etc/systemd/system/issuetrace-relay.service`。
+
+首次安装时，可以用下列命令准备账号和目录。这里沿用上一节已经填好配置的 `$app` 和 `$data`。已有服务账号或部署目录时，使用其现有配置。
+
+```sh
+sudo useradd --system --user-group --home-dir /var/lib/issuetrace-relay \
+  --shell /usr/sbin/nologin issuetrace-relay
+sudo install -d -o issuetrace-relay -g issuetrace-relay -m 0700 /var/lib/issuetrace-relay
+sudo install -d -m 0755 /opt/issuetrace-relay
+sudo cp -a "$app" /opt/issuetrace-relay/current
+sudo install -o issuetrace-relay -g issuetrace-relay -m 0600 \
+  "$data/members.json" /var/lib/issuetrace-relay/members.json
+sudo install -m 0644 "$app/examples/issuetrace-relay.service.example" \
+  /etc/systemd/system/issuetrace-relay.service
+```
+
+如果先做过本机试用并产生了需要保留的事件，停止试用实例后，按[备份、升级和排查](#备份升级和排查)将其数据库备份恢复到服务数据目录。
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now issuetrace-relay.service
+systemctl status issuetrace-relay.service
+sudo journalctl -u issuetrace-relay.service -n 50 --no-pager
+```
+
+修改成员配置后执行 `sudo systemctl restart issuetrace-relay.service`。
+
+### macOS Apple Silicon
+
+用 `uname -m` 确认是 `arm64`。从终端执行：
+
+```sh
+archive=IssueTrace-Relay-0.1.1-macos-arm64.tar.gz
+shasum -a 256 -c "$archive.sha256" && tar -xzf "$archive"
+app="$PWD/${archive%.tar.gz}"
+data="$HOME/Library/Application Support/IssueTrace Relay"
+umask 077
+mkdir -p "$data"
+test -f "$data/members.json" || cp "$app/config.example.json" "$data/members.json"
+chmod 600 "$data/members.json"
+open -e "$data/members.json"
+```
+
+保存成员配置后，在原终端启动：
+
+```sh
+"$app/bin/issuetrace-relay" "$data/relay.sqlite3" \
+  "$data/members.json" "$app/share/issuetrace-relay" 8400
+```
+
+用另一终端执行 `curl -fsS http://127.0.0.1:8400/health`。需要登录后常驻时，可用 [`io.issuetrace.relay.plist.example`](examples/io.issuetrace.relay.plist.example) 配置 LaunchAgent。将其中的程序和数据路径替换为绝对路径，再保存到 `~/Library/LaunchAgents/io.issuetrace.relay.plist`。示例随当前用户登录启动，日志保存到数据目录。切换到 LaunchAgent 前先停止终端中的实例。
+
+```sh
+agent="$HOME/Library/LaunchAgents/io.issuetrace.relay.plist"
+mkdir -p "$HOME/Library/LaunchAgents"
+test -f "$agent" || cp "$app/examples/io.issuetrace.relay.plist.example" "$agent"
+open -e "$agent"
+```
+
+保存绝对路径后运行：
+
+```sh
+plutil -lint "$agent"
+launchctl bootstrap "gui/$(id -u)" "$agent"
+launchctl print "gui/$(id -u)/io.issuetrace.relay"
+```
+
+修改配置后可执行 `launchctl kickstart -k "gui/$(id -u)/io.issuetrace.relay"`。要停止并卸载该用户的任务，执行 `launchctl bootout "gui/$(id -u)" "$agent"`。
+
+### 登录验收
+
+- `/health` 应返回 `"ok": true` 和当前程序版本。
+- 在服务主机打开 `http://127.0.0.1:8400`，输入一位人工成员的原始令牌。
+- 用一个测试事件验证提交、认领、进展、接力和结案。浏览器刷新后重新输入令牌。
+
+## 团队 HTTPS
+
+Relay 固定监听 `127.0.0.1`。团队成员从其他设备访问时，在同一台主机运行 HTTPS 反向代理，并使用团队可解析的域名。以下是 [`Caddyfile.example`](examples/Caddyfile.example) 的内部域名示例：
+
+```caddyfile
+relay.team.internal {
+    tls internal
+    reverse_proxy 127.0.0.1:8400
+}
+```
+
+将示例复制为 `Caddyfile`，将域名解析到服务主机，并让团队浏览器及 CLI 运行环境信任该 Caddy 实例的根证书。服务主机对获准网段开放代理 HTTPS 端口。Relay 和代理之间使用本机回环连接。如果 Relay 改用其他端口，同步更新 `reverse_proxy`。有组织签发的证书时可使用组织已有的 TLS 代理配置。[Caddy 反向代理](https://caddyserver.com/docs/quick-starts/reverse-proxy) · [Caddy 内部证书](https://caddyserver.com/docs/automatic-https#local-https)
+
+```sh
+caddy validate --config Caddyfile --adapter caddyfile
+caddy run --config Caddyfile --adapter caddyfile
+```
+
+从另一台成员设备打开 `https://relay.team.internal/health`，再登录网页。CLI 使用相同的 HTTPS 基础地址。单机使用可以直接访问回环地址。
+
+## 备份、升级和排查
+
+1. 用 SQLite 客户端执行在线备份，并复制同一时期的 `members.json`。以下示例在数据目录运行，备份文件名使用新的名称。Windows 可单独准备 `sqlite3.exe`，在 PowerShell 中执行同样的命令。运行中直接复制数据库主文件会遗漏可能仍在 WAL 中的写入。[SQLite CLI](https://www.sqlite.org/cli.html)
+
+   ```sh
+   sqlite3 relay.sqlite3 ".backup relay-backup.sqlite3"
+   sqlite3 relay-backup.sqlite3 "PRAGMA integrity_check;"
+   ```
+
+2. 升级时停止 Relay，将新版解压到另一个程序目录，改用新二进制和对应的 `share/issuetrace-relay`。数据库和成员配置继续使用原数据目录。
+3. 启动后检查 `/health`、成员登录和旧事件详情。恢复时先停机，将备份数据库和成员配置复制到干净的数据目录，再用一致的路径启动。保留旧程序包和备份，以便必要时按对应版本恢复。
+
+| 现象 | 检查项 |
 |---|---|
-| Ubuntu 24.04 x86_64 / arm64 | 系统 SQLite 与 OpenSSL 3 |
-| macOS Apple Silicon | 系统 SQLite 和 CommonCrypto |
-| Windows 11 x64 | 系统 UCRT 和 CNG，SQLite 编译进可执行文件 |
-
-CLI 使用 Python 3.8+。仅启动服务和使用 Web 界面时，Python 可选。
-
-1. 解压对应架构的包。另选一个持久化目录存放成员配置和数据库。
-2. 复制包里的 `config.example.json`，按团队实际情况填写成员和队列。每位成员或助手使用独立令牌。用下列命令生成令牌及其哈希，配置文件只保存哈希。成员应使用稳定的 ID，历史操作也以 ID 追溯。
-
-   ```sh
-   token="$(openssl rand -hex 32)"
-   printf '%s\n' "$token"
-   printf '%s' "$token" | openssl dgst -sha256
-   unset token
-   ```
-
-3. 从解压目录启动。以下示例假设 `/srv/issuetrace-relay` 已由服务用户创建并限制为该用户可访问。
-
-   ```sh
-   ./bin/issuetrace-relay /srv/issuetrace-relay/relay.sqlite3 \
-     /srv/issuetrace-relay/members.json ./share/issuetrace-relay 8400
-   ```
-
-   Windows 可从解压目录用 PowerShell 启动。提前创建 `C:\RelayData` 并放入 `members.json`，限制数据目录的访问权限。
-
-   ```powershell
-   .\bin\issuetrace-relay.exe C:\RelayData\relay.sqlite3 C:\RelayData\members.json .\share\issuetrace-relay 8400
-   ```
-
-4. 在服务机器访问 `http://127.0.0.1:8400`，用成员令牌进入。团队访问时，在同一台机器用 HTTPS 反向代理连接该端口。例如用 Caddy 将团队域名代理到 `127.0.0.1:8400`。浏览器刷新后需要重新输入令牌。更新成员或撤销令牌后重启服务使配置生效。
-
-备份时使用 SQLite 的在线备份命令，例如 `sqlite3 relay.sqlite3 '.backup relay-backup.sqlite3'`，并单独保存成员配置。升级时停机、备份，解压新版到新目录，用原数据库和配置重新启动。
+| 启动提示成员配置无效 | JSON 是否为 UTF-8、占位值是否全部替换、ID 和令牌哈希是否有重复、是否至少保留一位人工成员 |
+| 提示端口绑定失败 | 是否已有进程占用该本机端口。改端口时同步更新健康检查与代理 |
+| 提示无法打开数据库 | 数据目录是否已创建，服务账号能否在数据库目录创建文件 |
+| 网页提示 401 | 是否输入原始令牌，令牌轮换后服务是否重启 |
+| 本机健康，其他设备访问失败 | 检查 DNS、代理 HTTPS 端口、代理目标、客户端 CA 信任 |
 
 ## 处理事件
 
@@ -50,19 +290,47 @@ CLI 使用 Python 3.8+。仅启动服务和使用 Web 界面时，Python 可选�
 
 ## CLI
 
-先设置 `ISSUETRACE_RELAY_TOKEN`。配置 `ISSUETRACE_RELAY_URL` 可连接团队 HTTPS 地址。命令返回 JSON。每次编辑先读当前 `revision`。遇到 HTTP 409 时重新读取事件再决定下一步。
-在 Windows 上使用 `py -3 .\bin\issuetrace-relay-cli` 作为命令入口。
+先设置 `ISSUETRACE_RELAY_TOKEN`。配置 `ISSUETRACE_RELAY_URL` 可连接团队 HTTPS 地址。默认地址是 `http://127.0.0.1:8400`。URL 填写基础地址，命令会自动追加 API 路径。命令输出 JSON。每次编辑先读当前 `revision`。遇到 HTTP 409 时重新读取事件再决定下一步。
+
+在 Linux 或 macOS 的包目录中运行下列命令：
 
 ```sh
+export ISSUETRACE_RELAY_URL='https://relay.team.internal'
+printf '请输入 Relay 原始令牌后回车\n'
+read -r -s ISSUETRACE_RELAY_TOKEN
+export ISSUETRACE_RELAY_TOKEN
 ./bin/issuetrace-relay-cli context
 ./bin/issuetrace-relay-cli submit --title "退款回调超时" --queue payments --tag 回调
-./bin/issuetrace-relay-cli show 1
-printf '%s' '{"type":"claim","revision":0,"checkpointMinutes":120}' |
-  ./bin/issuetrace-relay-cli act 1
-printf '%s' '{"type":"progress","revision":1,"text":"已确认回调超时"}' |
-  ./bin/issuetrace-relay-cli act 1
 ./bin/issuetrace-relay-cli list --followup
 ```
+
+在 Windows 的包目录中，用 PowerShell 7.1+ 执行下列命令。已安装 Python 但缺少 `py` 启动器时用 `python` 运行同一脚本。[PowerShell 令牌输入参数](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.utility/read-host#-maskinput)
+
+```powershell
+$env:ISSUETRACE_RELAY_URL = 'https://relay.team.internal'
+$env:ISSUETRACE_RELAY_TOKEN = Read-Host 'Relay 原始令牌' -MaskInput
+py -3 .\bin\issuetrace-relay-cli context
+py -3 .\bin\issuetrace-relay-cli submit --title '退款回调超时' --queue payments --tag 回调
+py -3 .\bin\issuetrace-relay-cli list --followup
+```
+
+例如新建事件返回 ID `42` 且当前 `revision` 为 `0`。人工成员可用 `act` 认领，并通过标准输入传入操作 JSON。其他操作采用相同方式。先查看实际 ID 和最新版本。
+
+```sh
+./bin/issuetrace-relay-cli show 42
+printf '%s' '{"type":"claim","revision":0,"checkpointMinutes":120}' |
+  ./bin/issuetrace-relay-cli act 42
+```
+
+PowerShell 中的等效操作：
+
+```powershell
+py -3 .\bin\issuetrace-relay-cli show 42
+@{ type = 'claim'; revision = 0; checkpointMinutes = 120 } |
+    ConvertTo-Json -Compress | py -3 .\bin\issuetrace-relay-cli act 42
+```
+
+用完 CLI 后，在 Linux 或 macOS 运行 `unset ISSUETRACE_RELAY_TOKEN`，在 PowerShell 运行 `Remove-Item Env:ISSUETRACE_RELAY_TOKEN`。
 
 API 的成员与队列查询是 `GET /api/v1/context`。事件列表、创建和详情使用 `GET/POST /api/v1/events` 与 `GET /api/v1/events/{id}`。处理操作使用 `POST /api/v1/events/{id}/actions`，传入 `type` 与当前 `revision`。列表返回 `nextBefore` 时可用 `?before=...` 加载下一页。
 

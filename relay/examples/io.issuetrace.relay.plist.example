@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>io.issuetrace.relay</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/relay/Apps/IssueTrace-Relay-0.1.1-macos-arm64/bin/issuetrace-relay</string>
+        <string>/Users/relay/Library/Application Support/IssueTrace Relay/relay.sqlite3</string>
+        <string>/Users/relay/Library/Application Support/IssueTrace Relay/members.json</string>
+        <string>/Users/relay/Apps/IssueTrace-Relay-0.1.1-macos-arm64/share/issuetrace-relay</string>
+        <string>8400</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/Users/relay/Library/Application Support/IssueTrace Relay/runtime.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/relay/Library/Application Support/IssueTrace Relay/runtime-error.log</string>
+</dict>
+</plist>
