@@ -11,7 +11,7 @@ Desk 可独立离线使用，无需账号或服务端。个人数据保存在本
 - **IssueTrace Relay（团队事件箱）**是团队服务的正式名称，替代设计中的临时名称 Box，负责提交、分流、认领、接力、跟催和结案。
 - **IssueTrace CLI** 的本地命令已在开发构建提供，使用 `issuetrace-cli local …`。团队命令随 Relay 交付。`issuetrace-cli` 可避免在不区分大小写的文件系统上与桌面程序名冲突。
 
-当前提供 Desk、首批本地 CLI 命令和 Relay 0.2.0 服务预览。Relay 提供 Web、JSON API、团队 CLI 与 SQLite 持久化。[Relay 部署文档](relay/README.md)包含 Windows、Linux、macOS 的启动命令、成员配置和 HTTPS 示例。Desk 便携包与 Relay 服务包分别构建和发布。
+当前提供 Desk、首批本地 CLI 命令和 Relay 0.3.0 服务预览。Relay 提供 Web、JSON API、团队 CLI 与 SQLite 持久化。[Relay 部署文档](relay/README.md)包含 Windows、Linux、macOS 的启动命令、成员配置和 HTTPS 示例。Desk 便携包与 Relay 服务包分别构建和发布。
 
 Desk、Relay 和 CLI 统一遵循 [开源策略](docs/open-source-policy.md)。Relay 必须可用开源组件自托管。本地命令和核心团队流程无需闭源 AI、商业 SDK 或付费服务。
 

@@ -13,13 +13,13 @@ const actions = {
   return: ["退回分组待认领", "group", "分组"],
   complete: ["结案", "text", "结论"]
 };
-let token = "";
 let context;
 let visibleEvent;
 let lastOpenedEvent;
 let listScroll = 0;
 let listReady = false;
-let nextBefore;
+let nextCursor;
+let filterTimer;
 let listSequence = 0;
 let detailSequence = 0;
 let adminBusy = false;
@@ -36,8 +36,9 @@ function announce(text, error = false) {
   $("notice").classList.toggle("alert", error);
 }
 
-async function api(path, body) {
-  const headers = {Authorization: "Bearer " + token};
+async function api(path, body, bearer) {
+  const headers = {};
+  if (bearer) headers.Authorization = "Bearer " + bearer;
   if (body) headers["Content-Type"] = "application/json";
   const response = await fetch("/api/v1" + path, {
     method: body ? "POST" : "GET", headers, body: body && JSON.stringify(body)
@@ -69,10 +70,16 @@ function groupLabel(id) {
 
 function setContext(data) {
   context = data;
-  const filter = $("group-filter");
-  const previous = filter.value;
-  options(filter, [["", "全部分组"], ...Object.entries(context.groupLabels)]);
-  if (Object.hasOwn(context.groupLabels, previous)) filter.value = previous;
+  for (const [id, values] of [
+    ["group-filter", [["", "全部分组"], ...Object.entries(context.groupLabels)]],
+    ["owner-filter", [["", "全部处理人"], ...context.members.map(member => [member.id, member.label])]]
+  ]) {
+    const filter = $(id);
+    const previous = filter.value;
+    options(filter, values);
+    if (values.some(([value]) => value === previous)) filter.value = previous;
+  }
+  options($("available-tags"), (context.tags || []).map(tag => [tag, tag]));
 }
 
 function plainClick(event) {
@@ -85,49 +92,95 @@ function eventRow(event) {
   const link = node("a", undefined, "event-title");
   link.href = "#/events/" + event.id;
   row.addEventListener("click", click => {
-    if (!plainClick(click)) return;
+    if (!plainClick(click) || click.target.closest(".event-new-tab")) return;
     click.preventDefault();
     navigate(link.hash, {fromList: true});
   });
   const heading = node("th");
   heading.scope = "row";
   link.title = event.title;
-  link.append(node("span", event.title, "cell-text event-name"));
+  const firstLine = node("span", undefined, "event-first-line");
+  firstLine.append(node("span", "#" + event.id, "event-id"), node("span", event.title, "cell-text event-name"));
+  link.append(firstLine);
+  const latest = event.status === "completed" ? event.conclusion : event.progress;
+  if (latest) link.append(node("span", latest, "cell-text compact-update"));
   if (event.tags.length) {
     const tags = node("span", event.tags.join(" · "), "cell-text event-tags");
     tags.title = event.tags.join("、");
     link.append(tags);
   }
-  heading.append(link);
+  const newTab = node("a", "新标签页", "event-new-tab");
+  newTab.href = link.href;
+  newTab.target = "_blank";
+  newTab.rel = "noopener";
+  newTab.setAttribute("aria-label", "在新标签页打开 " + event.title);
+  const eventLinks = node("div", undefined, "event-links");
+  eventLinks.append(link, newTab);
+  heading.append(eventLinks);
 
   const status = node("td", undefined, "event-status");
   const statusLine = node("span", undefined, "status-line");
-  statusLine.append(node("span", statusLabels[event.status]));
+  statusLine.append(statusBadge(event.status));
   if (Object.values(event.followup).some(Boolean)) {
     statusLine.append(node("span", "跟催", "event-followup"));
   }
   status.append(statusLine);
 
-  const cell = (text, className) => {
+  const cell = (text, className, secondary) => {
     const column = node("td", undefined, className);
     const value = node("span", text, "cell-text");
     value.title = text;
     column.append(value);
+    if (secondary) column.append(secondary);
     return column;
   };
   const dwell = event.status === "completed" ? "—" : formatDwell(event.dwellSeconds);
-  row.append(heading, status, cell(groupLabel(event.group), "event-group"),
-    cell(event.owner ? member(event.owner) : "—", "event-owner"), cell(dwell, "event-dwell"));
+  const dates = node("td", undefined, "event-dates");
+  dates.append(datedLine("提交", event.createdAt), datedLine("结束", event.completedAt));
+  const update = node("td", undefined, "event-recent");
+  update.append(timeElement(event.updatedAt, true));
+  row.append(heading, status, cell(latest || "—", "event-update"),
+    cell(groupLabel(event.group), "event-group"), cell(event.owner ? member(event.owner) : "—", "event-owner"),
+    cell(member(event.reporter), "event-reporter"),
+    cell("停留 " + dwell, "event-effort", node("span", "实耗 " + event.effortMinutes + " 分", "cell-text meta")),
+    dates, update);
   return row;
 }
 
 async function loadList(append = false) {
+  clearTimeout(filterTimer);
   const sequence = ++listSequence;
+  $("event-list").removeAttribute("aria-busy");
+  $("more").disabled = false;
+  const from = $("date-from").value;
+  const until = $("date-until").value;
+  const error = $("filter-error");
+  error.hidden = !from || !until || from <= until;
+  if (!error.hidden) {
+    error.textContent = "结束日期应等于或晚于起始日期。";
+    $("more").disabled = true;
+    return;
+  }
   const query = new URLSearchParams();
-  if ($("status-filter").value) query.set("status", $("status-filter").value);
-  if ($("group-filter").value) query.set("group", $("group-filter").value);
+  for (const [id, field] of [
+    ["status-filter", "status"], ["group-filter", "group"], ["owner-filter", "owner"],
+    ["tag-filter", "tag"], ["title-filter", "q"]
+  ]) {
+    const value = $(id).value.trim();
+    if (value) query.set(field, value);
+  }
+  const [sort, order] = $("sort-filter").value.split(":");
+  query.set("sort", sort);
+  query.set("order", order);
   if ($("followup-filter").checked) query.set("followup", "1");
-  if (append && nextBefore) query.set("before", nextBefore);
+  if (from || until) query.set("dateField", $("date-filter").value);
+  if (from) query.set("from", new Date(from + "T00:00:00").getTime() / 1000);
+  if (until) {
+    const end = new Date(until + "T00:00:00");
+    end.setDate(end.getDate() + 1);
+    query.set("until", end.getTime() / 1000);
+  }
+  if (append && nextCursor) query.set("cursor", nextCursor);
   const table = $("event-list");
   table.setAttribute("aria-busy", "true");
   $("more").disabled = true;
@@ -138,8 +191,8 @@ async function loadList(append = false) {
     const rows = result.events.map(eventRow);
     if (append) list.append(...rows);
     else list.replaceChildren(...rows);
-    nextBefore = result.nextBefore;
-    $("more").hidden = !nextBefore;
+    nextCursor = result.nextCursor;
+    $("more").hidden = !nextCursor;
     $("list-empty").hidden = list.rows.length > 0;
     listReady = true;
   } catch (error) {
@@ -153,7 +206,29 @@ async function loadList(append = false) {
 }
 
 const formatTime = unix => new Date(unix * 1000).toLocaleString("zh-CN");
+const shortTime = new Intl.DateTimeFormat("zh-CN", {
+  month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23"
+});
 const minutes = seconds => Math.floor(seconds / 60);
+
+function timeElement(unix, compact = false) {
+  if (unix == null) return node("span", "—");
+  const date = new Date(unix * 1000);
+  const value = node("time", compact ? shortTime.format(date) : formatTime(unix));
+  value.dateTime = date.toISOString();
+  if (compact) value.title = formatTime(unix);
+  return value;
+}
+
+function datedLine(label, unix) {
+  const line = node("div", undefined, "date-line");
+  line.append(node("span", label, "date-label"), timeElement(unix, true));
+  return line;
+}
+
+function statusBadge(status) {
+  return node("span", statusLabels[status], "status-badge status-" + status);
+}
 
 function formatDwell(seconds) {
   const elapsed = minutes(seconds);
@@ -251,44 +326,139 @@ function actionForm(event, availableActions) {
   return form;
 }
 
-function detailHeading(text) {
+function detailHeading(text, container = $("detail")) {
   const title = node("h1", text);
   title.id = "detail-heading";
   title.tabIndex = -1;
-  $("detail").replaceChildren(title);
+  container.replaceChildren(title);
   return title;
+}
+
+function eventPipeline(event) {
+  const pipeline = node("ol", undefined, "event-pipeline");
+  pipeline.tabIndex = 0;
+  pipeline.setAttribute("aria-label", "事件处理流程");
+  const step = (label, state, body) => {
+    const item = node("li", undefined, "pipeline-step pipeline-" + state);
+    if (state === "current") item.setAttribute("aria-current", "step");
+    item.append(node("strong", label), body);
+    pipeline.append(item);
+  };
+  const submitted = node("div", undefined, "meta");
+  submitted.append(member(event.reporter), node("br"), timeElement(event.createdAt, true));
+  step("已提交", "done", submitted);
+  event.stages.forEach((stage, index) => {
+    const body = node("div", undefined, "meta");
+    body.append(node("div", member(stage.owner), "pipeline-worker"),
+      timeElement(stage.startedAt, true), " → ", stage.endedAt ? timeElement(stage.endedAt, true) : "当前",
+      node("div", "实耗 " + stage.effortMinutes + " 分钟"));
+    step(stage.endedAt ? index === 0 ? "认领处理" : "接力处理" : "当前处理中",
+      stage.endedAt ? "done" : "current", body);
+  });
+  if (event.status === "queued" || event.offer) {
+    const body = event.offer
+      ? node("div", member(event.offer.recipient), "meta")
+      : node("div", groupLabel(event.group), "meta");
+    step(event.offer ? "待接手" : "待认领", event.status === "queued" ? "current" : "pending", body);
+  }
+  step(event.completedAt ? "已结案" : "结案", event.completedAt ? "current" : "pending",
+    event.completedAt ? timeElement(event.completedAt, true) : node("div", "未结束", "meta"));
+  return pipeline;
+}
+
+async function downloadMaterial(id, button) {
+  button.disabled = true;
+  try {
+    const response = await fetch("/api/v1/events/" + id + "/material");
+    if (response.status === 403) throw new Error("处理人已变更，请刷新详情后重试。");
+    if (response.status === 401) throw new Error("登录已失效，请重新登录后下载。");
+    if (!response.ok) throw new Error("下载处理材料失败。");
+    const filename = /filename=(IssueTrace-Relay-\d+-r\d+\.zip)$/.exec(response.headers.get("Content-Disposition"))?.[1];
+    const url = URL.createObjectURL(await response.blob());
+    const link = node("a");
+    link.href = url;
+    link.download = filename || "IssueTrace-Relay-" + id + ".zip";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+  } catch (error) {
+    announce(error.message, true);
+  } finally {
+    button.disabled = false;
+  }
 }
 
 function renderEvent(event) {
   const detail = $("detail");
-  const title = detailHeading(event.title);
+  const summary = node("section", undefined, "panel detail-summary");
+  const title = detailHeading(event.title, summary);
+  detail.replaceChildren(summary);
   document.title = event.title + " · IssueTrace Relay";
-  detail.append(node("p", [
-    "#" + event.id, statusLabels[event.status], "分组 " + groupLabel(event.group), "提交人 " + member(event.reporter),
-    event.owner && "处理人 " + member(event.owner), ...event.tags
-  ].filter(Boolean).join(" · "), "meta"));
-  detail.append(node("p", "当前停留 " + minutes(event.dwellSeconds) + " 分钟 · 累计实际耗时 " + event.effortMinutes + " 分钟"));
-  if (event.description) detail.append(node("h2", "事件描述"), node("p", event.description, "note"));
-  if (event.offer) detail.append(node("p", "待 " + member(event.offer.recipient) + " 接手，期限 " + formatTime(event.offer.dueAt)));
-  if (event.conclusion) detail.append(node("h2", "结论"), node("p", event.conclusion, "note"));
+  const caption = node("div", undefined, "detail-caption");
+  caption.append(node("span", "#" + event.id, "event-id"), statusBadge(event.status));
+  if (Object.values(event.followup).some(Boolean)) caption.append(node("span", "需跟催", "event-followup"));
+  if (event.owner === context.actor ||
+      (event.status === "completed" && event.stages.at(-1)?.owner === context.actor)) {
+    const download = node("button", "下载处理材料", "download-link");
+    download.type = "button";
+    download.addEventListener("click", () => downloadMaterial(event.id, download));
+    caption.append(download);
+  }
+  summary.prepend(caption);
+  const facts = node("dl", undefined, "detail-facts");
+  for (const [label, value] of [
+    ["分组", groupLabel(event.group)], ["提交人", member(event.reporter)],
+    ["当前处理人", event.owner ? member(event.owner) : "—"],
+    ["提交时间", timeElement(event.createdAt)], ["结束时间", timeElement(event.completedAt)],
+    ["最后更新", timeElement(event.updatedAt)],
+    ["标签", event.tags.length ? event.tags.join("、") : "—"],
+    ["当前停留", event.status === "completed" ? "—" : formatDwell(event.dwellSeconds)],
+    ["累计实际耗时", event.effortMinutes + " 分钟"]
+  ]) {
+    const fact = node("div");
+    const content = node("dd");
+    content.append(value);
+    fact.append(node("dt", label), content);
+    facts.append(fact);
+  }
+  summary.append(facts);
+
+  const layout = node("div", undefined, "detail-layout");
+  const main = node("div", undefined, "detail-stack detail-main");
+  const side = node("div", undefined, "detail-stack detail-side");
+  const panel = (column, label, content) => {
+    const section = node("section", undefined, "panel");
+    section.append(node("h2", label), content);
+    column.append(section);
+  };
+  panel(main, "事件流程", eventPipeline(event));
+  panel(main, "事件描述", event.description ? node("p", event.description, "note") : node("p", "暂无描述", "meta"));
+  if (event.progress) panel(main, "最新进展", node("p", event.progress, "note"));
+  if (event.conclusion) panel(main, "事件结论", node("p", event.conclusion, "note"));
+  if (event.offer) {
+    const offer = node("p", "待 " + member(event.offer.recipient) + " 接手 · 截止 ");
+    offer.append(timeElement(event.offer.dueAt));
+    panel(side, "接力邀请", offer);
+  }
   const controls = available(event);
-  if (controls.length) detail.append(node("h2", "处理事件"), actionForm(event, controls));
-  if (event.stages.length) {
-    const stages = node("ol", undefined, "history");
-    for (const stage of event.stages) {
-      stages.append(node("li", member(stage.owner) + " · " + formatTime(stage.startedAt) + " → "
-        + (stage.endedAt ? formatTime(stage.endedAt) : "处理中") + " · 实际 " + stage.effortMinutes + " 分钟"));
-    }
-    detail.append(node("h2", "处理阶段"), stages);
-  }
+  if (controls.length) panel(side, "处理事件", actionForm(event, controls));
   if (event.history.length) {
-    const history = node("ol", undefined, "history");
+    const history = node("ol", undefined, "event-timeline");
     for (const entry of event.history.toReversed()) {
-      history.append(node("li", formatTime(entry.at) + " · " + member(entry.actor) + " · "
-        + (actions[entry.type]?.[0] || entry.type) + (entry.text ? "\n" + entry.text : ""), "note"));
+      const item = node("li");
+      const meta = node("div", undefined, "meta");
+      meta.append(member(entry.actor), " · ", timeElement(entry.at));
+      item.append(node("strong", actions[entry.type]?.[0] || entry.type), meta);
+      if (entry.text) item.append(node("p", entry.text, "note"));
+      history.append(item);
     }
-    detail.append(node("h2", "处理记录"), history);
+    panel(main, "处理记录", history);
   }
+  layout.append(main);
+  if (side.childElementCount) {
+    layout.classList.add("has-sidebar");
+    layout.append(side);
+  }
+  detail.append(layout);
   title.focus();
 }
 
@@ -485,28 +655,72 @@ $("login-form").addEventListener("submit", async event => {
   event.preventDefault();
   const button = $("login-form").querySelector("button");
   button.disabled = true;
-  token = $("token").value.trim();
+  let sessionCreated = false;
   try {
-    setContext(await api("/context"));
+    await api("/session", {}, $("token").value.trim());
+    sessionCreated = true;
     $("token").value = "";
-    $("identity").textContent = member(context.actor);
-    $("login").hidden = true;
-    $("logout").hidden = false;
-    $("open-admin").hidden = context.role !== "admin";
-    $("workspace").hidden = false;
-    await showRoute();
+    await enterWorkspace(await api("/context"));
   } catch (error) {
-    token = "";
-    announce(error.message, true);
+    announce(error.status === 401
+      ? sessionCreated ? "浏览器未接受登录会话，请使用 HTTPS 或本机地址，并确认已允许 Cookie。" : "访问令牌无效。"
+      : error.message, true);
   } finally {
     button.disabled = false;
   }
 });
-$("logout").addEventListener("click", () => location.reload());
-$("status-filter").addEventListener("change", () => loadList());
-$("group-filter").addEventListener("change", () => loadList());
-$("followup-filter").addEventListener("change", () => loadList());
+
+async function enterWorkspace(data) {
+  setContext(data);
+  $("identity").textContent = member(context.actor) + (context.role === "admin" ? " · 管理员" : "");
+  $("login").hidden = true;
+  $("logout").hidden = false;
+  $("open-admin").hidden = context.role !== "admin";
+  $("workspace").hidden = false;
+  await showRoute();
+}
+
+$("logout").addEventListener("click", async () => {
+  const button = $("logout");
+  button.disabled = true;
+  try {
+    await api("/session/logout", {});
+    location.reload();
+  } catch (error) {
+    announce(error.message, true);
+    button.disabled = false;
+  }
+});
+$("list-filters").addEventListener("submit", event => {
+  event.preventDefault();
+  loadList();
+});
+$("list-filters").addEventListener("reset", () => setTimeout(() => {
+  announce("");
+  loadList();
+}));
+$("list-filters").addEventListener("change", event => {
+  if (event.target.type !== "search") loadList();
+});
+for (const id of ["title-filter", "tag-filter"]) {
+  $(id).addEventListener("input", event => {
+    if (event.isComposing) return;
+    clearTimeout(filterTimer);
+    ++listSequence;
+    $("more").disabled = true;
+    filterTimer = setTimeout(() => loadList(), 260);
+  });
+}
 $("more").addEventListener("click", () => loadList(true));
+
+(async () => {
+  try {
+    await enterWorkspace(await api("/context"));
+  } catch (error) {
+    $("login").hidden = false;
+    if (error.status !== 401) announce(error.message, true);
+  }
+})();
 $("open-submit").addEventListener("click", async () => {
   const button = $("open-submit");
   button.disabled = true;

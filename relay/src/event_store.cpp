@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <mutex>
 #include <utility>
 
@@ -292,30 +293,72 @@ Json EventStore::submit(const std::string& actor, const Json& input) {
     return result;
 }
 
-Json EventStore::list(std::int64_t before, std::string_view status, std::string_view group, bool followup) {
+Json EventStore::list(const EventListQuery& query) {
+    const auto column = [](EventTime field) -> std::string {
+        switch (field) {
+        case EventTime::created: return "created_at";
+        case EventTime::updated: return "updated_at";
+        case EventTime::completed: return "completed_at";
+        case EventTime::id: return "id";
+        }
+        throw std::logic_error("Unknown event time field");
+    };
+    auto key = column(query.sort);
+    if (query.sort == EventTime::completed) {
+        // Keep unfinished events after finished events in both sort directions.
+        const auto missing = query.ascending ? std::numeric_limits<Timestamp>::max() : -1;
+        key = "COALESCE(completed_at," + std::to_string(missing) + ")";
+    }
+    const auto direction = query.ascending ? " ASC" : " DESC";
+    const auto range = column(query.range);
+    std::string sql =
+        "WITH candidates AS ("
+        "SELECT e.id,e.created_at,MAX(e.created_at,COALESCE(a.time,e.created_at)) AS updated_at,"
+        "CASE WHEN json_extract(a.payload,'$.type')='complete' THEN a.time END AS completed_at "
+        "FROM events e LEFT JOIN actions a ON a.event_id=e.id AND a.revision=("
+        "SELECT MAX(revision) FROM actions WHERE event_id=e.id) "
+        "WHERE (?1='' OR instr(lower(e.title),lower(?1))>0) "
+        "AND (?2='' OR EXISTS (SELECT 1 FROM json_each(e.tags) WHERE value=?2))) "
+        "SELECT id," + key + " AS sort_key FROM candidates WHERE 1=1";
+    if (query.from) sql += " AND " + range + ">=?3";
+    if (query.until) sql += " AND " + range + "<?4";
+    if (query.cursor) sql += " AND (" + key + ",id)" + (query.ascending ? ">" : "<") + "(?5,?6)";
+    sql += " ORDER BY sort_key" + std::string(direction) + ",id" + direction;
+
     std::scoped_lock guard(impl_->mutex);
     Transaction transaction(impl_->db, false);
-    Statement rows(impl_->db, "SELECT id FROM events WHERE id<? ORDER BY id DESC LIMIT 101");
-    rows.bind(1, before);
+    Statement rows(impl_->db, sql.c_str());
+    rows.bind(1, query.title);
+    rows.bind(2, query.tag);
+    if (query.from) rows.bind(3, *query.from);
+    if (query.until) rows.bind(4, *query.until);
+    if (query.cursor) {
+        rows.bind(5, query.cursor->first);
+        rows.bind(6, query.cursor->second);
+    }
     Json events = Json::array();
-    Json next;
+    Json next, nextCursor;
     const auto at = currentTime();
-    int scanned = 0;
-    std::int64_t last = 0;
+    std::int64_t lastId = 0;
+    Timestamp lastKey = 0;
     while (rows.next()) {
-        if (++scanned > 100) {
-            next = last;
+        const auto id = rows.number(0);
+        auto event = present(impl_->load(id, false), at, false);
+        if (!query.status.empty() && event.at("status") != query.status) continue;
+        if (!query.group.empty() && event.at("group") != query.group) continue;
+        if (!query.owner.empty() && event.at("owner") != query.owner) continue;
+        if (query.followup && std::ranges::none_of(event.at("followup"),
+                [](const Json& value) { return value == true; })) continue;
+        if (events.size() == 100) {
+            if (query.sort == EventTime::id && !query.ascending) next = lastId;
+            nextCursor = std::to_string(lastKey) + ":" + std::to_string(lastId);
             break;
         }
-        last = rows.number(0);
-        auto event = present(impl_->load(last, false), at, false);
-        if (!status.empty() && event.at("status") != status) continue;
-        if (!group.empty() && event.at("group") != group) continue;
-        if (followup && std::ranges::none_of(event.at("followup"),
-                [](const Json& value) { return value == true; })) continue;
+        lastId = id;
+        lastKey = rows.number(1);
         events.push_back(std::move(event));
     }
-    return {{"events", std::move(events)}, {"nextBefore", std::move(next)}};
+    return {{"events", std::move(events)}, {"nextBefore", std::move(next)}, {"nextCursor", std::move(nextCursor)}};
 }
 
 Json EventStore::show(std::int64_t id) {

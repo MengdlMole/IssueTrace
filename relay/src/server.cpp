@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "event_store.hpp"
+#include "material_export.hpp"
 
 #include <httplib.h>
 #if defined(_WIN32)
@@ -12,7 +13,7 @@
 #endif
 
 #include <charconv>
-#include <climits>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -29,6 +30,8 @@
 namespace {
 
 using issuetrace::relay::EventStore;
+using issuetrace::relay::EventListQuery;
+using issuetrace::relay::EventTime;
 using Json = nlohmann::json;
 using Request = httplib::Request;
 using Response = httplib::Response;
@@ -261,6 +264,80 @@ struct Config {
     }
 };
 
+class BrowserSessions {
+public:
+    explicit BrowserSessions(int port) : cookieName_("issuetrace_relay_" + std::to_string(port)) {}
+
+    const Member& authenticate(const Config& config, const Request& request) {
+        if (request.has_header("Authorization")) return config.authenticate(request);
+        const auto id = cookie(request);
+        std::scoped_lock guard(mutex_);
+        const auto session = sessions_.find(id);
+        if (session != sessions_.end() && session->second.expires > Clock::now()) {
+            const auto member = config.members.find(session->second.memberId);
+            if (member != config.members.end() && sameHash(member->second.tokenHash, session->second.tokenHash))
+                return member->second;
+        }
+        throw Unauthorized("Browser session expired. Sign in again.");
+    }
+
+    void start(const Member& member, const Request& request, Response& response) {
+        const auto id = randomToken();
+        const auto previous = cookie(request);
+        const auto now = Clock::now();
+        std::scoped_lock guard(mutex_);
+        std::erase_if(sessions_, [now](const auto& item) { return item.second.expires <= now; });
+        sessions_.erase(previous);
+        sessions_.emplace(id, Session{member.id, member.tokenHash, now + std::chrono::hours(12)});
+        setCookie(response, id);
+    }
+
+    void end(const Request& request, Response& response) {
+        const auto id = cookie(request);
+        std::scoped_lock guard(mutex_);
+        sessions_.erase(id);
+        setCookie(response, "");
+    }
+
+private:
+    using Clock = std::chrono::steady_clock;
+    struct Session {
+        std::string memberId;
+        std::string tokenHash;
+        Clock::time_point expires;
+    };
+
+    std::string cookie(const Request& request) const {
+        const auto header = request.get_header_value("Cookie");
+        const auto prefix = cookieName_ + '=';
+        auto remaining = std::string_view(header);
+        while (!remaining.empty()) {
+            const auto separator = remaining.find(';');
+            auto field = remaining.substr(0, separator);
+            const auto start = field.find_first_not_of(" \t");
+            if (start != std::string_view::npos) {
+                field.remove_prefix(start);
+                if (field.starts_with(prefix)) {
+                    const auto value = field.substr(prefix.size());
+                    return value.size() == 64 ? std::string(value) : std::string{};
+                }
+            }
+            if (separator == std::string_view::npos) break;
+            remaining.remove_prefix(separator + 1);
+        }
+        return {};
+    }
+
+    void setCookie(Response& response, const std::string& id) const {
+        response.set_header("Set-Cookie", cookieName_ + '=' + id +
+            "; Path=/api/v1/; HttpOnly; Secure; SameSite=Strict" + (id.empty() ? "; Max-Age=0" : ""));
+    }
+
+    std::string cookieName_;
+    std::mutex mutex_;
+    std::map<std::string, Session> sessions_;
+};
+
 void send(Response& response, Json body, int status = 200) {
     response.status = status;
     response.set_content(body.dump(), "application/json; charset=utf-8");
@@ -284,6 +361,58 @@ Json readObject(const Request& request) {
     return result;
 }
 
+EventTime timeField(std::string_view field, EventTime fallback) {
+    if (field.empty()) return fallback;
+    if (field == "created") return EventTime::created;
+    if (field == "updated") return EventTime::updated;
+    if (field == "completed") return EventTime::completed;
+    throw std::invalid_argument("Unknown time field");
+}
+
+std::int64_t timeNumber(std::string_view value) {
+    return value == "0" ? 0 : positiveNumber(value);
+}
+
+EventListQuery listQuery(const Request& request) {
+    EventListQuery query;
+    query.status = request.get_param_value("status");
+    query.group = request.get_param_value("group");
+    query.owner = request.get_param_value("owner");
+    query.tag = request.get_param_value("tag");
+    query.title = request.get_param_value("q");
+    query.sort = timeField(request.get_param_value("sort"), EventTime::id);
+    query.range = timeField(request.get_param_value("dateField"), EventTime::created);
+    const auto order = request.get_param_value("order");
+    const auto followup = request.get_param_value("followup");
+    if ((!query.status.empty() && query.status != "queued" && query.status != "inProgress" && query.status != "completed") ||
+        (!query.group.empty() && !validId(query.group)) || (!query.owner.empty() && !validId(query.owner)) ||
+        (!query.tag.empty() && !validText(query.tag, 80)) || (!query.title.empty() && !validText(query.title, 512)) ||
+        (!order.empty() && order != "asc" && order != "desc") || (!followup.empty() && followup != "1"))
+        throw std::invalid_argument("Invalid filter");
+    query.ascending = order == "asc";
+    query.followup = followup == "1";
+    if (request.has_param("from")) query.from = timeNumber(request.get_param_value("from"));
+    if (request.has_param("until")) query.until = timeNumber(request.get_param_value("until"));
+    if (query.from && query.until && *query.from >= *query.until)
+        throw std::invalid_argument("Invalid time range");
+    if (request.has_param("cursor")) {
+        const auto token = request.get_param_value("cursor");
+        const auto split = token.find(':');
+        if (split == std::string::npos || request.has_param("before"))
+            throw std::invalid_argument("Invalid cursor");
+        const auto key = std::string_view(token).substr(0, split);
+        const auto id = positiveNumber(std::string_view(token).substr(split + 1));
+        const auto value = key == "-1" && query.sort == EventTime::completed && !query.ascending ? -1 : timeNumber(key);
+        query.cursor = std::pair{value, id};
+    } else if (request.has_param("before")) {
+        if (query.sort != EventTime::id || query.ascending)
+            throw std::invalid_argument("Use a cursor with time sorting");
+        const auto id = positiveNumber(request.get_param_value("before"));
+        query.cursor = std::pair{id, id};
+    }
+    return query;
+}
+
 Json normalizedAction(const Json& input) {
     const auto type = input.at("type").get<std::string>();
     Json command{{"type", type}, {"revision", input.at("revision")}};
@@ -295,6 +424,7 @@ Json normalizedAction(const Json& input) {
 
 void serve(EventStore& store, Config& config, const std::filesystem::path& assets, int port) {
     std::shared_mutex configMutex;
+    BrowserSessions sessions(port);
     httplib::Server server;
     server.new_task_queue = [] { return new httplib::ThreadPool(4, 8, 64); };
     server.set_payload_max_length(65536).set_read_timeout(10).set_write_timeout(10);
@@ -343,25 +473,38 @@ void serve(EventStore& store, Config& config, const std::filesystem::path& asset
     server.Get("/health", [](const Request&, Response& response) {
         send(response, {{"ok", true}, {"version", ISSUETRACE_RELAY_VERSION}});
     });
-    server.Get("/api/v1/context", [&](const Request& request, Response& response) {
-        std::shared_lock guard(configMutex);
-        const auto& actor = config.authenticate(request);
+    const auto contextFor = [&](const Member& actor) -> Json {
         auto groups = config.groups;
         for (const auto& id : config.archivedGroups) groups.erase(id);
-        send(response, {{"actor", actor.id}, {"automation", actor.automation},
+        return {{"actor", actor.id}, {"automation", actor.automation},
                         {"role", actor.admin ? "admin" : "user"}, {"members", config.people()},
                         {"groups", groups}, {"queues", groups}, {"groupLabels", config.groups},
-                        {"tags", config.tagList()}});
+                        {"tags", config.tagList()}};
+    };
+    server.Post("/api/v1/session", [&](const Request& request, Response& response) {
+        std::shared_lock guard(configMutex);
+        const auto& actor = config.authenticate(request);
+        sessions.start(actor, request, response);
+        send(response, {{"ok", true}});
+    });
+    server.Post("/api/v1/session/logout", [&](const Request& request, Response& response) {
+        static_cast<void>(readObject(request));
+        sessions.end(request, response);
+        send(response, {{"ok", true}});
+    });
+    server.Get("/api/v1/context", [&](const Request& request, Response& response) {
+        std::shared_lock guard(configMutex);
+        send(response, contextFor(sessions.authenticate(config, request)));
     });
     server.Get("/api/v1/admin", [&](const Request& request, Response& response) {
         std::shared_lock guard(configMutex);
-        if (!config.authenticate(request).admin) throw Forbidden("Administrator access required");
+        if (!sessions.authenticate(config, request).admin) throw Forbidden("Administrator access required");
         send(response, {{"members", config.people()}, {"groups", config.groups},
                         {"archivedGroups", config.archivedGroups}, {"tags", config.tagList()}});
     });
     server.Post("/api/v1/admin", [&](const Request& request, Response& response) {
         std::unique_lock guard(configMutex);
-        const auto& actor = config.authenticate(request);
+        const auto& actor = sessions.authenticate(config, request);
         if (!actor.admin) throw Forbidden("Administrator access required");
         auto updated = config;
         auto result = updated.manage(actor, readObject(request));
@@ -371,20 +514,12 @@ void serve(EventStore& store, Config& config, const std::filesystem::path& asset
     });
     server.Get("/api/v1/events", [&](const Request& request, Response& response) {
         std::shared_lock guard(configMutex);
-        config.authenticate(request);
-        const auto before = request.has_param("before")
-            ? positiveNumber(request.get_param_value("before")) : INT64_MAX;
-        const auto status = request.get_param_value("status");
-        const auto group = request.get_param_value("group");
-        const auto followup = request.get_param_value("followup");
-        if ((!status.empty() && status != "queued" && status != "inProgress" && status != "completed") ||
-            (!group.empty() && !validId(group)) ||
-            (!followup.empty() && followup != "1")) throw std::invalid_argument("Invalid filter");
-        send(response, store.list(before, status, group, followup == "1"));
+        sessions.authenticate(config, request);
+        send(response, store.list(listQuery(request)));
     });
     server.Post("/api/v1/events", [&](const Request& request, Response& response) {
         std::shared_lock guard(configMutex);
-        const auto& actor = config.authenticate(request);
+        const auto& actor = sessions.authenticate(config, request);
         auto input = readObject(request);
         config.normalizeGroup(input);
         if (config.tags) {
@@ -398,12 +533,33 @@ void serve(EventStore& store, Config& config, const std::filesystem::path& asset
     });
     server.Get(R"(/api/v1/events/(\d+))", [&](const Request& request, Response& response) {
         std::shared_lock guard(configMutex);
-        config.authenticate(request);
+        sessions.authenticate(config, request);
         send(response, store.show(positiveNumber(request.matches[1].str())));
+    });
+    server.Get(R"(/api/v1/events/(\d+)/material)", [&](const Request& request, Response& response) {
+        std::shared_lock guard(configMutex);
+        const auto& actor = sessions.authenticate(config, request);
+        const auto id = positiveNumber(request.matches[1].str());
+        const auto event = store.show(id);
+        const auto& stages = event.at("stages");
+        const bool finalHandler = event.at("status") == "completed" && !stages.empty() &&
+            stages.back().at("owner") == actor.id;
+        if (event.at("owner") != actor.id && !finalHandler)
+            throw Forbidden("Only the current or final handler can export this event");
+        const auto group = event.at("group").get<std::string>();
+        const auto label = config.groups.find(group);
+        auto archive = issuetrace::relay::materialArchive(event,
+            label == config.groups.end() ? group : label->second, [&](const std::string& memberId) {
+                const auto member = config.members.find(memberId);
+                return member == config.members.end() ? memberId : member->second.label;
+            });
+        response.set_header("Content-Disposition", "attachment; filename=IssueTrace-Relay-" +
+            std::to_string(id) + "-r" + std::to_string(event.at("revision").get<std::int64_t>()) + ".zip");
+        response.set_content(std::move(archive), "application/zip");
     });
     server.Post(R"(/api/v1/events/(\d+)/actions)", [&](const Request& request, Response& response) {
         std::shared_lock guard(configMutex);
-        const auto& actor = config.authenticate(request);
+        const auto& actor = sessions.authenticate(config, request);
         const auto id = positiveNumber(request.matches[1].str());
         auto input = normalizedAction(readObject(request));
         const auto type = input.at("type").get<std::string>();

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(IssueTraceRelay VERSION 0.2.0 LANGUAGES C CXX)
+project(IssueTraceRelay VERSION 0.3.0 LANGUAGES C CXX)
 
 add_library(issuetrace_relay_workflow STATIC src/workflow.cpp)
 target_compile_features(issuetrace_relay_workflow PUBLIC cxx_std_20)
@@ -35,7 +35,7 @@ FetchContent_Declare(relay_json
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE SOURCE_SUBDIR unused)
 FetchContent_MakeAvailable(relay_http relay_json)
 
-add_executable(issuetrace-relay src/server.cpp src/event_store.cpp)
+add_executable(issuetrace-relay src/server.cpp src/event_store.cpp src/material_export.cpp)
 target_include_directories(issuetrace-relay SYSTEM PRIVATE
     "${relay_http_SOURCE_DIR}" "${relay_json_SOURCE_DIR}/single_include")
 target_compile_definitions(issuetrace-relay PRIVATE
