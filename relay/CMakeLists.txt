@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(IssueTraceRelay VERSION 0.1.2 LANGUAGES C CXX)
+project(IssueTraceRelay VERSION 0.2.0 LANGUAGES C CXX)
 
 add_library(issuetrace_relay_workflow STATIC src/workflow.cpp)
 target_compile_features(issuetrace_relay_workflow PUBLIC cxx_std_20)

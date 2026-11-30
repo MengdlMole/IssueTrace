@@ -8,16 +8,21 @@
 #include <CommonCrypto/CommonDigest.h>
 #else
 #include <openssl/evp.h>
+#include <openssl/rand.h>
 #endif
 
 #include <charconv>
 #include <climits>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <mutex>
+#include <optional>
 #include <regex>
 #include <set>
+#include <shared_mutex>
 #include <tuple>
 #include <utility>
 
@@ -30,6 +35,30 @@ using Response = httplib::Response;
 
 struct Unauthorized final : std::runtime_error { using std::runtime_error::runtime_error; };
 using issuetrace::relay::Forbidden;
+
+std::string hexEncode(const unsigned char (&bytes)[32]) {
+    constexpr char hex[] = "0123456789abcdef";
+    std::string result;
+    result.reserve(64);
+    for (const auto byte : bytes) {
+        result += hex[byte >> 4];
+        result += hex[byte & 15];
+    }
+    return result;
+}
+
+std::string randomToken() {
+    unsigned char bytes[32];
+#if defined(_WIN32)
+    if (BCryptGenRandom(nullptr, bytes, sizeof bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
+        throw std::runtime_error("Cannot generate a token");
+#elif defined(__APPLE__)
+    arc4random_buf(bytes, sizeof bytes);
+#else
+    if (RAND_bytes(bytes, sizeof bytes) != 1) throw std::runtime_error("Cannot generate a token");
+#endif
+    return hexEncode(bytes);
+}
 
 std::string sha256(std::string_view input) {
     unsigned char digest[32];
@@ -52,13 +81,7 @@ std::string sha256(std::string_view input) {
         throw std::runtime_error("SHA-256 failed");
     }
 #endif
-    constexpr char hex[] = "0123456789abcdef";
-    std::string result;
-    for (const auto byte : digest) {
-        result += hex[byte >> 4];
-        result += hex[byte & 15];
-    }
-    return result;
+    return hexEncode(digest);
 }
 
 bool sameHash(std::string_view left, std::string_view right) {
@@ -76,43 +99,89 @@ struct Member {
     std::string label;
     std::string tokenHash;
     bool automation;
+    bool admin;
 };
+
+bool validId(const std::string& id) {
+    static const std::regex pattern("[A-Za-z0-9][A-Za-z0-9_.-]{0,63}");
+    return std::regex_match(id, pattern);
+}
+
+bool validText(const std::string& text, std::size_t limit) {
+    return text.size() <= limit && text.find('\0') == std::string::npos &&
+        text.find_first_not_of(" \t\r\n") != std::string::npos;
+}
+
+Json readConfig(const std::filesystem::path& path) {
+    std::ifstream input(path);
+    if (!input) throw std::runtime_error("Cannot open member configuration");
+    return Json::parse(input);
+}
 
 struct Config {
     std::map<std::string, Member> members;
-    std::map<std::string, std::string> queues;
+    std::map<std::string, std::string> groups;
+    std::set<std::string> archivedGroups;
+    std::optional<std::set<std::string>> tags;
 
-    explicit Config(const std::filesystem::path& path) {
-        std::ifstream input(path);
-        if (!input) throw std::runtime_error("Cannot open member configuration");
-        const auto config = Json::parse(input);
+    explicit Config(const Json& config) {
         const auto& people = config.at("members");
-        const auto& groups = config.at("queues");
-        if (!people.is_array() || people.empty() || !groups.is_object() || groups.empty()) {
-            throw std::invalid_argument("Configure at least one member and one queue");
+        const auto& taxonomy = config.at(config.contains("groups") ? "groups" : "queues");
+        if (!people.is_array() || people.empty() || !taxonomy.is_object() || taxonomy.empty()) {
+            throw std::invalid_argument("Configure at least one member and one group");
         }
-        const std::regex identity("[A-Za-z0-9][A-Za-z0-9_.-]{0,63}");
         const std::regex hash("[a-f0-9]{64}");
         std::set<std::string> hashes;
         bool human = false;
         for (const auto& person : people) {
+            const auto role = person.value("role", std::string("user"));
             Member member{person.at("id").get<std::string>(), person.at("label").get<std::string>(),
-                person.at("tokenSha256").get<std::string>(), person.value("automation", false)};
+                person.at("tokenSha256").get<std::string>(), person.value("automation", false), role == "admin"};
             human |= !member.automation;
-            if (!std::regex_match(member.id, identity) || !std::regex_match(member.tokenHash, hash) ||
-                member.label.empty() || member.label.size() > 128 || !hashes.insert(member.tokenHash).second ||
+            if ((role != "user" && role != "admin") || (member.automation && member.admin) ||
+                !validId(member.id) || !std::regex_match(member.tokenHash, hash) ||
+                !validText(member.label, 128) || !hashes.insert(member.tokenHash).second ||
                 !members.emplace(member.id, member).second) {
                 throw std::invalid_argument("Invalid or duplicate member configuration");
             }
         }
         if (!human) throw std::invalid_argument("Configure at least one human member");
-        for (const auto& [id, description] : groups.items()) {
-            const auto text = description.get<std::string>();
-            if (!std::regex_match(id, identity) || text.empty() || text.size() > 512) {
-                throw std::invalid_argument("Invalid queue or queue description");
+        for (const auto& [id, label] : taxonomy.items()) {
+            const auto text = label.get<std::string>();
+            if (!validId(id) || !validText(text, 512)) {
+                throw std::invalid_argument("Invalid group ID or name");
             }
-            queues.emplace(id, text);
+            groups.emplace(id, text);
         }
+        archivedGroups = config.value("archivedGroups", std::set<std::string>{});
+        for (const auto& id : archivedGroups) {
+            if (!groups.contains(id)) throw std::invalid_argument("Unknown archived group");
+        }
+        if (archivedGroups.size() == groups.size()) throw std::invalid_argument("Keep at least one active group");
+        if (config.contains("tags") && !config.at("tags").is_null()) {
+            tags = config.at("tags").get<std::set<std::string>>();
+            for (const auto& tag : *tags) {
+                if (!validText(tag, 80)) throw std::invalid_argument("Invalid tag");
+            }
+        }
+    }
+
+    Json people(bool includeHashes = false) const {
+        Json result = Json::array();
+        for (const auto& [id, member] : members) {
+            Json person{{"id", id}, {"label", member.label}, {"automation", member.automation},
+                        {"role", member.admin ? "admin" : "user"}};
+            if (includeHashes) person["tokenSha256"] = member.tokenHash;
+            result.push_back(std::move(person));
+        }
+        return result;
+    }
+
+    Json tagList() const { return tags ? Json(*tags) : Json(nullptr); }
+
+    Json stored() const {
+        return {{"groups", groups}, {"archivedGroups", archivedGroups}, {"tags", tagList()},
+                {"members", people(true)}};
     }
 
     const Member& authenticate(const Request& request) const {
@@ -128,10 +197,67 @@ struct Config {
         throw Unauthorized("A valid bearer token is required");
     }
 
-    void requireQueue(const Json& input) const {
-        if (!queues.contains(input.at("queue").get<std::string>())) {
-            throw std::invalid_argument("Unknown queue");
+    void normalizeGroup(Json& input) const {
+        if (input.contains("group")) {
+            if (input.contains("queue") && input.at("group") != input.at("queue"))
+                throw std::invalid_argument("Conflicting group IDs");
+            input["queue"] = input.at("group");
         }
+        const auto id = input.at("queue").get<std::string>();
+        if (!groups.contains(id) || archivedGroups.contains(id)) {
+            throw std::invalid_argument("Unknown or archived group");
+        }
+    }
+
+    Json manage(const Member& actor, const Json& input) {
+        const auto type = input.at("type").get<std::string>();
+        if (type == "addMember" || type == "rotateToken") {
+            const auto id = input.at("id").get<std::string>();
+            const auto token = randomToken();
+            if (type == "addMember") {
+                const auto label = input.at("label").get<std::string>();
+                const auto role = input.at("role").get<std::string>();
+                if (!validId(id) || !validText(label, 128) || (role != "admin" && role != "user"))
+                    throw std::invalid_argument("Invalid member ID, name, or role");
+                if (!members.emplace(id, Member{id, label, sha256(token), false, role == "admin"}).second)
+                    throw issuetrace::relay::Conflict("Member ID already exists");
+            } else {
+                if (id == actor.id) throw std::invalid_argument("Another administrator must rotate your token");
+                if (!members.contains(id)) throw issuetrace::relay::NotFound("Member not found");
+                members.at(id).tokenHash = sha256(token);
+            }
+            return {{"member", id}, {"token", token}};
+        }
+        if (type == "saveGroup") {
+            const auto id = input.at("id").get<std::string>();
+            const auto label = input.at("label").get<std::string>();
+            if (!validId(id) || !validText(label, 512)) throw std::invalid_argument("Invalid group ID or name");
+            if (!input.value("edit", false) && groups.contains(id))
+                throw issuetrace::relay::Conflict("Group ID already exists");
+            groups[id] = label;
+        } else if (type == "archiveGroup" || type == "restoreGroup") {
+            const auto id = input.at("id").get<std::string>();
+            if (!groups.contains(id)) throw issuetrace::relay::NotFound("Group not found");
+            if (type == "archiveGroup") {
+                if (!archivedGroups.contains(id) && groups.size() - archivedGroups.size() == 1)
+                    throw std::invalid_argument("Keep at least one active group");
+                archivedGroups.insert(id);
+            } else {
+                archivedGroups.erase(id);
+            }
+        } else if (type == "addTag" || type == "removeTag") {
+            const auto tag = input.at("tag").get<std::string>();
+            if (!validText(tag, 80)) throw std::invalid_argument("Invalid tag");
+            if (type == "addTag") {
+                if (!tags) tags.emplace();
+                tags->insert(tag);
+            } else if (tags) {
+                tags->erase(tag);
+            }
+        } else {
+            throw std::invalid_argument("Unknown management action");
+        }
+        return {{"ok", true}};
     }
 };
 
@@ -161,13 +287,14 @@ Json readObject(const Request& request) {
 Json normalizedAction(const Json& input) {
     const auto type = input.at("type").get<std::string>();
     Json command{{"type", type}, {"revision", input.at("revision")}};
-    for (const auto* key : {"queue", "recipient", "offerMinutes", "checkpointMinutes", "minutes", "text"}) {
+    for (const auto* key : {"group", "queue", "recipient", "offerMinutes", "checkpointMinutes", "minutes", "text"}) {
         if (input.contains(key)) command[key] = input.at(key);
     }
     return command;
 }
 
-void serve(EventStore& store, const Config& config, const std::filesystem::path& assets, int port) {
+void serve(EventStore& store, Config& config, const std::filesystem::path& assets, int port) {
+    std::shared_mutex configMutex;
     httplib::Server server;
     server.new_task_queue = [] { return new httplib::ThreadPool(4, 8, 64); };
     server.set_payload_max_length(65536).set_read_timeout(10).set_write_timeout(10);
@@ -217,40 +344,71 @@ void serve(EventStore& store, const Config& config, const std::filesystem::path&
         send(response, {{"ok", true}, {"version", ISSUETRACE_RELAY_VERSION}});
     });
     server.Get("/api/v1/context", [&](const Request& request, Response& response) {
+        std::shared_lock guard(configMutex);
         const auto& actor = config.authenticate(request);
-        Json members = Json::array();
-        for (const auto& [id, member] : config.members) {
-            members.push_back({{"id", id}, {"label", member.label}, {"automation", member.automation}});
-        }
+        auto groups = config.groups;
+        for (const auto& id : config.archivedGroups) groups.erase(id);
         send(response, {{"actor", actor.id}, {"automation", actor.automation},
-                        {"members", std::move(members)}, {"queues", config.queues}});
+                        {"role", actor.admin ? "admin" : "user"}, {"members", config.people()},
+                        {"groups", groups}, {"queues", groups}, {"groupLabels", config.groups},
+                        {"tags", config.tagList()}});
+    });
+    server.Get("/api/v1/admin", [&](const Request& request, Response& response) {
+        std::shared_lock guard(configMutex);
+        if (!config.authenticate(request).admin) throw Forbidden("Administrator access required");
+        send(response, {{"members", config.people()}, {"groups", config.groups},
+                        {"archivedGroups", config.archivedGroups}, {"tags", config.tagList()}});
+    });
+    server.Post("/api/v1/admin", [&](const Request& request, Response& response) {
+        std::unique_lock guard(configMutex);
+        const auto& actor = config.authenticate(request);
+        if (!actor.admin) throw Forbidden("Administrator access required");
+        auto updated = config;
+        auto result = updated.manage(actor, readObject(request));
+        store.saveTeamSettings(updated.stored());
+        config = std::move(updated);
+        send(response, std::move(result));
     });
     server.Get("/api/v1/events", [&](const Request& request, Response& response) {
+        std::shared_lock guard(configMutex);
         config.authenticate(request);
         const auto before = request.has_param("before")
             ? positiveNumber(request.get_param_value("before")) : INT64_MAX;
         const auto status = request.get_param_value("status");
+        const auto group = request.get_param_value("group");
         const auto followup = request.get_param_value("followup");
         if ((!status.empty() && status != "queued" && status != "inProgress" && status != "completed") ||
+            (!group.empty() && !validId(group)) ||
             (!followup.empty() && followup != "1")) throw std::invalid_argument("Invalid filter");
-        send(response, store.list(before, status, followup == "1"));
+        send(response, store.list(before, status, group, followup == "1"));
     });
     server.Post("/api/v1/events", [&](const Request& request, Response& response) {
+        std::shared_lock guard(configMutex);
         const auto& actor = config.authenticate(request);
-        const auto input = readObject(request);
-        config.requireQueue(input);
+        auto input = readObject(request);
+        config.normalizeGroup(input);
+        if (config.tags) {
+            const auto tags = input.value("tags", Json::array());
+            if (!tags.is_array()) throw std::invalid_argument("Invalid tags");
+            for (const auto& tag : tags) {
+                if (!config.tags->contains(tag.get<std::string>())) throw std::invalid_argument("Unknown or retired tag");
+            }
+        }
         send(response, store.submit(actor.id, input), 201);
     });
     server.Get(R"(/api/v1/events/(\d+))", [&](const Request& request, Response& response) {
+        std::shared_lock guard(configMutex);
         config.authenticate(request);
         send(response, store.show(positiveNumber(request.matches[1].str())));
     });
     server.Post(R"(/api/v1/events/(\d+)/actions)", [&](const Request& request, Response& response) {
+        std::shared_lock guard(configMutex);
         const auto& actor = config.authenticate(request);
         const auto id = positiveNumber(request.matches[1].str());
-        const auto input = normalizedAction(readObject(request));
+        auto input = normalizedAction(readObject(request));
         const auto type = input.at("type").get<std::string>();
-        if (type == "return") config.requireQueue(input);
+        if (type == "return") config.normalizeGroup(input);
+        input.erase("group");
         if (type == "propose") {
             const auto recipient = config.members.find(input.at("recipient").get<std::string>());
             if (recipient == config.members.end() || (actor.automation && recipient->second.automation)) {
@@ -281,8 +439,9 @@ int run(int argc, Char** argv) try {
     }
     const auto port = argc == 5 ? positiveNumber(std::filesystem::path(argv[4]).string()) : 8400;
     if (port > 65535) throw std::invalid_argument("Invalid port");
-    const Config config(argv[2]);
     EventStore store(argv[1]);
+    const auto stored = store.teamSettings();
+    Config config(stored.is_null() ? readConfig(argv[2]) : stored);
     serve(store, config, argv[3], static_cast<int>(port));
     return 0;
 } catch (const std::exception& error) {

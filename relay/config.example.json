@@ -1,10 +1,10 @@
 {
-  "queues": {
-    "triage": "初次入池，等待分流",
-    "payments": "支付链路和退款回调"
+  "groups": {
+    "triage": "待分流",
+    "payments": "支付与退款"
   },
   "members": [
-    {"id": "alice", "label": "Alice", "tokenSha256": "<填入 Alice 的令牌 SHA-256>"},
+    {"id": "alice", "label": "Alice", "role": "admin", "tokenSha256": "<填入 Alice 的令牌 SHA-256>"},
     {"id": "bob", "label": "Bob", "tokenSha256": "<填入 Bob 的令牌 SHA-256>"},
     {"id": "assistant", "label": "团队助手", "automation": true, "tokenSha256": "<填入助手的令牌 SHA-256>"}
   ]

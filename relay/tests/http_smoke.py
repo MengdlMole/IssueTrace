@@ -30,6 +30,7 @@ with tempfile.TemporaryDirectory(prefix="issuetrace-测试-") as directory:
     config.write_text(json.dumps({
         "queues": {"triage": "Request intake"},
         "members": [{"id": actor, "label": actor.upper(), "automation": actor == "assistant",
+                     "role": "admin" if actor == "alice" else "user",
                      "tokenSha256": hashlib.sha256(token.encode()).hexdigest()}
                     for actor, token in tokens.items()],
     }), encoding="utf-8")
@@ -82,7 +83,7 @@ with tempfile.TemporaryDirectory(prefix="issuetrace-测试-") as directory:
     try:
         assert b"IssueTrace Relay" in call("/")
         assert b"renderEvent" in call("/relay.js")
-        assert b".workspace" in call("/relay.css")
+        assert b"#detail-view" in call("/relay.css")
         call("/api/v1/events", status=401)
         assert call("/api/v1/context", "bob")["actor"] == "bob"
         created = call("/api/v1/events", "assistant",
@@ -126,6 +127,35 @@ with tempfile.TemporaryDirectory(prefix="issuetrace-测试-") as directory:
             text=True, encoding="utf-8",
         )
         assert json.loads(cli_result)["events"][0]["title"] == "支付超时"
+        assert done["group"] == done["queue"] == "triage"
+        admin = "/api/v1/admin"
+        group = {"type": "saveGroup", "id": "payments", "label": "支付业务"}
+        call(admin, status=401)
+        call(admin, "bob", status=403)
+        call(admin, "bob", group, 403)
+        call(admin, "assistant", group, 403)
+        call(admin, "alice", group)
+        call(admin, "alice", group, 409)
+        call(admin, "alice", {"type": "addTag", "tag": "回调"})
+        issued = call(admin, "alice", {"type": "addMember", "id": "carol", "label": "小陈", "role": "user"})
+        tokens["carol"] = issued["token"]
+        assert len(tokens["carol"]) == 64
+        context = call("/api/v1/context", "carol")
+        assert context["role"] == "user" and context["groups"]["payments"] == "支付业务"
+        assert context["tags"] == ["回调"]
+        assert all("tokenSha256" not in member for member in call(admin, "alice")["members"])
+        call("/api/v1/events", "carol", {"title": "No", "group": "payments", "tags": ["未知"]}, 400)
+        payment_event = call("/api/v1/events", "carol",
+                             {"title": "支付回调", "group": "payments", "tags": ["回调"]}, 201)
+        assert [event["id"] for event in call("/api/v1/events?group=payments", "alice")["events"]] == [payment_event["id"]]
+        call(admin, "alice", {"type": "saveGroup", "id": "payments", "label": "支付", "edit": True})
+        call(admin, "alice", {"type": "archiveGroup", "id": "payments"})
+        call(admin, "alice", {"type": "archiveGroup", "id": "triage"}, 400)
+        call("/api/v1/events", "carol", {"title": "No", "group": "payments"}, 400)
+        call(admin, "alice", {"type": "removeTag", "tag": "回调"})
+        tokens["old-carol"] = tokens["carol"]
+        tokens["carol"] = call(admin, "alice", {"type": "rotateToken", "id": "carol"})["token"]
+        call("/api/v1/context", "old-carol", status=401)
     finally:
         stop(process)
     process = start()
@@ -134,5 +164,10 @@ with tempfile.TemporaryDirectory(prefix="issuetrace-测试-") as directory:
         assert restored == done
         assert restored["conclusion"] == "验证通过"
         call(action, "bob", {"type": "progress", "revision": 10, "text": "Too late"}, 409)
+        context = call("/api/v1/context", "carol")
+        assert context["tags"] == [] and "payments" not in context["groups"]
+        assert context["groupLabels"]["payments"] == "支付"
+        assert call(f"/api/v1/events/{payment_event['id']}", "carol")["tags"] == ["回调"]
+        call("/api/v1/context", "old-carol", status=401)
     finally:
         stop(process)

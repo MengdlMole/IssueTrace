@@ -23,10 +23,13 @@ public:
     explicit EventStore(const std::filesystem::path& database);
     ~EventStore();
     [[nodiscard]] nlohmann::json submit(const std::string& actor, const nlohmann::json& input);
-    [[nodiscard]] nlohmann::json list(std::int64_t before, std::string_view status, bool followup);
+    [[nodiscard]] nlohmann::json list(std::int64_t before, std::string_view status,
+                                     std::string_view group, bool followup);
     [[nodiscard]] nlohmann::json show(std::int64_t id);
     [[nodiscard]] nlohmann::json act(std::int64_t id, const std::string& actor,
                                     bool automation, const nlohmann::json& input);
+    [[nodiscard]] nlohmann::json teamSettings();
+    void saveTeamSettings(const nlohmann::json& settings);
 
 private:
     struct Impl;

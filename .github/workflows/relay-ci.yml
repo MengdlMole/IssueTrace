@@ -99,5 +99,15 @@ jobs:
             printf '%s  %s\n' "$digest" "$archive" > "$archive.sha256"
           done
           test "$(find . -mindepth 1 -maxdepth 1 | wc -l)" -eq 10
+          tag_object=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" \
+            --jq '.object | select(.type == "tag").sha')
+          notes=()
+          if [[ -n "$tag_object" ]]; then
+            notes+=(--notes "$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag_object" --jq .message)")
+          fi
           gh release create "$GITHUB_REF_NAME" ./* --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --draft --prerelease --title "IssueTrace Relay $version"
+            --verify-tag --draft --prerelease --title "IssueTrace Relay $version" "${notes[@]}"
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --json isDraft,isPrerelease,assets,url |
+            jq -er 'select(.isDraft and .isPrerelease and (.assets | length == 10)) | "[IssueTrace Relay 草稿](\(.url))"' |
+            tee -a "$GITHUB_STEP_SUMMARY"

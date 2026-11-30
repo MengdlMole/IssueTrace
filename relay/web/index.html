@@ -8,7 +8,7 @@
   <script src="/relay.js" defer></script>
 </head>
 <body>
-<header><div class="shell brand"><strong>IssueTrace Relay</strong><span id="identity"></span><button id="logout" hidden>退出</button></div></header>
+<header><div class="shell brand"><strong>IssueTrace Relay</strong><span id="identity"></span><a id="open-admin" href="#/admin" hidden>团队管理</a><button id="logout" hidden>退出</button></div></header>
 <main class="shell">
   <p id="notice" role="status" aria-live="polite"></p>
   <section id="login" class="panel narrow">
@@ -20,12 +20,13 @@
     </form>
   </section>
   <div id="workspace" hidden>
-    <div class="toolbar"><h1>事件箱</h1><button id="open-submit" class="primary">提交事件</button></div>
-    <div class="workspace">
+    <div id="list-view" hidden>
+      <div class="toolbar"><h1 id="workspace-title" tabindex="-1">事件箱</h1><button id="open-submit" class="primary">提交事件</button></div>
       <section class="panel list" aria-labelledby="list-title">
         <h2 id="list-title">团队事件</h2>
         <div class="toolbar filters">
           <label>状态 <select id="status-filter"><option value="">全部</option><option value="queued">待认领</option><option value="inProgress">处理中</option><option value="completed">已结案</option></select></label>
+          <label>分组 <select id="group-filter"></select></label>
           <label class="checkbox"><input id="followup-filter" type="checkbox">仅需跟催</label>
         </div>
         <table id="event-list" class="events" aria-labelledby="list-title">
@@ -33,7 +34,7 @@
             <tr>
               <th scope="col">事件</th>
               <th scope="col" class="event-status">状态</th>
-              <th scope="col" class="event-queue">队列</th>
+              <th scope="col" class="event-group">分组</th>
               <th scope="col" class="event-owner">处理人</th>
               <th scope="col" class="event-dwell">停留时间</th>
             </tr>
@@ -43,7 +44,47 @@
         <p id="list-empty" class="meta list-empty" role="status" hidden>当前筛选下没有事件。</p>
         <button id="more" hidden>加载更多</button>
       </section>
-      <section class="panel" aria-label="事件详情"><div id="detail"><p>选择一个事件查看详情。</p></div></section>
+    </div>
+    <div id="detail-view" hidden>
+      <a id="back-to-list" class="back-link" href="#/">返回事件列表</a>
+      <section class="panel" id="detail" aria-labelledby="detail-heading"></section>
+    </div>
+    <div id="admin-view" hidden>
+      <a class="back-link" href="#/">返回事件列表</a>
+      <h1 id="admin-heading" tabindex="-1">团队管理</h1>
+      <fieldset id="admin-controls" class="admin-controls" aria-label="管理操作">
+        <section class="panel" aria-labelledby="member-heading">
+          <h2 id="member-heading">成员与密钥</h2>
+          <form id="add-member" class="admin-form">
+            <label>成员 ID <input name="id" required maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}"></label>
+            <label>显示名 <input name="label" required maxlength="128"></label>
+            <label>角色 <select name="role"><option value="user">用户</option><option value="admin">管理员</option></select></label>
+            <button class="primary">新增成员并生成密钥</button>
+          </form>
+          <div id="issued-credential" class="issued-credential" hidden>
+            <label for="issued-token" id="issued-label">访问密钥</label>
+            <div class="admin-line"><input id="issued-token" readonly autocomplete="off" spellcheck="false"><button id="copy-token" type="button">复制</button><button id="hide-token" type="button">关闭</button></div>
+          </div>
+          <ul id="admin-members" class="admin-list"></ul>
+        </section>
+        <section class="panel" aria-labelledby="group-heading">
+          <h2 id="group-heading">分组</h2>
+          <form id="add-group" class="admin-form">
+            <label>分组 ID <input name="id" required maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}"></label>
+            <label>显示名 <input name="label" required maxlength="512"></label>
+            <button class="primary">新增分组</button>
+          </form>
+          <ul id="admin-groups" class="admin-list"></ul>
+        </section>
+        <section class="panel" aria-labelledby="tag-heading">
+          <h2 id="tag-heading">标签</h2>
+          <p class="meta" id="tag-mode" hidden>新增首个标签后，提交事件时只能选择管理员启用的标签。</p>
+          <form id="add-tag" class="admin-form">
+            <label>标签名称 <input name="tag" required maxlength="80"></label><button class="primary">新增标签</button>
+          </form>
+          <ul id="admin-tags" class="admin-list"></ul>
+        </section>
+      </fieldset>
     </div>
   </div>
 </main>
@@ -51,8 +92,9 @@
   <h2 id="submit-title">提交事件</h2>
   <form id="submit-form">
     <label>标题 <input name="title" required maxlength="150"></label>
-    <label>队列 <select name="queue" required></select></label>
-    <label>标签 <input name="tags" placeholder="例如：回调,超时" maxlength="500"></label>
+    <label>分组 <select name="group" required></select></label>
+    <label id="freeform-tags">标签 <input name="tags" placeholder="例如：回调,超时" maxlength="500"></label>
+    <fieldset id="managed-tags" hidden><legend>标签</legend><div id="tag-options"></div></fieldset>
     <label>描述 <textarea name="description" rows="5" maxlength="5000"></textarea></label>
     <p id="submit-error" role="alert"></p>
     <div class="toolbar"><button id="close-submit" type="button">取消</button><button class="primary">提交</button></div>

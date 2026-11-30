@@ -146,7 +146,7 @@ Json present(const Event& event, Timestamp at, bool detail) {
     const auto statusName = owned ? "inProgress" : (status == Status::queued ? "queued" : "completed");
     Json result{
         {"id", event.id}, {"title", event.title}, {"reporter", event.reporter},
-        {"tags", event.tags}, {"queue", workflow.queue()}, {"status", statusName},
+        {"tags", event.tags}, {"group", workflow.queue()}, {"queue", workflow.queue()}, {"status", statusName},
         {"revision", workflow.revision()}, {"createdAt", event.createdAt},
         {"updatedAt", std::max(event.createdAt, event.lastActionAt)},
         {"completedAt", withNullableTime(workflow.completedAt())},
@@ -202,14 +202,16 @@ struct EventStore::Impl {
                 if (!schema.next()) throw std::runtime_error("Cannot read database schema");
                 version = static_cast<int>(schema.number(0));
             }
-            if (version > 1) throw std::runtime_error("Unsupported Relay database schema");
+            if (version > 2) throw std::runtime_error("Unsupported Relay database schema");
             if (version == 0) execute(db,
                 "CREATE TABLE events(id INTEGER PRIMARY KEY,title TEXT NOT NULL,description TEXT NOT NULL,"
                 "reporter TEXT NOT NULL,tags TEXT NOT NULL,created_at INTEGER NOT NULL,initial_queue TEXT NOT NULL);"
                 "CREATE TABLE actions(event_id INTEGER NOT NULL REFERENCES events(id),"
                 "revision INTEGER NOT NULL,actor TEXT NOT NULL,time INTEGER NOT NULL,payload TEXT NOT NULL,"
-                "PRIMARY KEY(event_id,revision));"
-                "PRAGMA user_version=1;");
+                "PRIMARY KEY(event_id,revision));");
+            if (version < 2) execute(db,
+                "CREATE TABLE team_settings(id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);"
+                "PRAGMA user_version=2;");
             transaction.commit();
         } catch (...) {
             sqlite3_close(db);
@@ -251,6 +253,20 @@ struct EventStore::Impl {
 EventStore::EventStore(const std::filesystem::path& database) : impl_(std::make_unique<Impl>(database)) {}
 EventStore::~EventStore() = default;
 
+Json EventStore::teamSettings() {
+    std::scoped_lock guard(impl_->mutex);
+    Statement query(impl_->db, "SELECT value FROM team_settings WHERE id=1");
+    return query.next() ? Json::parse(query.text(0)) : Json(nullptr);
+}
+
+void EventStore::saveTeamSettings(const Json& settings) {
+    std::scoped_lock guard(impl_->mutex);
+    Statement update(impl_->db, "INSERT INTO team_settings(id,value) VALUES(1,?) "
+                               "ON CONFLICT(id) DO UPDATE SET value=excluded.value");
+    update.bind(1, settings.dump());
+    update.next();
+}
+
 Json EventStore::submit(const std::string& actor, const Json& input) {
     const auto title = field(input, "title", 512);
     const auto description = field(input, "description", 16384, false);
@@ -276,7 +292,7 @@ Json EventStore::submit(const std::string& actor, const Json& input) {
     return result;
 }
 
-Json EventStore::list(std::int64_t before, std::string_view status, bool followup) {
+Json EventStore::list(std::int64_t before, std::string_view status, std::string_view group, bool followup) {
     std::scoped_lock guard(impl_->mutex);
     Transaction transaction(impl_->db, false);
     Statement rows(impl_->db, "SELECT id FROM events WHERE id<? ORDER BY id DESC LIMIT 101");
@@ -294,6 +310,7 @@ Json EventStore::list(std::int64_t before, std::string_view status, bool followu
         last = rows.number(0);
         auto event = present(impl_->load(last, false), at, false);
         if (!status.empty() && event.at("status") != status) continue;
+        if (!group.empty() && event.at("group") != group) continue;
         if (followup && std::ranges::none_of(event.at("followup"),
                 [](const Json& value) { return value == true; })) continue;
         events.push_back(std::move(event));

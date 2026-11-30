@@ -18,15 +18,16 @@ def main():
     parser = argparse.ArgumentParser(description="IssueTrace Relay team commands")
     parser.add_argument("--url", default=os.getenv("ISSUETRACE_RELAY_URL", "http://127.0.0.1:8400"))
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("context", help="Show the authenticated actor, queues and members")
+    commands.add_parser("context", help="Show the authenticated actor, groups, tags and members")
     listing = commands.add_parser("list")
     listing.add_argument("--status", choices=["queued", "inProgress", "completed"])
     listing.add_argument("--followup", action="store_true")
+    listing.add_argument("--group")
     listing.add_argument("--before", type=int)
     commands.add_parser("show").add_argument("id", type=int)
     submit = commands.add_parser("submit")
     submit.add_argument("--title", required=True)
-    submit.add_argument("--queue", required=True)
+    submit.add_argument("--group", "--queue", required=True)
     submit.add_argument("--description", default="")
     submit.add_argument("--tag", action="append", default=[])
     act = commands.add_parser("act", help="Read an action JSON object from stdin")
@@ -51,6 +52,8 @@ def main():
             filters["status"] = args.status
         if args.followup:
             filters["followup"] = 1
+        if args.group:
+            filters["group"] = args.group
         if args.before is not None:
             filters["before"] = args.before
         path += "events?" + parse.urlencode(filters)
@@ -58,7 +61,7 @@ def main():
         path += f"events/{args.id}"
     elif args.command == "submit":
         path += "events"
-        payload = {"title": args.title, "queue": args.queue,
+        payload = {"title": args.title, "queue": args.group,
                    "description": args.description, "tags": args.tag}
     elif args.command == "act":
         path += f"events/{args.id}/actions"
