@@ -28,7 +28,19 @@
           <label>状态 <select id="status-filter"><option value="">全部</option><option value="queued">待认领</option><option value="inProgress">处理中</option><option value="completed">已结案</option></select></label>
           <label class="checkbox"><input id="followup-filter" type="checkbox">仅需跟催</label>
         </div>
-        <ul id="events" class="events"></ul>
+        <table id="event-list" class="events" aria-labelledby="list-title">
+          <thead>
+            <tr>
+              <th scope="col">事件</th>
+              <th scope="col" class="event-status">状态</th>
+              <th scope="col" class="event-queue">队列</th>
+              <th scope="col" class="event-owner">处理人</th>
+              <th scope="col" class="event-dwell">停留时间</th>
+            </tr>
+          </thead>
+          <tbody id="events"></tbody>
+        </table>
+        <p id="list-empty" class="meta list-empty" role="status" hidden>当前筛选下没有事件。</p>
         <button id="more" hidden>加载更多</button>
       </section>
       <section class="panel" aria-label="事件详情"><div id="detail"><p>选择一个事件查看详情。</p></div></section>

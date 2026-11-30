@@ -60,8 +60,50 @@ function member(id) {
 }
 
 function markSelected(id) {
-  for (const button of $("events").querySelectorAll("button"))
-    button.setAttribute("aria-current", String(Number(button.dataset.event) === id));
+  for (const row of $("events").rows) {
+    const current = Number(row.dataset.event) === id;
+    row.classList.toggle("is-current", current);
+    row.querySelector("button").setAttribute("aria-current", String(current));
+  }
+}
+
+function eventRow(event) {
+  const row = node("tr");
+  row.dataset.event = event.id;
+  row.addEventListener("click", () => openEvent(event.id, true));
+  const heading = node("th");
+  heading.scope = "row";
+  const button = node("button", undefined, "event-title");
+  button.type = "button";
+  button.setAttribute("aria-controls", "detail");
+  button.title = event.title;
+  button.append(node("span", event.title, "cell-text event-name"));
+  if (event.tags.length) {
+    const tags = node("span", event.tags.join(" · "), "cell-text event-tags");
+    tags.title = event.tags.join("、");
+    button.append(tags);
+  }
+  heading.append(button);
+
+  const status = node("td", undefined, "event-status");
+  const statusLine = node("span", undefined, "status-line");
+  statusLine.append(node("span", statusLabels[event.status]));
+  if (Object.values(event.followup).some(Boolean)) {
+    statusLine.append(node("span", "跟催", "event-followup"));
+  }
+  status.append(statusLine);
+
+  const cell = (text, className) => {
+    const column = node("td", undefined, className);
+    const value = node("span", text, "cell-text");
+    value.title = text;
+    column.append(value);
+    return column;
+  };
+  const dwell = event.status === "completed" ? "—" : formatDwell(event.dwellSeconds);
+  row.append(heading, status, cell(event.queue, "event-queue"),
+    cell(event.owner ? member(event.owner) : "—", "event-owner"), cell(dwell, "event-dwell"));
+  return row;
 }
 
 async function loadList(append = false) {
@@ -70,37 +112,39 @@ async function loadList(append = false) {
   if ($("status-filter").value) query.set("status", $("status-filter").value);
   if ($("followup-filter").checked) query.set("followup", "1");
   if (append && nextBefore) query.set("before", nextBefore);
+  const table = $("event-list");
+  table.setAttribute("aria-busy", "true");
   $("more").disabled = true;
   try {
     const result = await api("/events?" + query);
     if (sequence !== listSequence) return;
     const list = $("events");
-    if (!append) list.replaceChildren();
-    for (const event of result.events) {
-      const button = node("button", event.title, "event");
-      button.dataset.event = event.id;
-      button.append(node("span", [
-        statusLabels[event.status], event.queue, event.owner && member(event.owner),
-        Object.values(event.followup).some(Boolean) && "需跟催", ...event.tags
-      ].filter(Boolean).join(" · "), "meta"));
-      button.addEventListener("click", () => openEvent(event.id, true));
-      const row = node("li");
-      row.append(button);
-      list.append(row);
-    }
+    const rows = result.events.map(eventRow);
+    if (append) list.append(...rows);
+    else list.replaceChildren(...rows);
     nextBefore = result.nextBefore;
     $("more").hidden = !nextBefore;
-    if (!list.children.length) list.append(node("li", "当前筛选下没有事件。", "meta"));
+    $("list-empty").hidden = list.rows.length > 0;
     markSelected(selected);
   } catch (error) {
     if (sequence === listSequence) announce(error.message, true);
   } finally {
-    if (sequence === listSequence) $("more").disabled = false;
+    if (sequence === listSequence) {
+      table.removeAttribute("aria-busy");
+      $("more").disabled = false;
+    }
   }
 }
 
 const formatTime = unix => new Date(unix * 1000).toLocaleString("zh-CN");
 const minutes = seconds => Math.floor(seconds / 60);
+
+function formatDwell(seconds) {
+  const elapsed = minutes(seconds);
+  if (elapsed >= 1440) return Math.floor(elapsed / 1440) + " 天";
+  if (elapsed >= 60) return Math.floor(elapsed / 60) + " 小时";
+  return elapsed ? elapsed + " 分钟" : "刚刚";
+}
 
 function available(event) {
   if (event.status === "completed") return [];
