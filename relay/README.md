@@ -4,16 +4,16 @@ Relay 是独立的团队事件箱。它提供团队 Web、JSON API 和 CLI，同
 
 ## 选择运行包
 
-从 [GitHub Releases](https://github.com/MengdlMole/IssueTrace/releases) 选择 Relay 版本。以下以 `0.3.0` 为例。服务只需在团队选定的主机上运行一份，成员通过浏览器访问。每个 Relay 实例对应一个团队。
+从 [GitHub Releases](https://github.com/MengdlMole/IssueTrace/releases) 选择 Relay 版本。以下以 `0.4.0` 为例。服务只需在团队选定的主机上运行一份，成员通过浏览器访问。每个 Relay 实例对应一个团队。
 
 若版本仍处于草稿阶段，请由有仓库写权限的维护者下载并分发归档及对应的 `.sha256` 文件。
 
 | 服务主机 | 归档 | 运行依赖 |
 |---|---|---|
-| Windows 11 x64 | `IssueTrace-Relay-0.3.0-windows-x86_64.zip` | 系统 UCRT 和 CNG，包内已编译 SQLite |
-| Ubuntu 24.04 x64 | `IssueTrace-Relay-0.3.0-linux-x86_64.tar.gz` | 系统 SQLite 与 OpenSSL 3 |
-| Ubuntu 24.04 arm64 | `IssueTrace-Relay-0.3.0-linux-arm64.tar.gz` | 系统 SQLite 与 OpenSSL 3 |
-| macOS Apple Silicon | `IssueTrace-Relay-0.3.0-macos-arm64.tar.gz` | 系统 SQLite 与 CommonCrypto |
+| Windows 11 x64 | `IssueTrace-Relay-0.4.0-windows-x86_64.zip` | 系统 UCRT 和 CNG，包内已编译 SQLite |
+| Ubuntu 24.04 x64 | `IssueTrace-Relay-0.4.0-linux-x86_64.tar.gz` | 系统 SQLite 与 OpenSSL 3 |
+| Ubuntu 24.04 arm64 | `IssueTrace-Relay-0.4.0-linux-arm64.tar.gz` | 系统 SQLite 与 OpenSSL 3 |
+| macOS Apple Silicon | `IssueTrace-Relay-0.4.0-macos-arm64.tar.gz` | 系统 SQLite 与 CommonCrypto |
 
 启动服务和使用 Web 界面只需表中依赖。使用团队 CLI 时另准备 Python 3.8+。
 
@@ -104,13 +104,13 @@ Remove-Variable token, hash, bytes
 打开 PowerShell，校验、解压并创建数据目录：
 
 ```powershell
-$archive = 'IssueTrace-Relay-0.3.0-windows-x86_64.zip'
+$archive = 'IssueTrace-Relay-0.4.0-windows-x86_64.zip'
 $expected = ((Get-Content -LiteralPath "$archive.sha256" -Raw).Trim() -split '\s+')[0]
 $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
 if ($actual -ne $expected) { throw 'Relay SHA-256 不匹配' }
 Expand-Archive -LiteralPath $archive -DestinationPath .
 
-$app = (Resolve-Path '.\IssueTrace-Relay-0.3.0-windows-x86_64').Path
+$app = (Resolve-Path '.\IssueTrace-Relay-0.4.0-windows-x86_64').Path
 $data = Join-Path $env:LOCALAPPDATA 'IssueTrace\Relay'
 New-Item -ItemType Directory -Path $data -Force | Out-Null
 $members = Join-Path $data 'members.json'
@@ -143,8 +143,8 @@ sudo apt-get install libsqlite3-0 libssl3t64
 
 ```sh
 case "$(uname -m)" in
-    x86_64) archive=IssueTrace-Relay-0.3.0-linux-x86_64.tar.gz ;;
-    aarch64|arm64) archive=IssueTrace-Relay-0.3.0-linux-arm64.tar.gz ;;
+    x86_64) archive=IssueTrace-Relay-0.4.0-linux-x86_64.tar.gz ;;
+    aarch64|arm64) archive=IssueTrace-Relay-0.4.0-linux-arm64.tar.gz ;;
     *) printf '当前架构没有对应的 Relay 包\n' >&2; exit 1 ;;
 esac
 sha256sum -c "$archive.sha256" && tar -xzf "$archive"
@@ -199,7 +199,7 @@ sudo journalctl -u issuetrace-relay.service -n 50 --no-pager
 用 `uname -m` 确认是 `arm64`。从终端执行：
 
 ```sh
-archive=IssueTrace-Relay-0.3.0-macos-arm64.tar.gz
+archive=IssueTrace-Relay-0.4.0-macos-arm64.tar.gz
 shasum -a 256 -c "$archive.sha256" && tar -xzf "$archive"
 app="$PWD/${archive%.tar.gz}"
 data="$HOME/Library/Application Support/IssueTrace Relay"
@@ -240,11 +240,28 @@ launchctl print "gui/$(id -u)/io.issuetrace.relay"
 
 - `/health` 应返回 `"ok": true` 和当前程序版本。
 - 在服务主机打开 `http://127.0.0.1:8400`，输入一位人工成员的原始令牌。
-- 用一个测试事件验证提交、认领、进展、接力和结案。浏览器刷新后重新输入令牌。
+- 用一个测试事件验证提交、认领、进展、上传材料、接力和结案。浏览器刷新后应继续使用当前登录会话。
+
+## 通过局域网 IP 访问
+
+默认只监听服务主机的 `127.0.0.1`。在启动命令末尾加 `--listen IP` 可直连局域网网卡。将示例里的 IP 换成服务器的实际网卡地址，然后在另一台设备打开 `http://192.168.1.50:8400`。
+
+```powershell
+& (Join-Path $app 'bin\issuetrace-relay.exe') `
+  (Join-Path $data 'relay.sqlite3') $members (Join-Path $app 'share\issuetrace-relay') `
+  8400 --listen 192.168.1.50
+```
+
+```sh
+"$app/bin/issuetrace-relay" "$data/relay.sqlite3" "$data/members.json" \
+  "$app/share/issuetrace-relay" 8400 --listen 192.168.1.50
+```
+
+如果系统防火墙阻挡访问，需允许获准网段访问该 TCP 端口。`--listen 0.0.0.0` 会监听所有 IPv4 网卡。IPv6 地址直接传给参数，浏览器 URL 使用方括号。直连 HTTP 不加密访问密钥和材料，适用于可信内网。需要加密时使用下文的 HTTPS 反向代理。团队 CLI 通过内网 IP 使用 HTTP 时，加上 `--allow-http --url http://192.168.1.50:8400`。
 
 ## 团队 HTTPS
 
-Relay 固定监听 `127.0.0.1`。团队成员从其他设备访问时，在同一台主机运行 HTTPS 反向代理，并使用团队可解析的域名。以下是 [`Caddyfile.example`](examples/Caddyfile.example) 的内部域名示例：
+使用 HTTPS 时，Relay 可以沿用默认的 `127.0.0.1` 监听，在同一台主机运行 HTTPS 反向代理。以下是 [`Caddyfile.example`](examples/Caddyfile.example) 的内部域名示例：
 
 ```caddyfile
 relay.team.internal {
@@ -287,6 +304,7 @@ caddy run --config Caddyfile --adapter caddyfile
 - 用户提交标题、描述、分组和标签。分组是单个业务归口，标签可以选择多个。已认证成员可以查看团队事件。任一人工成员可认领没有定向邀请的待处理事件。
 - 当前处理人记录进展、阶段实际耗时和下次更新时间。邀请其他成员接手后，原处理人继续负责，接手人接受时才结束原阶段。每个阶段保留开始时间、结束时间与实际耗时。
 - 当前处理人填写结论后结案。详情页用流程图展示提交、认领、接力和结案，下方按时间展示处理记录。
+- 最新进展和历史进展支持 Markdown 的列表、标题、引用、代码块、表格和链接。截图与日志可在详情页的「处理材料」上传。
 - 列表支持按名称关键词、当前处理人、分组、完整标签、状态和跟催组合筛选。可选择提交、结束或最后更新时间来限定日期范围或排序。日期按浏览器当地时区计算，结束日期包含当天。按结束时间限定范围时只返回已结案事件。
 - 待认领满 24 小时、当前处理阶段到达更新期限或处理中邀请逾期时会出现在跟催结果里。
 - 助手可以查询已配置的分组、标签和成员，提交事件，并对自己提交的待处理事件发定向邀请。需要由人主动交给助手，助手接受后才有该阶段的进展、移交和结案权限。助手无法直接认领池中事件。
@@ -295,6 +313,8 @@ caddy run --config Caddyfile --adapter caddyfile
 
 认领事件后，打开详情页，点击 **下载处理材料**。当前处理人可以下载，结案后由最后一位处理人下载。将 `IssueTrace-Relay-<事件ID>-r<修订号>.zip` 解压到本地工作目录，从 `event.md` 开始处理。在 Obsidian 中直接打开 Markdown，也可以在 Desk 中新建本地事件，再用材料导入入口添加这两个 Markdown 文件。
 
+当前处理人可在详情页的 **处理材料** 选择文件和类型后上传。单文件最多 20 MiB，单事件最多 100 个文件且合计最多 60 MiB。上传会生成一条事件记录并更新修订号。同一团队的成员可以在详情页查看和单独下载材料，接力后材料仍随事件保留。文件与事件一起保存在 SQLite。新版会升级数据库结构，回退旧版时请恢复升级前的数据库备份。
+
 材料包使用 UTF-8 文本和固定相对路径，根目录包含以下内容。
 
 | 文件或目录 | 内容 |
@@ -302,10 +322,10 @@ caddy run --config Caddyfile --adapter caddyfile
 | `manifest.json` | 格式标识 `issuetrace.relay-material`、格式版本 `1`、Relay 事件 ID、修订号、分组和人员 ID、状态、标签、时间和文件映射 |
 | `event.md` | 事件信息、描述、最新进展、结论，以及可供本地编辑的「本地补充」章节 |
 | `timeline.md` | 按发生顺序排列的接力阶段、各阶段耗时和操作记录 |
-| `attachment/` | 本地补充的截图和普通附件 |
-| `logs/` | 本地补充的日志、调用链和排查输出 |
+| `attachment/` | 已上传的截图和普通附件，可继续在本地补充 |
+| `logs/` | 已上传的日志、调用链和排查输出，可继续在本地补充 |
 
-清单中的时间使用 Unix 秒，未结案的 `completedAt` 为 `null`。Markdown 中使用 UTC 时间。文件间使用相对路径引用，例如 `![排查截图](attachment/screenshot.png)` 和 `[网关日志](logs/gateway.log)`。归档文件名中的修订号标明下载时的事件快照。Relay 当前保存文本记录，下载时两个材料目录为空。本地新增的进展或结论，可在 Relay 详情页按需提交。
+清单中的时间使用 Unix 秒，未结案的 `completedAt` 为 `null`。Markdown 中使用 UTC 时间。文件间使用相对路径引用。清单中的 `attachments` 记录文件 ID、原始文件名、上传者和归档路径，归档文件名以材料 ID 加前缀，保留同名文件。归档文件名中的修订号标明下载时的事件快照。本地新增的进展、材料或结论，可在 Relay 详情页按需提交。
 
 ## 团队管理
 
@@ -314,8 +334,23 @@ caddy run --config Caddyfile --adapter caddyfile
 网页登录会话在同一站点的浏览器标签页之间共享。复制事件链接或点击列表的 **新标签页** 可直接访问。会话最长 12 小时，退出登录、重置成员令牌或重启 Relay 会让相应会话失效。
 
 - **成员与密钥**。填写成员 ID、显示名和角色，Relay 生成访问密钥。复制后交给对应成员，原始密钥只在生成时展示。重置其他成员的密钥会立即让旧密钥失效。服务端只存密钥哈希。
-- **分组**。可新增、改名、归档和恢复分组。归档后仍可查看和筛选历史事件，新事件和退回待认领时只可选择有效分组。至少保留一个有效分组。
-- **标签**。现有实例默认允许自由输入标签。管理员添加第一个标签后，新事件可从受管标签中多选。停用标签后，历史事件上的标签保留。
+- **分组**。可新增、改名、归档、恢复和删除。归档后仍可查看和筛选组内事件。删除前先将组内事件改到其他组，团队至少保留一个有效分组。
+- **标签**。没有启用标签管理时可自由输入。管理员添加第一个标签后，提交时从候选标签中多选。删除标签将它移出候选列表，已有事件上的标签保留。
+- **改组和改标签**。管理员可在事件详情打开「编辑分组和标签」，包括已结案事件。修改会记入时间线。
+
+## AI 跟催接口
+
+助手使用自己的令牌请求 `GET /api/v1/events?followup=1`，或运行 `issuetrace-relay-cli list --followup`。使用 `nextCursor` 或兼容字段 `nextBefore` 逐页获取全部结果。列表已带事件 ID、标题、分组、最新进展、处理人、状态、停留时间、最后更新时间和下一次更新时间 `nextCheckpointAt`。使用 `GET /api/v1/context` 解析分组和成员显示名。详情链接为 `<Relay 地址>/#/events/<事件 ID>`。
+
+每个事件的 `followupActions` 提供机器可读的跟催原因、到期时间 `dueAt`、逾期秒数 `overdueSeconds` 和成员 ID `recipient`。
+
+| 原因 | 汇总或推送对象 |
+|---|---|
+| `unclaimed` | `recipient` 为 `null`，列入对应分组的待分流汇总 |
+| `checkpoint` | 当前处理人 |
+| `handoff` | 仍对事件负责的当前处理人，`offer.recipient` 提供受邀人的 ID |
+
+助手可以用成员 ID 关联团队通讯录，按人合并跟催内容并调用团队消息渠道。Relay 提供跟催数据，成员联系方式和实际推送由团队助手管理。
 
 ## CLI
 
@@ -365,6 +400,8 @@ API 的成员、分组与标签查询是 `GET /api/v1/context`。事件列表、
 
 列表查询还支持 `q`、`owner`、`tag`、`group`、`status`、`followup=1`、`sort=created|updated|completed` 和 `order=asc|desc`。`dateField` 使用相同的三个时间字段，范围 `from`（含）和 `until`（不含）使用 Unix 秒。若返回 `nextCursor`，保持其他参数一致并传入 `cursor` 获取下一页。处理材料可通过 `GET /api/v1/events/{id}/material` 下载。
 
+材料上传使用 `POST /api/v1/events/{id}/attachments?kind=attachment&name=<URL 编码的文件名>`，正文为原始字节，`Content-Type` 为 `application/octet-stream`。日志用 `kind=log`。返回更新后的事件详情。按文件下载使用 `GET /api/v1/events/{id}/attachments/{fileId}`。管理员编辑事件分类使用 `POST /api/v1/events/{id}/classification`，JSON 字段为 `revision`、`group` 和 `tags`。
+
 | 操作 | 所需额外字段 |
 |---|---|
 | `claim`、`accept`、`checkpoint` | `checkpointMinutes` |
@@ -376,7 +413,7 @@ API 的成员、分组与标签查询是 `GET /api/v1/context`。事件列表、
 
 ## 构建和打包
 
-源码构建需要 CMake 3.24+ 和 C++20。Linux 同时需要 SQLite 和 OpenSSL 3 开发库。Windows 使用 MSYS2 UCRT64 的 MinGW-w64，CMake 下载并校验固定的 SQLite 源码。macOS 使用系统 SDK。HTTP 和 JSON 依赖由 CMake 下载并校验固定版本。Relay 代码采用 GPL-3.0-or-later，cpp-httplib 和 nlohmann/json 的 MIT 声明随包分发。
+源码构建需要 CMake 3.24+ 和 C++20。Linux 同时需要 SQLite 和 OpenSSL 3 开发库。Windows 使用 MSYS2 UCRT64 的 MinGW-w64，CMake 下载并校验固定的 SQLite 源码。macOS 使用系统 SDK。HTTP 和 JSON 依赖由 CMake 下载并校验固定版本。Relay 代码采用 GPL-3.0-or-later。运行包附带 cpp-httplib、nlohmann/json 和 Markdown 浏览器组件的开源许可。Markdown 使用随包分发的 [markdown-it 15.0.3](https://www.npmjs.com/package/markdown-it/v/15.0.3)。
 
 ```sh
 cmake -S relay -B build/relay -DCMAKE_BUILD_TYPE=Release
@@ -387,4 +424,4 @@ bash relay/package.sh build/relay
 
 本地运行包和校验文件位于 `build/relay/artifacts/`。Windows 下从 UCRT64 终端执行构建与打包命令。GitHub 的 **Relay packages and release** 针对 Windows x64、Linux x64/arm64 和 macOS arm64 运行构建、测试与解包冒烟。单独推送与 Relay CMake 版本相符的 `relay-v*` 标签后，工作流创建 Relay 预发布草稿。
 
-当前使用自托管令牌和单团队实例。组织 SSO、分组级访问权限、团队附件、Desk 双向联动，以及基于知识库的 AI 语义分流仍待接入。
+当前使用自托管令牌和单团队实例。组织 SSO、分组级访问权限、Desk 双向联动，以及基于知识库的 AI 语义分流仍待接入。

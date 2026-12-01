@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "material_export.hpp"
+#include "event_store.hpp"
 
 #include <array>
 #include <cstdint>
@@ -37,7 +38,7 @@ std::string oneLine(std::string value) {
 }
 
 struct File {
-    std::string_view path;
+    std::string path;
     std::string contents;
 };
 
@@ -52,17 +53,22 @@ void put32(std::string& out, std::uint32_t value) {
 }
 
 std::uint32_t crc32(std::string_view data) {
+    constexpr auto table = [] {
+        std::array<std::uint32_t, 256> values{};
+        for (std::size_t i = 0; i < values.size(); ++i) {
+            auto value = static_cast<std::uint32_t>(i);
+            for (int bit = 0; bit < 8; ++bit) value = (value >> 1) ^ ((value & 1) ? 0xedb88320 : 0);
+            values[i] = value;
+        }
+        return values;
+    }();
     std::uint32_t crc = 0xffffffff;
-    for (const unsigned char byte : data) {
-        crc ^= byte;
-        for (int bit = 0; bit < 8; ++bit)
-            crc = (crc >> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
-    }
+    for (const unsigned char byte : data) crc = (crc >> 8) ^ table[(crc ^ byte) & 0xff];
     return crc ^ 0xffffffff;
 }
 
-std::string storedZip(const std::array<File, 5>& files) {
-    // ZIP 2.0 stored entries with known CRCs and sizes. Names are fixed, relative paths.
+std::string storedZip(const std::vector<File>& files) {
+    // ZIP 2.0 stored entries with known CRCs, sizes and relative paths.
     std::string bytes, directory;
     constexpr std::uint16_t dosDate = 0x21;
     for (const auto& file : files) {
@@ -114,10 +120,44 @@ std::string storedZip(const std::array<File, 5>& files) {
     return bytes;
 }
 
+std::string safeArchiveName(std::string name) {
+    for (auto& ch : name) {
+        if (std::string_view("<>:\"|?*").find(ch) != std::string_view::npos) ch = '_';
+    }
+    while (!name.empty() && (name.back() == ' ' || name.back() == '.')) name.pop_back();
+    return name.empty() ? "material" : name;
 }
 
-std::string materialArchive(const Json& event, std::string_view group,
+std::string markdownLabel(std::string_view value) {
+    std::string label;
+    for (const auto ch : value) {
+        if (std::string_view("\\[]*_<>").find(ch) != std::string_view::npos) label += '\\';
+        label += ch;
+    }
+    return label;
+}
+
+}
+
+std::string encodeMaterialPath(std::string_view path, bool keepSlash) {
+    constexpr char hex[] = "0123456789ABCDEF";
+    std::string encoded;
+    for (const unsigned char ch : path) {
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+            ch == '-' || ch == '_' || ch == '.' || ch == '~' || (keepSlash && ch == '/')) {
+            encoded += static_cast<char>(ch);
+        } else {
+            encoded += '%';
+            encoded += hex[ch >> 4];
+            encoded += hex[ch & 15];
+        }
+    }
+    return encoded;
+}
+
+std::string materialArchive(EventMaterial material, std::string_view group,
                             const std::function<std::string(const std::string&)>& memberName) {
+    const auto& event = material.event;
     const auto title = oneLine(event.at("title").get<std::string>());
     const auto id = std::to_string(event.at("id").get<std::int64_t>());
     const auto& stages = event.at("stages");
@@ -142,7 +182,22 @@ std::string materialArchive(const Json& event, std::string_view group,
         std::to_string(event.at("effortMinutes").get<std::int64_t>()) + " 分钟\n\n"
         "## 事件描述\n\n" + description + "\n\n## 最新进展\n\n" + latest +
         "\n\n## 事件结论\n\n" + conclusion +
-        "\n\n## 处理记录\n\n[打开处理时间线](timeline.md)\n\n## 本地补充\n\n";
+        "\n\n## 处理记录\n\n[打开处理时间线](timeline.md)\n\n";
+
+    std::vector<File> files{{"attachment/", {}}, {"logs/", {}}};
+    auto attachmentIndex = Json::array();
+    if (!material.attachments.empty()) overview += "## 已上传材料\n\n";
+    for (auto& attachment : material.attachments) {
+        auto& info = attachment.metadata;
+        const auto name = info.at("name").get<std::string>();
+        std::string path = (info.at("kind") == "log" ? "logs/" : "attachment/") +
+            std::to_string(info.at("id").get<std::int64_t>()) + "-" + safeArchiveName(name);
+        overview += "- [" + markdownLabel(name) + "](" + encodeMaterialPath(path, true) + ")\n";
+        info["path"] = path;
+        attachmentIndex.push_back(std::move(info));
+        files.push_back({std::move(path), std::move(attachment.contents)});
+    }
+    overview += "\n## 本地补充\n\n";
 
     std::string timeline = "# " + title + " · 时间线\n\n## 处理阶段\n\n";
     for (const auto& stage : stages) {
@@ -155,13 +210,14 @@ std::string materialArchive(const Json& event, std::string_view group,
     const std::map<std::string, std::string> labels{
         {"claim", "认领"}, {"propose", "邀请接手"}, {"accept", "接受接力"}, {"cancelOffer", "取消邀请"},
         {"progress", "记录进展"}, {"checkpoint", "调整更新期限"}, {"effort", "记录实际耗时"},
-        {"return", "退回分组"}, {"complete", "结案"}
+        {"return", "退回分组"}, {"complete", "结案"}, {"attachment", "上传材料"}, {"classify", "修改分组和标签"}
     };
     for (const auto& entry : event.at("history")) {
         const auto type = entry.at("type").get<std::string>();
         timeline += "### " + utc(entry.at("at")) + " · " +
             oneLine(memberName(entry.at("actor").get<std::string>())) + " · " + labels.at(type) + "\n\n";
         if (entry.contains("text")) timeline += entry.at("text").get<std::string>() + "\n\n";
+        if (type == "attachment") timeline += markdownLabel(entry.at("name").get<std::string>()) + "\n\n";
     }
     const Json manifest{
         {"schema", "issuetrace.relay-material"}, {"version", 1},
@@ -170,11 +226,14 @@ std::string materialArchive(const Json& event, std::string_view group,
         {"handler", handler}, {"reporter", event.at("reporter")},
         {"createdAt", event.at("createdAt")}, {"updatedAt", event.at("updatedAt")},
         {"completedAt", event.at("completedAt")}, {"exportedAt", std::time(nullptr)},
+        {"attachments", std::move(attachmentIndex)},
         {"files", {{"event", "event.md"}, {"timeline", "timeline.md"},
                    {"attachments", "attachment/"}, {"logs", "logs/"}}}
     };
-    return storedZip({{{"event.md", std::move(overview)}, {"timeline.md", std::move(timeline)},
-                       {"manifest.json", manifest.dump(2) + "\n"}, {"attachment/", {}}, {"logs/", {}}}});
+    files.push_back({"event.md", std::move(overview)});
+    files.push_back({"timeline.md", std::move(timeline)});
+    files.push_back({"manifest.json", manifest.dump(2) + "\n"});
+    return storedZip(files);
 }
 
 }

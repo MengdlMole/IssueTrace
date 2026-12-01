@@ -62,6 +62,7 @@ public:
     void setCheckpoint(Revision expected, const std::string& member, Timestamp now, Timestamp dueAt);
     void setEffort(Revision expected, const std::string& member, Timestamp now, int minutes);
     void recordProgress(Revision expected, const std::string& member, Timestamp now);
+    void classify(Revision expected, std::string group, Timestamp now);
     void returnToQueue(Revision expected, const std::string& member, std::string queue, Timestamp now);
     void complete(Revision expected, const std::string& member, Timestamp now, std::string conclusion);
 

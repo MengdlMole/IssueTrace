@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -45,7 +46,10 @@ with tempfile.TemporaryDirectory(prefix="issuetrace-测试-") as directory:
         if cookie:
             headers["Cookie"] = cookie
         data = None
-        if payload is not None:
+        if isinstance(payload, bytes):
+            headers["Content-Type"] = "application/octet-stream"
+            data = payload
+        elif payload is not None:
             headers["Content-Type"] = "application/json"
             data = json.dumps(payload).encode("utf-8")
         try:
@@ -55,7 +59,10 @@ with tempfile.TemporaryDirectory(prefix="issuetrace-测试-") as directory:
                     assert response.headers["Content-Type"] == "application/zip"
                     assert response.headers["Content-Disposition"].startswith("attachment;")
                     return response.read()
-                return response.read() if path in ("/", "/relay.css", "/relay.js") else json.load(response)
+                if response.headers.get_content_type() == "application/octet-stream":
+                    assert "filename*=UTF-8''" in response.headers["Content-Disposition"]
+                    return response.read()
+                return response.read() if path in ("/", "/relay.css", "/relay.js", "/markdown-it.min.js") else json.load(response)
         except error.HTTPError as exc:
             assert exc.code == status, (exc.code, status, exc.read().decode("utf-8"))
             return json.load(exc)
@@ -102,6 +109,8 @@ with tempfile.TemporaryDirectory(prefix="issuetrace-测试-") as directory:
         assert b"IssueTrace Relay" in call("/")
         assert b"renderEvent" in call("/relay.js")
         assert b"#detail-view" in call("/relay.css")
+        assert b"markdown-it" in call("/")
+        assert call("/markdown-it.min.js")
         call("/api/v1/events", status=401)
         call("/api/v1/session", payload={}, status=401)
         assert call("/api/v1/context", "bob")["actor"] == "bob"
@@ -160,6 +169,28 @@ with tempfile.TemporaryDirectory(prefix="issuetrace-测试-") as directory:
         with concurrent.futures.ThreadPoolExecutor(2) as pool:
             assert sum(pool.map(claim, ("alice", "bob"))) == 1
         working = call(f"/api/v1/events/{new['id']}", "alice")
+        working_endpoint = f"/api/v1/events/{new['id']}"
+        handler = working["owner"]
+        peer = "alice" if handler == "bob" else "bob"
+        upload = working_endpoint + "/attachments?" + parse.urlencode({"kind": "log", "name": "网关日志.txt"})
+        content = b"req\x00\x01\xff\n"
+        call(upload, peer, content, 403)
+        call(upload, handler, b"", 400)
+        uploaded = call(upload, handler, content, 201)
+        assert uploaded["revision"] == working["revision"] + 1
+        assert uploaded["history"][-1]["type"] == "attachment"
+        attachment = uploaded["attachments"][0]
+        assert attachment["name"] == "网关日志.txt" and attachment["kind"] == "log"
+        attachment_path = f"{working_endpoint}/attachments/{attachment['id']}"
+        assert call(attachment_path, peer) == content
+        call(attachment_path, status=401)
+        call(f"{endpoint}/attachments/{attachment['id']}", handler, status=404)
+        with zipfile.ZipFile(io.BytesIO(call(working_endpoint + "/material", handler))) as material:
+            manifest = json.loads(material.read("manifest.json"))
+            recorded = manifest["attachments"][0]
+            assert recorded["path"].startswith("logs/")
+            assert material.read(recorded["path"]) == content
+            assert material.testzip() is None
 
         def search(**query):
             return call("/api/v1/events?" + parse.urlencode(query), "alice")
@@ -221,19 +252,55 @@ with tempfile.TemporaryDirectory(prefix="issuetrace-测试-") as directory:
         call(admin, status=403, cookie=browser)
         tokens["carol"] = call(admin, "alice", {"type": "rotateToken", "id": "carol"})["token"]
         call("/api/v1/context", "old-carol", status=401)
+        assert call(attachment_path, peer) == content
+        call(admin, "alice", {"type": "deleteGroup", "id": "payments"}, 409)
+        call(admin, "alice", {"type": "saveGroup", "id": "ops", "label": "运维"})
+        classify = {"revision": done["revision"], "group": "ops", "tags": ["支付"]}
+        call(endpoint + "/classification", "bob", classify, 403)
+        classified = call(endpoint + "/classification", "alice", classify)
+        assert classified["group"] == "ops" and classified["tags"] == ["支付"]
+        assert classified["completedAt"] == done["completedAt"] and classified["history"][-1]["type"] == "classify"
+        call(endpoint + "/classification", "alice", classify, 409)
+        assert [item["id"] for item in search(group="ops", tag="支付", sort="completed",
+            dateField="completed", **{"from": done["completedAt"]})["events"]] == [done["id"]]
+        moved = call(f"/api/v1/events/{payment_event['id']}/classification", "alice",
+                     {"revision": 0, "group": "ops", "tags": []})
+        assert moved["tags"] == []
+        call(admin, "alice", {"type": "deleteGroup", "id": "payments"})
+        assert "payments" not in call(admin, "alice")["groups"]
+
+        queued = call("/api/v1/events", "alice", {"title": "等待分流", "group": "ops"}, 201)
+        overdue = call("/api/v1/events", "alice", {"title": "需要催办", "group": "ops"}, 201)
+        overdue_action = f"/api/v1/events/{overdue['id']}/actions"
+        call(overdue_action, "bob", {"type": "claim", "revision": 0, "checkpointMinutes": 1})
+        call(overdue_action, "bob", {"type": "propose", "revision": 1, "recipient": "alice", "offerMinutes": 1})
+        now = int(time.time())
+        with sqlite3.connect(root / "relay.sqlite3") as database:
+            database.execute("UPDATE events SET created_at=? WHERE id=?", (now - 90000, queued["id"]))
+            database.execute("UPDATE events SET created_at=? WHERE id=?", (now - 120, overdue["id"]))
+            database.execute("UPDATE actions SET time=? WHERE event_id=?", (now - 120, overdue["id"]))
+        report = call("/api/v1/events?followup=1&group=ops", "assistant")
+        followups = {item["id"]: item for item in report["events"]}
+        assert followups[queued["id"]]["followupActions"][0]["reason"] == "unclaimed"
+        assert followups[queued["id"]]["followupActions"][0]["recipient"] is None
+        entry = followups[overdue["id"]]
+        assert entry["nextCheckpointAt"] == now - 60
+        assert {reminder["reason"] for reminder in entry["followupActions"]} == {"checkpoint", "handoff"}
+        assert all(item["recipient"] == "bob" and item["overdueSeconds"] >= 60 for item in entry["followupActions"])
         call("/api/v1/context", status=401, cookie=browser)
     finally:
         stop(process)
     process = start()
     try:
         restored = call(endpoint, "bob")
-        assert restored == done
+        assert restored == classified
         assert restored["conclusion"] == "验证通过"
-        call(action, "bob", {"type": "progress", "revision": 10, "text": "Too late"}, 409)
+        call(action, "bob", {"type": "progress", "revision": classified["revision"], "text": "Too late"}, 409)
         context = call("/api/v1/context", "carol")
         assert context["tags"] == [] and "payments" not in context["groups"]
-        assert context["groupLabels"]["payments"] == "支付"
-        assert call(f"/api/v1/events/{payment_event['id']}", "carol")["tags"] == ["回调"]
+        assert "payments" not in context["groupLabels"]
+        assert call(f"/api/v1/events/{payment_event['id']}", "carol")["group"] == "ops"
+        assert call(attachment_path, peer) == content
         call("/api/v1/context", "old-carol", status=401)
     finally:
         stop(process)

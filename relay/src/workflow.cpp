@@ -132,6 +132,14 @@ void Workflow::recordProgress(Revision expected, const std::string& member, Time
     changed(now);
 }
 
+void Workflow::classify(Revision expected, std::string group, Timestamp now) {
+    if (expected != revision_) throw Conflict("Workflow revision changed");
+    if (now < lastChangedAt_) throw std::invalid_argument("Command time moved backwards");
+    requireText(group, "Group is required");
+    queue_ = std::move(group);
+    changed(now);
+}
+
 void Workflow::returnToQueue(Revision expected, const std::string& member, std::string queue, Timestamp now) {
     check(expected, now);
     requireOwner(member);

@@ -12,6 +12,7 @@
 #include <openssl/rand.h>
 #endif
 
+#include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <cstdlib>
@@ -238,13 +239,17 @@ struct Config {
             if (!input.value("edit", false) && groups.contains(id))
                 throw issuetrace::relay::Conflict("Group ID already exists");
             groups[id] = label;
-        } else if (type == "archiveGroup" || type == "restoreGroup") {
+        } else if (type == "archiveGroup" || type == "restoreGroup" || type == "deleteGroup") {
             const auto id = input.at("id").get<std::string>();
             if (!groups.contains(id)) throw issuetrace::relay::NotFound("Group not found");
-            if (type == "archiveGroup") {
+            if (type != "restoreGroup") {
                 if (!archivedGroups.contains(id) && groups.size() - archivedGroups.size() == 1)
                     throw std::invalid_argument("Keep at least one active group");
-                archivedGroups.insert(id);
+                if (type == "archiveGroup") archivedGroups.insert(id);
+                else {
+                    groups.erase(id);
+                    archivedGroups.erase(id);
+                }
             } else {
                 archivedGroups.erase(id);
             }
@@ -266,7 +271,8 @@ struct Config {
 
 class BrowserSessions {
 public:
-    explicit BrowserSessions(int port) : cookieName_("issuetrace_relay_" + std::to_string(port)) {}
+    BrowserSessions(int port, bool secure)
+        : cookieName_("issuetrace_relay_" + std::to_string(port)), secure_(secure) {}
 
     const Member& authenticate(const Config& config, const Request& request) {
         if (request.has_header("Authorization")) return config.authenticate(request);
@@ -330,10 +336,12 @@ private:
 
     void setCookie(Response& response, const std::string& id) const {
         response.set_header("Set-Cookie", cookieName_ + '=' + id +
-            "; Path=/api/v1/; HttpOnly; Secure; SameSite=Strict" + (id.empty() ? "; Max-Age=0" : ""));
+            "; Path=/api/v1/; HttpOnly; SameSite=Strict" + (secure_ ? "; Secure" : "") +
+            (id.empty() ? "; Max-Age=0" : ""));
     }
 
     std::string cookieName_;
+    bool secure_;
     std::mutex mutex_;
     std::map<std::string, Session> sessions_;
 };
@@ -356,6 +364,7 @@ Json readObject(const Request& request) {
     if (!request.get_header_value("Content-Type").starts_with("application/json")) {
         throw std::invalid_argument("Content-Type must be application/json");
     }
+    if (request.body.size() > 65536) throw std::invalid_argument("JSON body exceeds 64 KiB");
     const auto result = Json::parse(request.body);
     if (!result.is_object()) throw std::invalid_argument("Expected a JSON object");
     return result;
@@ -422,12 +431,15 @@ Json normalizedAction(const Json& input) {
     return command;
 }
 
-void serve(EventStore& store, Config& config, const std::filesystem::path& assets, int port) {
+void serve(EventStore& store, Config& config, const std::filesystem::path& assets,
+           const std::string& address, int port) {
     std::shared_mutex configMutex;
-    BrowserSessions sessions(port);
+    const bool loopback = address == "127.0.0.1" || address == "::1";
+    BrowserSessions sessions(port, loopback);
     httplib::Server server;
     server.new_task_queue = [] { return new httplib::ThreadPool(4, 8, 64); };
-    server.set_payload_max_length(65536).set_read_timeout(10).set_write_timeout(10);
+    server.set_address_family(address.find(':') == std::string::npos ? AF_INET : AF_INET6)
+        .set_payload_max_length(issuetrace::relay::maxAttachmentBytes).set_read_timeout(10).set_write_timeout(10);
     server.set_default_headers({
         {"Cache-Control", "no-store"},
         {"X-Content-Type-Options", "nosniff"},
@@ -462,6 +474,7 @@ void serve(EventStore& store, Config& config, const std::filesystem::path& asset
     for (const auto& [route, name, mime] : {
             std::tuple{"/", "index.html", "text/html; charset=utf-8"},
             std::tuple{"/relay.css", "relay.css", "text/css; charset=utf-8"},
+            std::tuple{"/markdown-it.min.js", "markdown-it.min.js", "text/javascript; charset=utf-8"},
             std::tuple{"/relay.js", "relay.js", "text/javascript; charset=utf-8"}}) {
         std::ifstream file(assets / name, std::ios::binary);
         if (!file) throw std::runtime_error(std::string("Missing web asset: ") + name);
@@ -507,7 +520,10 @@ void serve(EventStore& store, Config& config, const std::filesystem::path& asset
         const auto& actor = sessions.authenticate(config, request);
         if (!actor.admin) throw Forbidden("Administrator access required");
         auto updated = config;
-        auto result = updated.manage(actor, readObject(request));
+        const auto input = readObject(request);
+        if (input.at("type") == "deleteGroup" && store.usesGroup(input.at("id").get<std::string>()))
+            throw issuetrace::relay::Conflict("Move the events in this group before deleting it");
+        auto result = updated.manage(actor, input);
         store.saveTeamSettings(updated.stored());
         config = std::move(updated);
         send(response, std::move(result));
@@ -536,25 +552,59 @@ void serve(EventStore& store, Config& config, const std::filesystem::path& asset
         sessions.authenticate(config, request);
         send(response, store.show(positiveNumber(request.matches[1].str())));
     });
+    server.Post(R"(/api/v1/events/(\d+)/classification)", [&](const Request& request, Response& response) {
+        std::shared_lock guard(configMutex);
+        const auto& actor = sessions.authenticate(config, request);
+        if (!actor.admin) throw Forbidden("Administrator access required");
+        const auto id = positiveNumber(request.matches[1].str());
+        const auto input = readObject(request);
+        const auto group = input.at("group").get<std::string>();
+        if (!config.groups.contains(group)) throw std::invalid_argument("Unknown group");
+        if (config.tags) {
+            const auto& tags = input.at("tags");
+            if (!tags.is_array()) throw std::invalid_argument("Invalid tags");
+            const auto previous = store.show(id).at("tags");
+            for (const auto& tag : tags) {
+                if (!config.tags->contains(tag.get<std::string>()) &&
+                    std::ranges::find(previous, tag) == previous.end())
+                    throw std::invalid_argument("Unknown or retired tag");
+            }
+        }
+        send(response, store.classify(id, actor.id, input, !config.archivedGroups.contains(group)));
+    });
+    server.Post(R"(/api/v1/events/(\d+)/attachments)", [&](const Request& request, Response& response) {
+        std::shared_lock guard(configMutex);
+        const auto& actor = sessions.authenticate(config, request);
+        if (request.get_header_value("Content-Type") != "application/octet-stream")
+            throw std::invalid_argument("Content-Type must be application/octet-stream");
+        const auto id = positiveNumber(request.matches[1].str());
+        send(response, store.attach(id, actor.id, request.get_param_value("kind"),
+                                   request.get_param_value("name"), request.body), 201);
+    });
+    server.Get(R"(/api/v1/events/(\d+)/attachments/(\d+))", [&](const Request& request, Response& response) {
+        std::shared_lock guard(configMutex);
+        sessions.authenticate(config, request);
+        const auto id = positiveNumber(request.matches[2].str());
+        auto file = store.attachment(positiveNumber(request.matches[1].str()), id);
+        response.set_header("Content-Disposition", "attachment; filename=material-" + std::to_string(id) +
+            "; filename*=UTF-8''" + issuetrace::relay::encodeMaterialPath(file.metadata.at("name").get<std::string>()));
+        response.set_content(std::move(file.contents), "application/octet-stream");
+    });
     server.Get(R"(/api/v1/events/(\d+)/material)", [&](const Request& request, Response& response) {
         std::shared_lock guard(configMutex);
         const auto& actor = sessions.authenticate(config, request);
         const auto id = positiveNumber(request.matches[1].str());
-        const auto event = store.show(id);
-        const auto& stages = event.at("stages");
-        const bool finalHandler = event.at("status") == "completed" && !stages.empty() &&
-            stages.back().at("owner") == actor.id;
-        if (event.at("owner") != actor.id && !finalHandler)
-            throw Forbidden("Only the current or final handler can export this event");
-        const auto group = event.at("group").get<std::string>();
+        auto material = store.material(id, actor.id);
+        const auto group = material.event.at("group").get<std::string>();
+        const auto revision = material.event.at("revision").get<std::int64_t>();
         const auto label = config.groups.find(group);
-        auto archive = issuetrace::relay::materialArchive(event,
+        auto archive = issuetrace::relay::materialArchive(std::move(material),
             label == config.groups.end() ? group : label->second, [&](const std::string& memberId) {
                 const auto member = config.members.find(memberId);
                 return member == config.members.end() ? memberId : member->second.label;
             });
         response.set_header("Content-Disposition", "attachment; filename=IssueTrace-Relay-" +
-            std::to_string(id) + "-r" + std::to_string(event.at("revision").get<std::int64_t>()) + ".zip");
+            std::to_string(id) + "-r" + std::to_string(revision) + ".zip");
         response.set_content(std::move(archive), "application/zip");
     });
     server.Post(R"(/api/v1/events/(\d+)/actions)", [&](const Request& request, Response& response) {
@@ -577,9 +627,10 @@ void serve(EventStore& store, Config& config, const std::filesystem::path& asset
         }
         send(response, store.act(id, actor.id, actor.automation, input));
     });
-    if (!server.bind_to_port("127.0.0.1", port)) throw std::runtime_error("Unable to bind Relay port");
+    if (!server.bind_to_port(address, port)) throw std::runtime_error("Unable to bind Relay address or port");
     std::cout << "IssueTrace Relay " << ISSUETRACE_RELAY_VERSION
-              << " http://127.0.0.1:" << port << '\n' << std::flush;
+              << " http://" << (address.find(':') == std::string::npos ? address : "[" + address + "]")
+              << ':' << port << '\n' << std::flush;
     if (!server.listen_after_bind()) throw std::runtime_error("HTTP listener stopped unexpectedly");
 }
 
@@ -589,16 +640,29 @@ int run(int argc, Char** argv) try {
         std::cout << "issuetrace-relay " << ISSUETRACE_RELAY_VERSION << '\n';
         return 0;
     }
-    if (argc < 4 || argc > 5) {
-        std::cerr << "Usage: issuetrace-relay DATABASE MEMBERS_JSON WEB_DIRECTORY [PORT]\n";
+    if (argc < 4 || argc > 7) {
+        std::cerr << "Usage: issuetrace-relay DATABASE MEMBERS_JSON WEB_DIRECTORY [PORT] [--listen IP]\n";
         return 2;
     }
-    const auto port = argc == 5 ? positiveNumber(std::filesystem::path(argv[4]).string()) : 8400;
+    std::string address = "127.0.0.1";
+    int position = 4;
+    std::int64_t port = 8400;
+    if (position < argc && std::filesystem::path(argv[position]) != "--listen")
+        port = positiveNumber(std::filesystem::path(argv[position++]).string());
     if (port > 65535) throw std::invalid_argument("Invalid port");
+    if (position < argc) {
+        if (argc - position != 2 || std::filesystem::path(argv[position]) != "--listen")
+            throw std::invalid_argument("Expected --listen followed by an IP address");
+        address = std::filesystem::path(argv[position + 1]).string();
+        in_addr ipv4{};
+        in6_addr ipv6{};
+        if (inet_pton(AF_INET, address.c_str(), &ipv4) != 1 && inet_pton(AF_INET6, address.c_str(), &ipv6) != 1)
+            throw std::invalid_argument("--listen must be an IPv4 or IPv6 address");
+    }
     EventStore store(argv[1]);
     const auto stored = store.teamSettings();
     Config config(stored.is_null() ? readConfig(argv[2]) : stored);
-    serve(store, config, argv[3], static_cast<int>(port));
+    serve(store, config, argv[3], address, static_cast<int>(port));
     return 0;
 } catch (const std::exception& error) {
     std::cerr << "Relay startup failed: " << error.what() << '\n';

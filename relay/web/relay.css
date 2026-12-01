@@ -150,7 +150,6 @@ button:disabled { opacity: .6; cursor: wait; }
 @media (max-width: 950px) {
   .events .event-update { display: none; }
   .compact-update { display: block; }
-  .compact-update + .event-tags { display: none; }
 }
 @media (max-width: 760px) { .events .event-effort { display: none; } }
 @media (max-width: 690px) {
@@ -165,10 +164,28 @@ button:disabled { opacity: .6; cursor: wait; }
   .detail-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 540px) {
-  .event-tags { display: none; }
   .events th, .events td { padding-inline: 6px; }
   .events .event-status { width: 6rem; }
 }
+.material-form { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; margin-bottom: 12px; }
+.material-form label { min-width: 0; }
+.material-form label:first-child { flex: 1 1 15rem; }
+.material-form input { width: 100%; }
+.material-message { flex-basis: 100%; margin: 0; overflow-wrap: anywhere; }
+.material-message:empty { display: none; }
+.material-list { margin: 0; padding: 0; list-style: none; }
+.material-list li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 0; overflow-wrap: anywhere; }
+.material-list li + li { border-top: 1px solid var(--line); }
+.markdown-content { overflow-wrap: anywhere; }
+.markdown-content > :first-child { margin-top: 0; }
+.markdown-content > :last-child { margin-bottom: 0; }
+.markdown-content pre { overflow: auto; padding: 10px; background: var(--page); border-radius: 6px; }
+.markdown-content code { background: var(--page); }
+.markdown-content blockquote { margin-inline: 0; padding-inline-start: 12px; border-inline-start: 3px solid var(--line); color: var(--muted); }
+.markdown-content table { display: block; overflow-x: auto; border-collapse: collapse; }
+.markdown-content th, .markdown-content td { border: 1px solid var(--line); padding: 4px 8px; }
+.classification-tags { display: flex; flex-wrap: wrap; gap: 0 12px; min-width: 0; border: 1px solid var(--line); border-radius: 7px; }
+.classification-tags label { min-width: 0; overflow-wrap: anywhere; }
 @media (max-width: 450px) {
   .events .event-group { display: none; }
   .brand { gap: 8px; flex-wrap: wrap; }

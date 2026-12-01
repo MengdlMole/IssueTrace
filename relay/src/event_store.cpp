@@ -39,6 +39,9 @@ public:
                                 static_cast<int>(value.size()), SQLITE_TRANSIENT));
     }
     void bind(int index, std::int64_t value) { check(sqlite3_bind_int64(statement_, index, value)); }
+    void bindBlob(int index, std::string_view value) {
+        check(sqlite3_bind_blob64(statement_, index, value.data(), value.size(), SQLITE_TRANSIENT));
+    }
     bool next() {
         const auto result = sqlite3_step(statement_);
         if (result == SQLITE_ROW) return true;
@@ -50,6 +53,11 @@ public:
         const auto* value = sqlite3_column_text(statement_, index);
         return value ? std::string(reinterpret_cast<const char*>(value),
                                    sqlite3_column_bytes(statement_, index)) : std::string{};
+    }
+    std::string blob(int index) const {
+        const auto* value = sqlite3_column_blob(statement_, index);
+        return value ? std::string(static_cast<const char*>(value), sqlite3_column_bytes(statement_, index))
+                     : std::string{};
     }
 
 private:
@@ -115,6 +123,11 @@ void enact(Workflow& workflow, const std::string& actor, Timestamp at, const Jso
     else if (type == "progress") {
         static_cast<void>(field(input, "text", 16384));
         workflow.recordProgress(revision, actor, at);
+    } else if (type == "attachment") {
+        static_cast<void>(integer(input, "attachmentId", 1, std::numeric_limits<std::int64_t>::max()));
+        workflow.recordProgress(revision, actor, at);
+    } else if (type == "classify") {
+        workflow.classify(revision, field(input, "group", 80), at);
     } else if (type == "return") workflow.returnToQueue(revision, actor, field(input, "queue", 80), at);
     else if (type == "complete") workflow.complete(revision, actor, at, field(input, "text", 16384));
     else throw std::invalid_argument("Unknown action");
@@ -137,10 +150,16 @@ Json withNullableTime(std::optional<Timestamp> value) {
     return value ? Json(*value) : Json(nullptr);
 }
 
+Json attachmentMetadata(const Statement& row) {
+    return {{"id", row.number(0)}, {"name", row.text(1)}, {"kind", row.text(2)}, {"actor", row.text(3)},
+            {"uploadedAt", row.number(4)}, {"size", row.number(5)}};
+}
+
 Json present(const Event& event, Timestamp at, bool detail) {
     const auto& workflow = event.workflow;
     const auto status = workflow.status();
-    const auto overdue = workflow.followups(at, 24 * 60 * 60);
+    constexpr Timestamp queueLimit = 24 * 60 * 60;
+    const auto overdue = workflow.followups(at, queueLimit);
     const auto* offer = workflow.activeOffer(at);
     const bool owned = status == Status::inProgress;
     const auto stageStartedAt = owned ? workflow.stages().back().startedAt : workflow.queuedAt();
@@ -159,6 +178,16 @@ Json present(const Event& event, Timestamp at, bool detail) {
         {"offer", offer ? Json{{"sender", offer->sender}, {"recipient", offer->recipient},
                               {"dueAt", offer->dueAt}} : Json(nullptr)}
     };
+    result["nextCheckpointAt"] = owned ? Json(workflow.stages().back().checkpointAt) : Json(nullptr);
+    auto reminders = Json::array();
+    const auto reminder = [&](const char* reason, Timestamp dueAt) {
+        reminders.push_back({{"reason", reason}, {"dueAt", dueAt},
+                             {"overdueSeconds", at - dueAt}, {"recipient", result.at("owner")}});
+    };
+    if (overdue.queueOverdue) reminder("unclaimed", workflow.queuedAt() + queueLimit);
+    if (overdue.checkpointOverdue) reminder("checkpoint", workflow.stages().back().checkpointAt);
+    if (overdue.offerOverdue) reminder("handoff", offer->dueAt);
+    result["followupActions"] = std::move(reminders);
     std::int64_t totalEffort = 0;
     Json stages = Json::array();
     for (const auto& stage : workflow.stages()) {
@@ -203,7 +232,7 @@ struct EventStore::Impl {
                 if (!schema.next()) throw std::runtime_error("Cannot read database schema");
                 version = static_cast<int>(schema.number(0));
             }
-            if (version > 2) throw std::runtime_error("Unsupported Relay database schema");
+            if (version > 3) throw std::runtime_error("Unsupported Relay database schema");
             if (version == 0) execute(db,
                 "CREATE TABLE events(id INTEGER PRIMARY KEY,title TEXT NOT NULL,description TEXT NOT NULL,"
                 "reporter TEXT NOT NULL,tags TEXT NOT NULL,created_at INTEGER NOT NULL,initial_queue TEXT NOT NULL);"
@@ -211,8 +240,13 @@ struct EventStore::Impl {
                 "revision INTEGER NOT NULL,actor TEXT NOT NULL,time INTEGER NOT NULL,payload TEXT NOT NULL,"
                 "PRIMARY KEY(event_id,revision));");
             if (version < 2) execute(db,
-                "CREATE TABLE team_settings(id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);"
-                "PRAGMA user_version=2;");
+                "CREATE TABLE team_settings(id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);");
+            if (version < 3) execute(db,
+                "CREATE TABLE attachments(id INTEGER PRIMARY KEY,event_id INTEGER NOT NULL REFERENCES events(id),"
+                "name TEXT NOT NULL,kind TEXT NOT NULL CHECK(kind IN ('attachment','log')),"
+                "actor TEXT NOT NULL,time INTEGER NOT NULL,data BLOB NOT NULL);"
+                "CREATE INDEX attachments_event ON attachments(event_id,id);"
+                "PRAGMA user_version=3;");
             transaction.commit();
         } catch (...) {
             sqlite3_close(db);
@@ -245,6 +279,26 @@ struct EventStore::Impl {
             event.lastActionAt = at;
         }
         return event;
+    }
+
+    Json detail(std::int64_t id, Timestamp at) {
+        auto result = present(load(id, true), at, true);
+        auto files = Json::array();
+        Statement rows(db, "SELECT id,name,kind,actor,time,length(data) FROM attachments WHERE event_id=? ORDER BY id");
+        rows.bind(1, id);
+        while (rows.next()) files.push_back(attachmentMetadata(rows));
+        result["attachments"] = std::move(files);
+        return result;
+    }
+
+    void appendAction(std::int64_t id, const std::string& actor, Timestamp at, Revision revision, const Json& action) {
+        Statement insert(db, "INSERT INTO actions(event_id,revision,actor,time,payload) VALUES(?,?,?,?,?)");
+        insert.bind(1, id);
+        insert.bind(2, static_cast<std::int64_t>(revision));
+        insert.bind(3, actor);
+        insert.bind(4, at);
+        insert.bind(5, action.dump());
+        insert.next();
     }
 
     sqlite3* db{};
@@ -288,7 +342,7 @@ Json EventStore::submit(const std::string& actor, const Json& input) {
     insert.bind(6, queue);
     insert.next();
     const auto id = sqlite3_last_insert_rowid(impl_->db);
-    auto result = present(impl_->load(id, true), at, true);
+    auto result = impl_->detail(id, at);
     transaction.commit();
     return result;
 }
@@ -314,7 +368,7 @@ Json EventStore::list(const EventListQuery& query) {
     std::string sql =
         "WITH candidates AS ("
         "SELECT e.id,e.created_at,MAX(e.created_at,COALESCE(a.time,e.created_at)) AS updated_at,"
-        "CASE WHEN json_extract(a.payload,'$.type')='complete' THEN a.time END AS completed_at "
+        "(SELECT time FROM actions WHERE event_id=e.id AND json_extract(payload,'$.type')='complete' LIMIT 1) AS completed_at "
         "FROM events e LEFT JOIN actions a ON a.event_id=e.id AND a.revision=("
         "SELECT MAX(revision) FROM actions WHERE event_id=e.id) "
         "WHERE (?1='' OR instr(lower(e.title),lower(?1))>0) "
@@ -364,10 +418,12 @@ Json EventStore::list(const EventListQuery& query) {
 Json EventStore::show(std::int64_t id) {
     std::scoped_lock guard(impl_->mutex);
     Transaction transaction(impl_->db, false);
-    return present(impl_->load(id, true), currentTime(), true);
+    return impl_->detail(id, currentTime());
 }
 
 Json EventStore::act(std::int64_t id, const std::string& actor, bool automation, const Json& input) {
+    if (input.at("type") == "attachment" || input.at("type") == "classify")
+        throw std::invalid_argument("Use the dedicated event endpoint");
     std::scoped_lock guard(impl_->mutex);
     Transaction transaction(impl_->db, true);
     auto event = impl_->load(id, false);
@@ -377,16 +433,110 @@ Json EventStore::act(std::int64_t id, const std::string& actor, bool automation,
     }
     const auto at = std::max(event.lastActionAt, currentTime());
     enact(event.workflow, actor, at, input);
-    Statement insert(impl_->db, "INSERT INTO actions(event_id,revision,actor,time,payload) VALUES(?,?,?,?,?)");
-    insert.bind(1, id);
-    insert.bind(2, static_cast<std::int64_t>(event.workflow.revision()));
-    insert.bind(3, actor);
-    insert.bind(4, at);
-    insert.bind(5, input.dump());
-    insert.next();
-    auto result = present(impl_->load(id, true), at, true);
+    impl_->appendAction(id, actor, at, event.workflow.revision(), input);
+    auto result = impl_->detail(id, at);
     transaction.commit();
     return result;
 }
 
+Json EventStore::attach(std::int64_t id, const std::string& actor, std::string_view kind,
+                        std::string_view name, std::string_view contents) {
+    if ((kind != "attachment" && kind != "log") || contents.empty() || contents.size() > maxAttachmentBytes ||
+        name.empty() || name.size() > 180 || name == "." || name == ".." ||
+        std::ranges::any_of(name, [](unsigned char ch) {
+            return ch < 32 || ch == 127 || ch == '/' || ch == '\\';
+        }))
+        throw std::invalid_argument("Invalid file name, category, or size");
+    // Validate UTF-8 before writing metadata into SQLite.
+    static_cast<void>(Json(std::string(name)).dump());
+    constexpr std::int64_t eventLimit = 60 * 1024 * 1024;
+    std::scoped_lock guard(impl_->mutex);
+    Transaction transaction(impl_->db, true);
+    auto event = impl_->load(id, false);
+    if (event.workflow.status() != Status::inProgress || event.workflow.stages().back().owner != actor)
+        throw Forbidden("Only the current handler can upload materials");
+    {
+        Statement usage(impl_->db, "SELECT count(*),COALESCE(sum(length(data)),0) FROM attachments WHERE event_id=?");
+        usage.bind(1, id);
+        if (!usage.next()) throw std::runtime_error("Cannot read attachment usage");
+        if (usage.number(0) >= 100 || usage.number(1) + static_cast<std::int64_t>(contents.size()) > eventLimit)
+            throw std::invalid_argument("This event has reached its material limit (100 files or 60 MiB)");
+    }
+    const auto at = std::max(event.lastActionAt, currentTime());
+    Statement insert(impl_->db, "INSERT INTO attachments(event_id,name,kind,actor,time,data) VALUES(?,?,?,?,?,?)");
+    insert.bind(1, id);
+    insert.bind(2, name);
+    insert.bind(3, kind);
+    insert.bind(4, actor);
+    insert.bind(5, at);
+    insert.bindBlob(6, contents);
+    insert.next();
+    const Json action{{"type", "attachment"}, {"revision", event.workflow.revision()},
+                      {"attachmentId", sqlite3_last_insert_rowid(impl_->db)}, {"name", name}};
+    enact(event.workflow, actor, at, action);
+    impl_->appendAction(id, actor, at, event.workflow.revision(), action);
+    auto result = impl_->detail(id, at);
+    transaction.commit();
+    return result;
+}
+
+AttachmentFile EventStore::attachment(std::int64_t eventId, std::int64_t attachmentId) {
+    std::scoped_lock guard(impl_->mutex);
+    Statement row(impl_->db, "SELECT id,name,kind,actor,time,length(data),data FROM attachments WHERE event_id=? AND id=?");
+    row.bind(1, eventId);
+    row.bind(2, attachmentId);
+    if (!row.next()) throw NotFound("Material not found");
+    return {attachmentMetadata(row), row.blob(6)};
+}
+
+EventMaterial EventStore::material(std::int64_t id, const std::string& actor) {
+    std::scoped_lock guard(impl_->mutex);
+    Transaction transaction(impl_->db, false);
+    auto event = impl_->detail(id, currentTime());
+    const auto& stages = event.at("stages");
+    const bool finalHandler = event.at("status") == "completed" && !stages.empty() &&
+        stages.back().at("owner") == actor;
+    if (event.at("owner") != actor && !finalHandler)
+        throw Forbidden("Only the current or final handler can export this event");
+    std::vector<AttachmentFile> attachments;
+    Statement rows(impl_->db, "SELECT id,name,kind,actor,time,length(data),data FROM attachments WHERE event_id=? ORDER BY id");
+    rows.bind(1, id);
+    while (rows.next()) attachments.push_back({attachmentMetadata(rows), rows.blob(6)});
+    return {std::move(event), std::move(attachments)};
+}
+
+Json EventStore::classify(std::int64_t id, const std::string& actor, const Json& input, bool activeGroup) {
+    const auto group = field(input, "group", 80);
+    const auto& tags = input.at("tags");
+    if (!tags.is_array() || tags.size() > 20) throw std::invalid_argument("Invalid tags");
+    for (const auto& tag : tags) static_cast<void>(field(Json{{"tag", tag}}, "tag", 80));
+    std::scoped_lock guard(impl_->mutex);
+    Transaction transaction(impl_->db, true);
+    auto event = impl_->load(id, false);
+    if (!activeGroup && group != event.workflow.queue()) throw std::invalid_argument("Group is archived");
+    const auto at = std::max(event.lastActionAt, currentTime());
+    const Json action{{"type", "classify"}, {"revision", input.at("revision")},
+                      {"previousGroup", event.workflow.queue()}, {"previousTags", event.tags},
+                      {"group", group}, {"tags", tags}};
+    enact(event.workflow, actor, at, action);
+    Statement update(impl_->db, "UPDATE events SET tags=? WHERE id=?");
+    update.bind(1, tags.dump());
+    update.bind(2, id);
+    update.next();
+    impl_->appendAction(id, actor, at, event.workflow.revision(), action);
+    auto result = impl_->detail(id, at);
+    transaction.commit();
+    return result;
+}
+
+bool EventStore::usesGroup(std::string_view id) {
+    std::scoped_lock guard(impl_->mutex);
+    Statement rows(impl_->db,
+        "SELECT 1 FROM events e WHERE COALESCE((SELECT CASE json_extract(payload,'$.type') "
+        "WHEN 'classify' THEN json_extract(payload,'$.group') ELSE json_extract(payload,'$.queue') END "
+        "FROM actions WHERE event_id=e.id AND json_extract(payload,'$.type') IN ('classify','return') "
+        "ORDER BY revision DESC LIMIT 1), e.initial_queue)=? LIMIT 1");
+    rows.bind(1, id);
+    return rows.next();
+}
 }  // namespace issuetrace::relay

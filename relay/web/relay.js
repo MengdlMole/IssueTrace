@@ -2,6 +2,17 @@
 
 const $ = id => document.getElementById(id);
 const statusLabels = {queued: "待认领", inProgress: "处理中", completed: "已结案"};
+const markdown = window.markdownit?.({html: false, breaks: true});
+if (markdown) {
+  markdown.disable("image");
+  const renderLink = markdown.renderer.rules.link_open ||
+    ((tokens, index, options, _env, renderer) => renderer.renderToken(tokens, index, options));
+  markdown.renderer.rules.link_open = (tokens, index, options, env, renderer) => {
+    tokens[index].attrSet("target", "_blank");
+    tokens[index].attrSet("rel", "noopener noreferrer");
+    return renderLink(tokens, index, options, env, renderer);
+  };
+}
 const actions = {
   claim: ["认领", "checkpointMinutes", "下次更新期限（分钟）", 120],
   propose: ["邀请接手", "recipient", "接手人"],
@@ -11,6 +22,8 @@ const actions = {
   checkpoint: ["调整下次更新期限", "checkpointMinutes", "距现在（分钟）", 120],
   effort: ["填写该阶段实际耗时", "minutes", "总分钟数", 0],
   return: ["退回分组待认领", "group", "分组"],
+  attachment: ["上传材料"],
+  classify: ["修改分组和标签"],
   complete: ["结案", "text", "结论"]
 };
 let context;
@@ -29,6 +42,13 @@ function node(tag, text, className) {
   if (text !== undefined) item.textContent = text;
   if (className) item.className = className;
   return item;
+}
+
+function progressText(text) {
+  if (!markdown) return node("p", text, "note");
+  const content = node("div", undefined, "markdown-content");
+  content.innerHTML = markdown.render(text);
+  return content;
 }
 
 function announce(text, error = false) {
@@ -103,12 +123,12 @@ function eventRow(event) {
   firstLine.append(node("span", "#" + event.id, "event-id"), node("span", event.title, "cell-text event-name"));
   link.append(firstLine);
   const latest = event.status === "completed" ? event.conclusion : event.progress;
-  if (latest) link.append(node("span", latest, "cell-text compact-update"));
   if (event.tags.length) {
     const tags = node("span", event.tags.join(" · "), "cell-text event-tags");
     tags.title = event.tags.join("、");
     link.append(tags);
   }
+  if (latest) link.append(node("span", latest, "cell-text compact-update"));
   const newTab = node("a", "新标签页", "event-new-tab");
   newTab.href = link.href;
   newTab.target = "_blank";
@@ -366,18 +386,18 @@ function eventPipeline(event) {
   return pipeline;
 }
 
-async function downloadMaterial(id, button) {
+async function downloadFile(path, button, filename) {
   button.disabled = true;
   try {
-    const response = await fetch("/api/v1/events/" + id + "/material");
+    const response = await fetch(path);
     if (response.status === 403) throw new Error("处理人已变更，请刷新详情后重试。");
     if (response.status === 401) throw new Error("登录已失效，请重新登录后下载。");
     if (!response.ok) throw new Error("下载处理材料失败。");
-    const filename = /filename=(IssueTrace-Relay-\d+-r\d+\.zip)$/.exec(response.headers.get("Content-Disposition"))?.[1];
+    const archiveName = /filename=(IssueTrace-Relay-\d+-r\d+\.zip)$/.exec(response.headers.get("Content-Disposition"))?.[1];
     const url = URL.createObjectURL(await response.blob());
     const link = node("a");
     link.href = url;
-    link.download = filename || "IssueTrace-Relay-" + id + ".zip";
+    link.download = archiveName || filename;
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 30000);
   } catch (error) {
@@ -385,6 +405,159 @@ async function downloadMaterial(id, button) {
   } finally {
     button.disabled = false;
   }
+}
+
+function renderHistory(history, event) {
+  history.replaceChildren(...event.history.toReversed().map(entry => {
+    const item = node("li");
+    const meta = node("div", undefined, "meta");
+    meta.append(member(entry.actor), " · ", timeElement(entry.at));
+    item.append(node("strong", actions[entry.type]?.[0] || entry.type), meta);
+    if (entry.type === "attachment") item.append(node("p", entry.name, "note"));
+    if (entry.text) item.append(entry.type === "progress" ? progressText(entry.text) : node("p", entry.text, "note"));
+    return item;
+  }));
+}
+
+function materialPanel(event, onUpload) {
+  const panel = node("div", undefined, "material-panel");
+  const listing = node("ul", undefined, "material-list");
+  const empty = node("p", "暂无上传材料", "meta");
+  const path = "/api/v1/events/" + event.id + "/attachments";
+  const refreshList = () => {
+    const files = event.attachments || [];
+    empty.hidden = files.length > 0;
+    listing.replaceChildren(...files.map(file => {
+      const row = node("li");
+      const info = node("div");
+      const meta = node("div", undefined, "meta");
+      const size = file.size >= 1024 * 1024 ? (file.size / (1024 * 1024)).toFixed(1) + " MiB" :
+        file.size >= 1024 ? (file.size / 1024).toFixed(1) + " KiB" : file.size + " B";
+      meta.append(file.kind === "log" ? "日志" : "附件", " · " + size + " · " + member(file.actor) + " · ",
+        timeElement(file.uploadedAt, true));
+      info.append(node("strong", file.name), meta);
+      const download = node("button", "下载");
+      download.type = "button";
+      download.setAttribute("aria-label", "下载 " + file.name);
+      download.addEventListener("click", () => downloadFile(path + "/" + file.id, download, file.name));
+      row.append(info, download);
+      return row;
+    }));
+  };
+  panel.append(empty, listing);
+  refreshList();
+  if (event.owner !== context.actor) return panel;
+  const form = node("form", undefined, "material-form");
+  const fileLabel = node("label", "材料文件");
+  const fileInput = node("input");
+  fileInput.type = "file";
+  fileInput.required = true;
+  fileLabel.append(fileInput);
+  const kindLabel = node("label", "类型");
+  const select = node("select");
+  options(select, [["attachment", "附件"], ["log", "日志"]]);
+  kindLabel.append(select);
+  const submit = node("button", "上传材料", "primary");
+  const message = node("p", "", "meta material-message");
+  message.setAttribute("role", "status");
+  form.append(fileLabel, kindLabel, submit, message);
+  panel.prepend(form);
+  form.addEventListener("submit", async e => {
+    e.preventDefault();
+    const file = fileInput.files[0];
+    if (!file || submit.disabled) return;
+    message.classList.remove("alert");
+    if (!file.size || file.size > 20 * 1024 * 1024) {
+      message.textContent = "请选取 1 B 至 20 MiB 的文件。";
+      message.classList.add("alert");
+      return;
+    }
+    submit.disabled = true;
+    message.textContent = "正在上传…";
+    try {
+      const query = new URLSearchParams({name: file.name, kind: select.value});
+      const response = await fetch(path + "?" + query, {
+        method: "POST", headers: {"Content-Type": "application/octet-stream"}, body: file
+      });
+      if (response.status === 413) throw new Error("文件超过 20 MiB。");
+      const updated = await response.json();
+      if (!response.ok) throw new Error(response.status === 403 ? "只有当前处理人可以上传材料。" : updated.error);
+      onUpload(updated);
+      if (!panel.isConnected) return;
+      form.reset();
+      refreshList();
+      message.textContent = "已上传 " + file.name;
+    } catch (error) {
+      message.classList.add("alert");
+      message.textContent = error.message;
+    } finally {
+      submit.disabled = false;
+    }
+  });
+  return panel;
+}
+
+function classificationPanel(event, onSave) {
+  const form = node("form");
+  const group = node("label", "分组");
+  const select = node("select");
+  const groups = Object.entries(context.groups);
+  if (!Object.hasOwn(context.groups, event.group)) groups.push([event.group, groupLabel(event.group)]);
+  options(select, groups);
+  select.value = event.group;
+  group.append(select);
+  form.append(group);
+
+  const tags = node("fieldset", undefined, "classification-tags");
+  tags.append(node("legend", "标签"));
+  for (const tag of new Set([...(context.tags || []), ...event.tags])) {
+    const label = node("label", undefined, "checkbox");
+    const checkbox = node("input");
+    checkbox.type = "checkbox";
+    checkbox.name = "tag";
+    checkbox.value = tag;
+    checkbox.checked = event.tags.includes(tag);
+    label.append(checkbox, document.createTextNode(tag));
+    tags.append(label);
+  }
+  if (tags.children.length > 1) form.append(tags);
+  const extra = node("input");
+  if (context.tags === null) {
+    const label = node("label", "补充标签");
+    extra.placeholder = "用英文逗号分隔";
+    label.append(extra);
+    form.append(label);
+  }
+  const submit = node("button", "保存分组和标签");
+  const message = node("p", "", "meta material-message");
+  message.setAttribute("role", "status");
+  form.append(submit, message);
+  form.addEventListener("submit", async e => {
+    e.preventDefault();
+    if (submit.disabled) return;
+    submit.disabled = true;
+    message.classList.remove("alert");
+    try {
+      const selected = new FormData(form).getAll("tag");
+      const additional = extra.value.split(",").map(tag => tag.trim()).filter(Boolean);
+      onSave(await api("/events/" + event.id + "/classification", {
+        group: select.value, tags: [...new Set([...selected, ...additional])], revision: event.revision
+      }));
+      if (additional.length) {
+        const updated = classificationPanel(event, onSave);
+        updated.querySelector(".material-message").textContent = "已保存";
+        form.replaceWith(updated);
+      } else {
+        message.textContent = "已保存";
+      }
+    } catch (error) {
+      message.classList.add("alert");
+      message.textContent = error.status === 409 ? "事件已更新，请刷新详情后重试。" : error.message;
+    } finally {
+      submit.disabled = false;
+    }
+  });
+  return form;
 }
 
 function renderEvent(event) {
@@ -400,7 +573,8 @@ function renderEvent(event) {
       (event.status === "completed" && event.stages.at(-1)?.owner === context.actor)) {
     const download = node("button", "下载处理材料", "download-link");
     download.type = "button";
-    download.addEventListener("click", () => downloadMaterial(event.id, download));
+    download.addEventListener("click", () => downloadFile("/api/v1/events/" + event.id + "/material",
+      download, "IssueTrace-Relay-" + event.id + ".zip"));
     caption.append(download);
   }
   summary.prepend(caption);
@@ -416,6 +590,9 @@ function renderEvent(event) {
   ]) {
     const fact = node("div");
     const content = node("dd");
+    if (label === "最后更新") content.id = "detail-updated";
+    if (label === "分组") content.id = "detail-group";
+    if (label === "标签") content.id = "detail-tags";
     content.append(value);
     fact.append(node("dt", label), content);
     facts.append(fact);
@@ -429,10 +606,12 @@ function renderEvent(event) {
     const section = node("section", undefined, "panel");
     section.append(node("h2", label), content);
     column.append(section);
+    return section;
   };
-  panel(main, "事件流程", eventPipeline(event));
+  let pipeline = eventPipeline(event);
+  panel(main, "事件流程", pipeline);
   panel(main, "事件描述", event.description ? node("p", event.description, "note") : node("p", "暂无描述", "meta"));
-  if (event.progress) panel(main, "最新进展", node("p", event.progress, "note"));
+  if (event.progress) panel(main, "最新进展", progressText(event.progress));
   if (event.conclusion) panel(main, "事件结论", node("p", event.conclusion, "note"));
   if (event.offer) {
     const offer = node("p", "待 " + member(event.offer.recipient) + " 接手 · 截止 ");
@@ -441,18 +620,31 @@ function renderEvent(event) {
   }
   const controls = available(event);
   if (controls.length) panel(side, "处理事件", actionForm(event, controls));
-  if (event.history.length) {
-    const history = node("ol", undefined, "event-timeline");
-    for (const entry of event.history.toReversed()) {
-      const item = node("li");
-      const meta = node("div", undefined, "meta");
-      meta.append(member(entry.actor), " · ", timeElement(entry.at));
-      item.append(node("strong", actions[entry.type]?.[0] || entry.type), meta);
-      if (entry.text) item.append(node("p", entry.text, "note"));
-      history.append(item);
+  const history = node("ol", undefined, "event-timeline");
+  let historyPanel;
+  const applyUpdate = updated => {
+    listReady = false;
+    if (!$("list-view").hidden) loadList();
+    else ++listSequence;
+    if (!main.isConnected || updated.revision < event.revision) return;
+    const groupChanged = event.group !== updated.group;
+    Object.assign(event, updated);
+    $("detail-updated").replaceChildren(timeElement(event.updatedAt));
+    $("detail-group").textContent = groupLabel(event.group);
+    $("detail-tags").textContent = event.tags.length ? event.tags.join("、") : "—";
+    if (groupChanged) {
+      const nextPipeline = eventPipeline(event);
+      pipeline.replaceWith(nextPipeline);
+      pipeline = nextPipeline;
     }
-    panel(main, "处理记录", history);
-  }
+    renderHistory(history, event);
+    historyPanel.hidden = !event.history.length;
+  };
+  panel(main, "处理材料", materialPanel(event, applyUpdate));
+  if (context.role === "admin") panel(side, "编辑分组和标签", classificationPanel(event, applyUpdate));
+  historyPanel = panel(main, "处理记录", history);
+  historyPanel.hidden = !event.history.length;
+  renderHistory(history, event);
   layout.append(main);
   if (side.childElementCount) {
     layout.classList.add("has-sidebar");
@@ -514,13 +706,19 @@ async function loadAdmin() {
       });
       row.append(form, adminButton(archived ? "恢复分组" : "归档分组", () => {
         manage({type: archived ? "restoreGroup" : "archiveGroup", id});
+      }), adminButton("删除分组", () => {
+        if (confirm("删除分组「" + label + "」？分组内的事件需要先改组。"))
+          manage({type: "deleteGroup", id});
       }));
       return row;
     }));
     $("tag-mode").hidden = data.tags !== null;
     $("admin-tags").replaceChildren(...(data.tags || []).map(tag => {
       const row = node("li");
-      row.append(node("span", tag), adminButton("停用", () => manage({type: "removeTag", tag})));
+      row.append(node("span", tag), adminButton("删除标签", () => {
+        if (confirm("从候选列表删除「" + tag + "」？已有事件上的标签会保留。"))
+          manage({type: "removeTag", tag});
+      }));
       return row;
     }));
   } catch (error) {
@@ -550,7 +748,8 @@ async function manage(command, form) {
       await loadList();
     }
   } catch (error) {
-    if (!$("admin-view").hidden) announce(error.message, true);
+    if (!$("admin-view").hidden) announce(command.type === "deleteGroup" && error.status === 409
+      ? "该分组仍有事件，请先在事件详情中改组，或使用归档。" : error.message, true);
   } finally {
     $("admin-controls").disabled = false;
     if (!$("admin-view").hidden && !$("issued-credential").hidden &&
@@ -663,7 +862,7 @@ $("login-form").addEventListener("submit", async event => {
     await enterWorkspace(await api("/context"));
   } catch (error) {
     announce(error.status === 401
-      ? sessionCreated ? "浏览器未接受登录会话，请使用 HTTPS 或本机地址，并确认已允许 Cookie。" : "访问令牌无效。"
+      ? sessionCreated ? "浏览器未接受登录会话，请确认已允许 Cookie，并从同一地址打开 Relay。" : "访问令牌无效。"
       : error.message, true);
   } finally {
     button.disabled = false;
@@ -729,6 +928,7 @@ $("open-submit").addEventListener("click", async () => {
     setContext(await api("/context"));
     if ($("list-view").hidden) return;
     options(form.elements.group, Object.entries(context.groups));
+    if (Object.hasOwn(context.groups, $("group-filter").value)) form.elements.group.value = $("group-filter").value;
     const managed = context.tags !== null;
     $("freeform-tags").hidden = managed;
     form.elements.tags.disabled = managed;
