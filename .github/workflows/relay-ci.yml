@@ -58,7 +58,17 @@ jobs:
       - name: Build and smoke-test Relay on Windows
         if: runner.os == 'Windows'
         shell: msys2 {0}
-        run: bash relay/build-ci.sh
+        run: |
+          if bash relay/build-ci.sh; then exit 0; fi
+          log=build/relay/Testing/Temporary/LastTest.log
+          if [[ -f "$log" ]]; then
+            details=$(tail -c 5000 "$log")
+            details=${details//%/%25}
+            details=${details//$'\r'/%0D}
+            details=${details//$'\n'/%0A}
+            printf '::error title=Relay Windows CTest failure::%s\n' "$details"
+          fi
+          exit 1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: relay-${{ matrix.platform }}-${{ matrix.architecture }}
