@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import concurrent.futures
+from contextlib import closing
 import hashlib
 import io
 import json
@@ -275,7 +276,7 @@ with tempfile.TemporaryDirectory(prefix="issuetrace-测试-") as directory:
         call(overdue_action, "bob", {"type": "claim", "revision": 0, "checkpointMinutes": 1})
         call(overdue_action, "bob", {"type": "propose", "revision": 1, "recipient": "alice", "offerMinutes": 1})
         now = int(time.time())
-        with sqlite3.connect(root / "relay.sqlite3") as database:
+        with closing(sqlite3.connect(root / "relay.sqlite3")) as database, database:
             database.execute("UPDATE events SET created_at=? WHERE id=?", (now - 90000, queued["id"]))
             database.execute("UPDATE events SET created_at=? WHERE id=?", (now - 120, overdue["id"]))
             database.execute("UPDATE actions SET time=? WHERE event_id=?", (now - 120, overdue["id"]))

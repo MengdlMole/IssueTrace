@@ -4,16 +4,16 @@ Relay 是独立的团队事件箱。它提供团队 Web、JSON API 和 CLI，同
 
 ## 选择运行包
 
-从 [GitHub Releases](https://github.com/MengdlMole/IssueTrace/releases) 选择 Relay 版本。以下以 `0.4.0` 为例。服务只需在团队选定的主机上运行一份，成员通过浏览器访问。每个 Relay 实例对应一个团队。
+从 [GitHub Releases](https://github.com/MengdlMole/IssueTrace/releases) 选择 Relay 版本。以下以 `0.4.1` 为例。服务只需在团队选定的主机上运行一份，成员通过浏览器访问。每个 Relay 实例对应一个团队。
 
 若版本仍处于草稿阶段，请由有仓库写权限的维护者下载并分发归档及对应的 `.sha256` 文件。
 
 | 服务主机 | 归档 | 运行依赖 |
 |---|---|---|
-| Windows 11 x64 | `IssueTrace-Relay-0.4.0-windows-x86_64.zip` | 系统 UCRT 和 CNG，包内已编译 SQLite |
-| Ubuntu 24.04 x64 | `IssueTrace-Relay-0.4.0-linux-x86_64.tar.gz` | 系统 SQLite 与 OpenSSL 3 |
-| Ubuntu 24.04 arm64 | `IssueTrace-Relay-0.4.0-linux-arm64.tar.gz` | 系统 SQLite 与 OpenSSL 3 |
-| macOS Apple Silicon | `IssueTrace-Relay-0.4.0-macos-arm64.tar.gz` | 系统 SQLite 与 CommonCrypto |
+| Windows 11 x64 | `IssueTrace-Relay-0.4.1-windows-x86_64.zip` | 系统 UCRT 和 CNG，包内已编译 SQLite |
+| Ubuntu 24.04 x64 | `IssueTrace-Relay-0.4.1-linux-x86_64.tar.gz` | 系统 SQLite 与 OpenSSL 3 |
+| Ubuntu 24.04 arm64 | `IssueTrace-Relay-0.4.1-linux-arm64.tar.gz` | 系统 SQLite 与 OpenSSL 3 |
+| macOS Apple Silicon | `IssueTrace-Relay-0.4.1-macos-arm64.tar.gz` | 系统 SQLite 与 CommonCrypto |
 
 启动服务和使用 Web 界面只需表中依赖。使用团队 CLI 时另准备 Python 3.8+。
 
@@ -104,13 +104,13 @@ Remove-Variable token, hash, bytes
 打开 PowerShell，校验、解压并创建数据目录：
 
 ```powershell
-$archive = 'IssueTrace-Relay-0.4.0-windows-x86_64.zip'
+$archive = 'IssueTrace-Relay-0.4.1-windows-x86_64.zip'
 $expected = ((Get-Content -LiteralPath "$archive.sha256" -Raw).Trim() -split '\s+')[0]
 $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
 if ($actual -ne $expected) { throw 'Relay SHA-256 不匹配' }
 Expand-Archive -LiteralPath $archive -DestinationPath .
 
-$app = (Resolve-Path '.\IssueTrace-Relay-0.4.0-windows-x86_64').Path
+$app = (Resolve-Path '.\IssueTrace-Relay-0.4.1-windows-x86_64').Path
 $data = Join-Path $env:LOCALAPPDATA 'IssueTrace\Relay'
 New-Item -ItemType Directory -Path $data -Force | Out-Null
 $members = Join-Path $data 'members.json'
@@ -143,8 +143,8 @@ sudo apt-get install libsqlite3-0 libssl3t64
 
 ```sh
 case "$(uname -m)" in
-    x86_64) archive=IssueTrace-Relay-0.4.0-linux-x86_64.tar.gz ;;
-    aarch64|arm64) archive=IssueTrace-Relay-0.4.0-linux-arm64.tar.gz ;;
+    x86_64) archive=IssueTrace-Relay-0.4.1-linux-x86_64.tar.gz ;;
+    aarch64|arm64) archive=IssueTrace-Relay-0.4.1-linux-arm64.tar.gz ;;
     *) printf '当前架构没有对应的 Relay 包\n' >&2; exit 1 ;;
 esac
 sha256sum -c "$archive.sha256" && tar -xzf "$archive"
@@ -199,7 +199,7 @@ sudo journalctl -u issuetrace-relay.service -n 50 --no-pager
 用 `uname -m` 确认是 `arm64`。从终端执行：
 
 ```sh
-archive=IssueTrace-Relay-0.4.0-macos-arm64.tar.gz
+archive=IssueTrace-Relay-0.4.1-macos-arm64.tar.gz
 shasum -a 256 -c "$archive.sha256" && tar -xzf "$archive"
 app="$PWD/${archive%.tar.gz}"
 data="$HOME/Library/Application Support/IssueTrace Relay"
