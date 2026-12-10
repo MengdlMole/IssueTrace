@@ -21,7 +21,7 @@ Desk、Relay 和 CLI 统一遵循 [开源策略](docs/open-source-policy.md)。R
 
 | 项目 | 当前值 |
 |---|---|
-| 应用版本 | `2.1.3`，由 `CMakeLists.txt` 的 `project(... VERSION ...)` 唯一定义 |
+| 应用版本 | `2.1.4`，由 `CMakeLists.txt` 的 `project(... VERSION ...)` 唯一定义 |
 | 工作区 schema | `10`；打开旧 schema 前自动创建迁移快照，schema 10 将历史累计计时迁移为可统计的计时段，并拒绝打开未来 schema |
 | 产品阶段 | 内部预览版，不是面向公众的稳定版本 |
 | 数据模式 | 单用户、本地优先；SQLite 是唯一事实来源，不要求账号或网络 |
@@ -115,7 +115,7 @@ Desk 聚焦个人事件记录、跟踪、提醒和材料整理。团队接力流
 
 ### Windows 11
 
-1. 校验 `IssueTrace-2.1.3-windows-x86_64-dev.zip.sha256`。
+1. 校验 `IssueTrace-2.1.4-windows-x86_64-dev.zip.sha256`。
 2. 完整解压 ZIP 到任意可写目录，不要在压缩软件预览窗口中运行。
 3. 双击 `IssueTrace.exe`。EXE、DLL、`plugins/` 和 `qml/` 必须保持原相对位置。
 
@@ -123,12 +123,12 @@ Desk 聚焦个人事件记录、跟踪、提醒和材料整理。团队接力流
 
 ### macOS
 
-1. 完整解压 `IssueTrace-2.1.3-macos-<架构>-dev.zip`。
+1. 完整解压 `IssueTrace-2.1.4-macos-<架构>-dev.zip`。
 2. 打开 `IssueTrace.app`。开源开发包没有 Apple 商业签名；如被拦截，请在 Finder 中右键“打开”。
 
 ### Linux
 
-1. 解压 `IssueTrace-2.1.3-linux-<架构>-dev.tar.gz`。
+1. 解压 `IssueTrace-2.1.4-linux-<架构>-dev.tar.gz`。
 2. 运行目录中的 `./IssueTrace` 启动脚本。正式分发前应分别在 X11 和 Wayland 验证通知、托盘、剪贴板和文件对话框。
 
 首次启动默认使用“文档/IssueTraceWorkspace”，也可以从“工具 → 切换工作区”选择其他目录。工作区应放在程序解压目录之外。本项目尚未发布，因此不提供其他产品名称、数据库文件名或工作区目录的兼容入口。
@@ -212,6 +212,8 @@ issuetrace-cli local archive --workspace "/path/to/IssueTraceWorkspace" \
 
 `local init` 初始化工作区，`local create --title` 新建事件，`local record` 追加文本记录。`record` 和 `import` 支持 `--stdin`。`archive` 默认包含全部时间线记录，可重复指定 `--entry` 选择记录，或用 `--overview-only` 仅归档事件概要。默认查询仅返回事件和材料清单，需主动加 `--include-content` 才返回正文。CLI 不调用外部 AI 服务。将命令输出交给云端助手之前，应由调用方按任务范围选择可共享内容。
 
+Desk 还提供 `local export` 批量归档、`local export-table` 导出事件明细 XLSX、`local report` 按日期、分组或标签汇总，以及 `local serve` 本机 API。AI 可以通过 API 或可选的 MCP 适配器查询事件。通过 `--allow-create` 和 `--allow-record`，可以分别启用创建事件和追加时间线记录。[Desk、Relay 与 AI 接入指南](docs/ai-integration.md)
+
 ## 构建与测试
 
 ### GitHub Actions 打包和发布
@@ -222,20 +224,20 @@ issuetrace-cli local archive --workspace "/path/to/IssueTraceWorkspace" \
 并从同一提交生成 Desk 对应源码包。手动运行只生成 `desk-portable-*` 构建产物。
 
 推送新版本标签时，工作流要求标签为 `vMAJOR.MINOR.PATCH`，且与
-`CMakeLists.txt` 中的版本一致。以下以 `2.1.3` 为例，
+`CMakeLists.txt` 中的版本一致。以下以 `2.1.4` 为例，
 先提交对应版本和工作流并推送 `main`，再单独推送标签。
 
 ```sh
 git push origin main
-git tag -a v2.1.3 -m "IssueTrace 2.1.3"
-git push origin v2.1.3
+git tag -a v2.1.4 -m "IssueTrace Desk 2.1.4"
+git push origin v2.1.4
 ```
 
-也可以推送一条主题为 `release: prepare Desk v2.1.3` 的 `main` 提交。
+也可以推送一条主题为 `release: prepare Desk v2.1.4` 的 `main` 提交。
 工作流会打包该提交，校验通过后再创建指向该提交的标签和发布草稿。
 
 如果标签已经推送且 GitHub 没有登记 Desk 发布运行，可在版本仍为
-`2.1.3` 的 `main` 提交一条主题为 `release: build Desk v2.1.3` 的提交并推送。
+`2.1.4` 的 `main` 提交一条主题为 `release: build Desk v2.1.4` 的提交并推送。
 工作流会从已有标签对应的提交打包并创建草稿。
 
 全部平台的编译、测试、便携包冒烟及校验通过后，GitHub 会生成一个带自动
@@ -276,7 +278,7 @@ ctest --preset macos-homebrew-debug --output-on-failure
 应用显示版本、离线升级比较、压缩包名称、SBOM 和发布清单必须使用同一个版本号。正式打包前先修改 `CMakeLists.txt`：
 
 ```cmake
-project(IssueTrace VERSION 2.1.3 LANGUAGES C CXX)
+project(IssueTrace VERSION 2.1.4 LANGUAGES C CXX)
 ```
 
 版本只支持 `1`、`1.2`、`1.2.3` 或 `1.2.3.4` 这样的纯数字格式。打包脚本虽然提供版本参数，但该参数只覆盖归档名称和发布元数据，不能覆盖已经编译进程序的 `PROJECT_VERSION`；因此不要只靠脚本参数发布新版本。
@@ -331,7 +333,7 @@ podman machine start
 
 ```sh
 ISSUETRACE_CONTAINER_ENGINE=docker ISSUETRACE_BUILD_JOBS=4 \
-  ./packaging/portable/linux/build-cross-macos.sh x86_64 2.1.3
+  ./packaging/portable/linux/build-cross-macos.sh x86_64 2.1.4
 ```
 
 首次运行会构建包含 Qt 6.11.1、GCC、CMake 和 Ninja 的 Linux 构建镜像，

@@ -41,6 +41,8 @@ string(CONCAT content
     "    {\"type\": \"library\", \"name\": \"libxlsxwriter\", \"version\": "
     "\"1.2.4\", \"licenses\": [{\"expression\": "
     "\"BSD-2-Clause AND BSD-3-Clause AND Zlib AND MPL-2.0\"}]},\n"
+    "    {\"type\": \"library\", \"name\": \"cpp-httplib\", \"version\": \"0.68.0\", "
+    "\"licenses\": [{\"license\": {\"id\": \"MIT\"}}]},\n"
     "    {\"type\": \"library\", \"name\": \"${TOOLCHAIN} runtime\", "
     "\"version\": \"platform build\", \"licenses\": [{\"expression\": "
     "\"${toolchain_license}\"}]}\n"

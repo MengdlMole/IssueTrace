@@ -883,14 +883,21 @@ const std::filesystem::path& IssueStore::workspaceRoot() const {
 }
 
 StoredIssue IssueStore::createIssue(std::string title, std::string reporter) {
-    if (title.find_first_not_of(" \t\r\n") == std::string::npos) {
+    return createIssue(IssueDraft{std::move(title), std::move(reporter), {}, {}, {}});
+}
+
+StoredIssue IssueStore::createIssue(IssueDraft draft) {
+    if (draft.title.find_first_not_of(" \t\r\n") == std::string::npos) {
         throw std::invalid_argument("事件内容不能为空");
     }
     const auto now = nowMilliseconds();
     StoredIssue issue;
     issue.id = createUuid();
-    issue.title = std::move(title);
-    issue.reporter = std::move(reporter);
+    issue.title = std::move(draft.title);
+    issue.reporter = std::move(draft.reporter);
+    issue.originalProblem = std::move(draft.description);
+    issue.groupName = std::move(draft.group);
+    issue.tags = std::move(draft.tags);
     issue.createdAt = now;
     issue.updatedAt = now;
     issue.statusChangedAt = now;
@@ -898,7 +905,7 @@ StoredIssue IssueStore::createIssue(std::string title, std::string reporter) {
     try {
         Statement statement(impl_->db_,
             "INSERT INTO issues(id,title,reporter,status,priority,created_at,"
-            "updated_at,status_changed_at) VALUES(?,?,?,?,?,?,?,?)");
+            "updated_at,status_changed_at,original_problem,group_name,tags) VALUES(?,?,?,?,?,?,?,?,?,?,?)");
         bindText(statement.get(), 1, issue.id);
         bindText(statement.get(), 2, issue.title);
         bindText(statement.get(), 3, issue.reporter);
@@ -907,6 +914,9 @@ StoredIssue IssueStore::createIssue(std::string title, std::string reporter) {
         sqlite3_bind_int64(statement.get(), 6, issue.createdAt);
         sqlite3_bind_int64(statement.get(), 7, issue.updatedAt);
         sqlite3_bind_int64(statement.get(), 8, issue.statusChangedAt);
+        bindText(statement.get(), 9, issue.originalProblem);
+        bindText(statement.get(), 10, issue.groupName);
+        bindText(statement.get(), 11, issue.tags);
         if (sqlite3_step(statement.get()) != SQLITE_DONE) {
             throw std::runtime_error(sqlite3_errmsg(impl_->db_));
         }

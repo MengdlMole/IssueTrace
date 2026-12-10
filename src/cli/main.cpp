@@ -1,4 +1,5 @@
 #include "local_materials.hpp"
+#include "local_queries.hpp"
 
 #include <QCommandLineParser>
 #include <QCoreApplication>
@@ -21,12 +22,7 @@ void writeJson(FILE* output, const QJsonObject& object) {
     std::fputc('\n', output);
 }
 
-QJsonObject issueFields(const issuetrace::StoredIssue& issue) {
-    return {{QStringLiteral("id"), text(issue.id)},
-            {QStringLiteral("title"), text(issue.title)},
-            {QStringLiteral("status"), text(issue.status)},
-            {QStringLiteral("updatedAtMs"), static_cast<qint64>(issue.updatedAt)}};
-}
+using local_queries::issueFields;
 
 QString readStdin() {
     QFile input;
@@ -53,7 +49,7 @@ int main(int argc, char** argv) {
     parser.addVersionOption();
     parser.addPositionalArgument(QStringLiteral("scope"), QStringLiteral("local"));
     parser.addPositionalArgument(QStringLiteral("command"),
-        QStringLiteral("init, create, list, show, record, import, archive"));
+        QStringLiteral("init, create, list, show, record, import, archive, export, export-table, report, serve"));
     const QCommandLineOption workspace(QStringLiteral("workspace"),
         QStringLiteral("Explicit local workspace path"), QStringLiteral("directory"));
     const QCommandLineOption title(QStringLiteral("title"), QStringLiteral("Event title"),
@@ -66,16 +62,30 @@ int main(int argc, char** argv) {
     const QCommandLineOption standardInput(QStringLiteral("stdin"), QStringLiteral("Read record text from stdin"));
     const QCommandLineOption file(QStringLiteral("file"), QStringLiteral("Local attachment, repeatable"),
         QStringLiteral("path"));
-    const QCommandLineOption output(QStringLiteral("output"), QStringLiteral("Existing archive destination"),
-        QStringLiteral("directory"));
+    const QCommandLineOption output(QStringLiteral("output"), QStringLiteral("Archive destination or .xlsx output path"),
+        QStringLiteral("path"));
     const QCommandLineOption entry(QStringLiteral("entry"), QStringLiteral("Archive this timeline record, repeatable"),
         QStringLiteral("id"));
     const QCommandLineOption overviewOnly(QStringLiteral("overview-only"),
         QStringLiteral("Archive event overview without timeline records"));
     const QCommandLineOption content(QStringLiteral("include-content"), QStringLiteral("Include event and record bodies in show"));
     const QCommandLineOption json(QStringLiteral("json"), QStringLiteral("Emit JSON (default)"));
+    const QCommandLineOption group("group", "Group path", "group");
+    const QCommandLineOption tag("tag", "Tag (repeatable for creation)", "tag");
+    const QCommandLineOption query("query", "Search by title", "text");
+    const QCommandLineOption owner("owner", "Filter by handler", "text");
+    const QCommandLineOption status("status", "Filter by status", "status");
+    const QCommandLineOption reporter("reporter", "Reporter for event creation", "name");
+    const QCommandLineOption dateField("date-field", "created, updated or completed", "field", "created");
+    const QCommandLineOption from("from", "Inclusive UTC date or Unix seconds", "time");
+    const QCommandLineOption until("until", "Exclusive UTC date or Unix seconds", "time");
+    const QCommandLineOption by("by", "group, tag, status, day or month", "dimension", "group");
+    const QCommandLineOption port("port", "Loopback Desk API port", "port", "8410");
+    const QCommandLineOption allowCreate("allow-create", "Enable event creation through the Desk API");
+    const QCommandLineOption allowRecord("allow-record", "Enable timeline append through the Desk API");
     parser.addOptions({workspace, title, issue, type, body, standardInput, file, output,
-                       entry, overviewOnly, content, json});
+                       entry, overviewOnly, content, json, group, tag, query, owner, status,
+                       reporter, dateField, from, until, by, port, allowCreate, allowRecord});
     parser.process(application);
     try {
         const auto args = parser.positionalArguments();
@@ -99,46 +109,51 @@ int main(int argc, char** argv) {
         };
         const QStringList commands{QStringLiteral("init"), QStringLiteral("create"),
             QStringLiteral("list"), QStringLiteral("show"), QStringLiteral("record"),
-            QStringLiteral("import"), QStringLiteral("archive")};
+            QStringLiteral("import"), QStringLiteral("archive"), QStringLiteral("export"),
+            QStringLiteral("export-table"), QStringLiteral("report"), QStringLiteral("serve")};
         if (!commands.contains(command)) throw std::invalid_argument("Unknown local command. See --help");
         issuetrace::IssueStore store(local_materials::nativePath(QFileInfo(directory).absoluteFilePath()));
+        local_queries::Parameters filters;
+        for (const auto& [key, option] : {
+            std::pair{"group", &group}, std::pair{"tag", &tag}, std::pair{"q", &query}, std::pair{"owner", &owner},
+            std::pair{"status", &status}, std::pair{"dateField", &dateField}, std::pair{"from", &from},
+            std::pair{"until", &until}, std::pair{"by", &by}}) filters.insert(key, parser.value(*option));
         QJsonObject result{{QStringLiteral("ok"), true}};
         if (command == QStringLiteral("init")) {
             result.insert(QStringLiteral("workspace"), QFileInfo(directory).absoluteFilePath());
         } else if (command == QStringLiteral("create")) {
             require(title);
-            result.insert(QStringLiteral("event"), issueFields(store.createIssue(
-                parser.value(title).trimmed().toStdString())));
+            if (parser.isSet(standardInput) && parser.isSet(body))
+                throw std::invalid_argument("Choose either --text or --stdin");
+            result = local_queries::create(store, {{"title", parser.value(title)}, {"reporter", parser.value(reporter)},
+                {"description", parser.isSet(standardInput) ? readStdin() : parser.value(body)},
+                {"group", parser.value(group)}, {"tags", QJsonArray::fromStringList(parser.values(tag))}});
         } else if (command == QStringLiteral("list")) {
             QJsonArray events;
-            for (const auto& event : store.listIssues()) events.append(issueFields(event));
+            for (const auto& event : local_queries::select(store, filters)) events.append(issueFields(event));
             result.insert(QStringLiteral("events"), events);
+        } else if (command == "report" || command == "export-table" || command == "export") {
+            const auto events = local_queries::select(store, filters);
+            if (command == "report") result = local_queries::report(events, filters);
+            if (command == "export") {
+                require(output);
+                result = local_queries::archiveBatch(store, events, parser.value(output), parser.isSet(overviewOnly));
+            } else if (command == "export-table" || parser.isSet(output)) {
+                require(output);
+                const auto path = QFileInfo(parser.value(output)).absoluteFilePath();
+                local_queries::writeTable(events, command == "report" ? result : QJsonObject{}, path);
+                result.insert("path", path);
+                result.insert("total", static_cast<qint64>(events.size()));
+            }
+        } else if (command == "serve") {
+            bool ok = false;
+            const auto portNumber = parser.value(port).toInt(&ok);
+            if (!ok || portNumber < 1 || portNumber > 65535) throw std::invalid_argument("Invalid port");
+            return local_queries::serve(store, portNumber, parser.isSet(allowCreate), parser.isSet(allowRecord));
         } else if (command == QStringLiteral("show")) {
             require(issue);
-            const auto event = store.findIssue(issueId.toStdString());
-            if (!event) throw std::runtime_error("Event not found");
-            auto fields = issueFields(*event);
-            if (parser.isSet(content)) {
-                fields.insert(QStringLiteral("description"), text(event->originalProblem));
-                fields.insert(QStringLiteral("conclusion"), text(event->conclusion));
-            }
-            result.insert(QStringLiteral("event"), fields);
-            QJsonArray records;
-            for (const auto& record : store.listTimelineEntries(event->id)) {
-                QJsonObject data{{QStringLiteral("id"), text(record.id)},
-                                 {QStringLiteral("type"), text(record.type)},
-                                 {QStringLiteral("occurredAtMs"), static_cast<qint64>(record.occurredAt)}};
-                if (parser.isSet(content)) data.insert(QStringLiteral("content"), text(record.contentMarkdown));
-                QJsonArray attachments;
-                for (const auto& item : store.listAttachments(record.id)) {
-                    attachments.append(QJsonObject{{QStringLiteral("id"), text(item.id)},
-                        {QStringLiteral("name"), text(item.originalName)},
-                        {QStringLiteral("bytes"), static_cast<qint64>(item.byteSize)}});
-                }
-                data.insert(QStringLiteral("attachments"), attachments);
-                records.append(data);
-            }
-            result.insert(QStringLiteral("records"), records);
+            result = local_queries::detail(store, issueId, parser.isSet(content));
+            if (result.isEmpty()) throw std::runtime_error("Event not found");
         } else if (command == QStringLiteral("archive")) {
             require(issue);
             require(output);

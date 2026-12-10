@@ -10,6 +10,7 @@ namespace issuetrace {
 struct XlsxCell {
     std::string text;
     std::optional<std::int64_t> utcMilliseconds;
+    std::optional<double> number{};
 };
 
 struct XlsxTable {

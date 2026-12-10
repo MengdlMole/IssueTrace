@@ -22,6 +22,9 @@ for entry in CMakeLists.txt CMakePresets.json LICENSE README.md \
     cmake -E copy "$repo_dir/$entry" "$stage_dir/$entry"
   fi
 done
+cmake -E make_directory "$stage_dir/integrations" "$stage_dir/skills/issuetrace-events"
+cmake -E copy "$repo_dir/integrations/issue_trace_mcp.py" "$stage_dir/integrations/"
+cmake -E copy "$repo_dir/skills/issuetrace-events/SKILL.md" "$stage_dir/skills/issuetrace-events/"
 if test -f "$repo_dir/.github/workflows/portable-release.yml"; then
   cmake -E make_directory "$stage_dir/.github/workflows"
   cmake -E copy "$repo_dir/.github/workflows/portable-release.yml" "$stage_dir/.github/workflows/"

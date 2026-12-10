@@ -14,6 +14,7 @@ The application and packaging toolchain use the following open-source projects:
 - SQLite 3.53.4 — Public Domain；目标环境没有 SQLite 开发库时从官方
   amalgamation 静态构建，并启用 FTS5
 - zlib 1.3.2（系统缺失时静态构建；否则使用系统或目标工具链版本）— Zlib
+- cpp-httplib 0.68.0（Desk 本机 API）— MIT
 - CMake — BSD-3-Clause
 - Ninja — Apache-2.0
 

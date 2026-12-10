@@ -5,6 +5,13 @@
   "artifact_kind": "portable-zip-development",
   "components": [
     {
+      "name": "cpp-httplib",
+      "version": "0.68.0",
+      "license": "MIT",
+      "source": "https://codeload.github.com/yhirose/cpp-httplib/tar.gz/refs/tags/v0.68.0",
+      "source_sha256": "637eb1e976c613b035bfa36f158bb4710eb48127da6947c20cda24c19d43f4d8"
+    },
+    {
       "name": "SQLite",
       "version": "3.53.4",
       "license": "Public-Domain",

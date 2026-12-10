@@ -34,6 +34,10 @@ struct StoredIssue {
     std::optional<std::int64_t> deletedAt;
 };
 
+struct IssueDraft {
+    std::string title, reporter, description, group, tags;
+};
+
 struct TimelineEntry {
     std::string id;
     std::string issueId;
@@ -119,6 +123,7 @@ public:
     [[nodiscard]] std::int64_t dataVersion() const;
     [[nodiscard]] StoredIssue createIssue(std::string title,
                                           std::string reporter = {});
+    [[nodiscard]] StoredIssue createIssue(IssueDraft draft);
     [[nodiscard]] std::vector<StoredIssue> listIssues() const;
     [[nodiscard]] std::vector<StoredIssue> listDeletedIssues() const;
     [[nodiscard]] std::vector<StoredIssue> searchIssues(

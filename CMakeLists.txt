@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(IssueTrace VERSION 2.1.3 LANGUAGES C CXX)
+project(IssueTrace VERSION 2.1.4 LANGUAGES C CXX)
 
 # Placeholder identity for development archives. A stable release must override
 # this with an identifier controlled by the publisher.
@@ -161,8 +161,17 @@ if(ISSUETRACE_BUILD_DESKTOP)
     add_library(issuetrace_local src/app/local_materials.cpp)
     target_include_directories(issuetrace_local PUBLIC src/app)
     target_link_libraries(issuetrace_local PUBLIC issuetrace_core Qt6::Core)
-    add_executable(issuetrace-cli src/cli/main.cpp)
-    target_link_libraries(issuetrace-cli PRIVATE issuetrace_local)
+    FetchContent_Declare(desk_http
+        URL https://codeload.github.com/yhirose/cpp-httplib/tar.gz/refs/tags/v0.68.0
+        URL_HASH SHA256=637eb1e976c613b035bfa36f158bb4710eb48127da6947c20cda24c19d43f4d8
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE SOURCE_SUBDIR unused)
+    FetchContent_MakeAvailable(desk_http)
+    add_executable(issuetrace-cli src/cli/main.cpp src/cli/local_queries.cpp src/cli/local_http.cpp)
+    target_include_directories(issuetrace-cli SYSTEM PRIVATE "${desk_http_SOURCE_DIR}")
+    target_link_libraries(issuetrace-cli PRIVATE issuetrace_local Threads::Threads)
+    if(WIN32)
+        target_link_libraries(issuetrace-cli PRIVATE ws2_32)
+    endif()
     target_compile_definitions(issuetrace-cli PRIVATE ISSUETRACE_APP_VERSION="${PROJECT_VERSION}")
     if(APPLE)
         set_target_properties(issuetrace-cli PROPERTIES
@@ -304,6 +313,12 @@ if(ISSUETRACE_BUILD_DESKTOP)
             COMMAND "${CMAKE_COMMAND}"
                 -DCLI=$<TARGET_FILE:issuetrace-cli>
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/local_cli_integration.cmake")
+        find_package(Python3 QUIET COMPONENTS Interpreter)
+        if(Python3_Interpreter_FOUND)
+            add_test(NAME issuetrace_local_ai_integration COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/local_ai_integration.py" $<TARGET_FILE:issuetrace-cli>)
+            set_tests_properties(issuetrace_local_ai_integration PROPERTIES TIMEOUT 30)
+        endif()
         add_test(NAME issuetrace_material_import_smoke
             COMMAND "${CMAKE_COMMAND}" -E env
                 QT_QPA_PLATFORM=offscreen
@@ -388,6 +403,10 @@ if(ISSUETRACE_BUILD_DESKTOP)
         RUNTIME DESTINATION "${issuetrace_runtime_destination}"
     )
     install(FILES LICENSE THIRD_PARTY_NOTICES.md DESTINATION .)
+    install(FILES "${desk_http_SOURCE_DIR}/LICENSE" DESTINATION licenses RENAME cpp-httplib.txt)
+    install(FILES docs/ai-integration.md DESTINATION docs)
+    install(FILES integrations/issue_trace_mcp.py DESTINATION integrations)
+    install(FILES skills/issuetrace-events/SKILL.md DESTINATION skills/issuetrace-events)
     # Qt's deployment tool must run natively for the target platform. Native
     # builds use the official deployment API; cross builds are staged by the
     # platform packaging script using PE dependency inspection.

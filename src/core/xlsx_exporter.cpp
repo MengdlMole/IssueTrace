@@ -113,6 +113,10 @@ std::vector<unsigned char> buildXlsx(const XlsxTable& table) {
                                                &value, date),
                       "写入 XLSX 日期失败");
                 widths[column] = std::max<std::size_t>(widths[column], 18);
+            } else if (cell.number) {
+                check(worksheet_write_number(worksheet, static_cast<lxw_row_t>(row + 1),
+                                             static_cast<lxw_col_t>(column), *cell.number, body),
+                      "写入 XLSX 数值失败");
             } else {
                 const auto value = excelText(cell.text);
                 check(worksheet_write_string(worksheet, static_cast<lxw_row_t>(row + 1),
