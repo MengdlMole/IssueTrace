@@ -314,12 +314,19 @@ Json EventStore::teamSettings() {
     return query.next() ? Json::parse(query.text(0)) : Json(nullptr);
 }
 
-void EventStore::saveTeamSettings(const Json& settings) {
+void EventStore::saveTeamSettings(const Json& settings, const Json* expected) {
     std::scoped_lock guard(impl_->mutex);
+    Transaction transaction(impl_->db, true);
+    if (expected) {
+        Statement query(impl_->db, "SELECT value FROM team_settings WHERE id=1");
+        const auto current = query.next() ? Json::parse(query.text(0)) : Json(nullptr);
+        if (current != *expected) throw Conflict("Team settings changed during startup. Restart Relay.");
+    }
     Statement update(impl_->db, "INSERT INTO team_settings(id,value) VALUES(1,?) "
                                "ON CONFLICT(id) DO UPDATE SET value=excluded.value");
     update.bind(1, settings.dump());
     update.next();
+    transaction.commit();
 }
 
 Json EventStore::submit(const std::string& actor, const Json& input) {
@@ -347,7 +354,7 @@ Json EventStore::submit(const std::string& actor, const Json& input) {
     return result;
 }
 
-Json EventStore::list(const EventListQuery& query) {
+Json EventStore::list(const EventListQuery& query, bool all) {
     const auto column = [](EventTime field) -> std::string {
         switch (field) {
         case EventTime::created: return "created_at";
@@ -403,7 +410,7 @@ Json EventStore::list(const EventListQuery& query) {
         if (!query.owner.empty() && event.at("owner") != query.owner) continue;
         if (query.followup && std::ranges::none_of(event.at("followup"),
                 [](const Json& value) { return value == true; })) continue;
-        if (events.size() == 100) {
+        if (!all && events.size() == 100) {
             if (query.sort == EventTime::id && !query.ascending) next = lastId;
             nextCursor = std::to_string(lastKey) + ":" + std::to_string(lastId);
             break;

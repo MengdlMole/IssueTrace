@@ -50,7 +50,7 @@ public:
     explicit EventStore(const std::filesystem::path& database);
     ~EventStore();
     [[nodiscard]] nlohmann::json submit(const std::string& actor, const nlohmann::json& input);
-    [[nodiscard]] nlohmann::json list(const EventListQuery& query);
+    [[nodiscard]] nlohmann::json list(const EventListQuery& query, bool all = false);
     [[nodiscard]] nlohmann::json show(std::int64_t id);
     [[nodiscard]] nlohmann::json act(std::int64_t id, const std::string& actor,
                                     bool automation, const nlohmann::json& input);
@@ -62,7 +62,7 @@ public:
                                           const nlohmann::json& input, bool activeGroup);
     [[nodiscard]] bool usesGroup(std::string_view id);
     [[nodiscard]] nlohmann::json teamSettings();
-    void saveTeamSettings(const nlohmann::json& settings);
+    void saveTeamSettings(const nlohmann::json& settings, const nlohmann::json* expected = nullptr);
 
 private:
     struct Impl;

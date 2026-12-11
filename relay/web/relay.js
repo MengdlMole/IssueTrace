@@ -81,7 +81,12 @@ function options(control, values) {
 }
 
 function member(id) {
+  if (id === "@system") return "系统";
   return context.members.find(item => item.id === id)?.label || id;
+}
+
+function managesTeam() {
+  return context.role === "admin" || context.role === "super_admin";
 }
 
 function groupLabel(id) {
@@ -109,6 +114,8 @@ function plainClick(event) {
 function eventRow(event) {
   const row = node("tr");
   row.dataset.event = event.id;
+  const number = "#" + event.id;
+  const idCell = node("td", number, "event-id-column event-id");
   const link = node("a", undefined, "event-title");
   link.href = "#/events/" + event.id;
   row.addEventListener("click", click => {
@@ -120,7 +127,8 @@ function eventRow(event) {
   heading.scope = "row";
   link.title = event.title;
   const firstLine = node("span", undefined, "event-first-line");
-  firstLine.append(node("span", "#" + event.id, "event-id"), node("span", event.title, "cell-text event-name"));
+  firstLine.append(node("span", number, "event-id event-id-compact"),
+    node("span", event.title, "cell-text event-name"));
   link.append(firstLine);
   const latest = event.status === "completed" ? event.conclusion : event.progress;
   if (event.tags.length) {
@@ -159,7 +167,7 @@ function eventRow(event) {
   dates.append(datedLine("提交", event.createdAt), datedLine("结束", event.completedAt));
   const update = node("td", undefined, "event-recent");
   update.append(timeElement(event.updatedAt, true));
-  row.append(heading, status, cell(latest || "—", "event-update"),
+  row.append(idCell, heading, status, cell(latest || "—", "event-update"),
     cell(groupLabel(event.group), "event-group"), cell(event.owner ? member(event.owner) : "—", "event-owner"),
     cell(member(event.reporter), "event-reporter"),
     cell("停留 " + dwell, "event-effort", node("span", "实耗 " + event.effortMinutes + " 分", "cell-text meta")),
@@ -258,7 +266,7 @@ function formatDwell(seconds) {
 }
 
 function available(event) {
-  if (event.status === "completed") return [];
+  if (event.status === "completed" || context.role === "super_admin") return [];
   const actor = context.actor;
   const controls = [];
   if (event.offer?.recipient === actor) controls.push("accept");
@@ -446,7 +454,7 @@ function materialPanel(event, onUpload) {
   };
   panel.append(empty, listing);
   refreshList();
-  if (event.owner !== context.actor) return panel;
+  if (context.role === "super_admin" || event.owner !== context.actor) return panel;
   const form = node("form", undefined, "material-form");
   const fileLabel = node("label", "材料文件");
   const fileInput = node("input");
@@ -565,12 +573,12 @@ function renderEvent(event) {
   const summary = node("section", undefined, "panel detail-summary");
   const title = detailHeading(event.title, summary);
   detail.replaceChildren(summary);
-  document.title = event.title + " · IssueTrace Relay";
+  document.title = "#" + event.id + " " + event.title + " · IssueTrace Relay";
   const caption = node("div", undefined, "detail-caption");
-  caption.append(node("span", "#" + event.id, "event-id"), statusBadge(event.status));
+  caption.append(node("span", "事件 ID #" + event.id, "event-id"), statusBadge(event.status));
   if (Object.values(event.followup).some(Boolean)) caption.append(node("span", "需跟催", "event-followup"));
-  if (event.owner === context.actor ||
-      (event.status === "completed" && event.stages.at(-1)?.owner === context.actor)) {
+  if (context.role !== "super_admin" && (event.owner === context.actor ||
+      (event.status === "completed" && event.stages.at(-1)?.owner === context.actor))) {
     const download = node("button", "下载处理材料", "download-link");
     download.type = "button";
     download.addEventListener("click", () => downloadFile("/api/v1/events/" + event.id + "/material",
@@ -641,7 +649,7 @@ function renderEvent(event) {
     historyPanel.hidden = !event.history.length;
   };
   panel(main, "处理材料", materialPanel(event, applyUpdate));
-  if (context.role === "admin") panel(side, "编辑分组和标签", classificationPanel(event, applyUpdate));
+  if (managesTeam()) panel(side, "编辑分组和标签", classificationPanel(event, applyUpdate));
   historyPanel = panel(main, "处理记录", history);
   historyPanel.hidden = !event.history.length;
   renderHistory(history, event);
@@ -679,7 +687,7 @@ async function loadAdmin() {
       const row = node("li");
       const role = person.automation ? "团队助手" : person.role === "admin" ? "管理员" : "用户";
       row.append(node("span", person.label + " · " + person.id + " · " + role));
-      if (person.id !== context.actor) {
+      if (context.role === "super_admin" || person.id !== context.actor) {
         row.append(adminButton("重置密钥", () => {
           if (confirm("重置「" + person.label + "」的访问密钥？旧密钥将立即失效。")) {
             manage({type: "rotateToken", id: person.id});
@@ -789,7 +797,7 @@ async function showRoute() {
   const sequence = ++detailSequence;
   const id = /^#\/events\/([1-9]\d*)$/.exec(location.hash)?.[1];
   const wantsAdmin = location.hash === "#/admin";
-  const admin = wantsAdmin && context.role === "admin";
+  const admin = wantsAdmin && managesTeam();
   if ((id || admin) && !$("list-view").hidden) listScroll = scrollY;
   visibleEvent = id;
   $("list-view").hidden = Boolean(id) || admin;
@@ -871,10 +879,12 @@ $("login-form").addEventListener("submit", async event => {
 
 async function enterWorkspace(data) {
   setContext(data);
-  $("identity").textContent = member(context.actor) + (context.role === "admin" ? " · 管理员" : "");
+  const roleLabel = context.role === "super_admin" ? " · 超级管理员" : managesTeam() ? " · 管理员" : "";
+  $("identity").textContent = (context.actorLabel || member(context.actor)) + roleLabel;
   $("login").hidden = true;
   $("logout").hidden = false;
-  $("open-admin").hidden = context.role !== "admin";
+  $("open-admin").hidden = !managesTeam();
+  $("open-submit").hidden = context.role === "super_admin";
   $("workspace").hidden = false;
   await showRoute();
 }

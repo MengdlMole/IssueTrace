@@ -79,6 +79,7 @@ button:disabled { opacity: .6; cursor: wait; }
 .events thead th { height: 38px; color: var(--muted); font-weight: 600; white-space: nowrap; background: var(--page); }
 .events tbody tr { height: 60px; cursor: pointer; }
 .events tbody tr:hover, .events tbody tr:focus-within { background: var(--active); }
+.events .event-id-column { width: 5.5rem; overflow-wrap: anywhere; }
 .events .event-status { width: 7rem; }
 .events .event-update { width: 21%; }
 .events .event-group { width: 10%; }
@@ -98,7 +99,8 @@ button:disabled { opacity: .6; cursor: wait; }
 .event-title:hover .event-name { text-decoration: underline; }
 .event-title:focus-visible { outline-offset: -2px; }
 .event-links, .event-first-line { display: flex; align-items: center; min-width: 0; gap: 6px; }
-.event-id { color: var(--muted); font-size: .76rem; font-weight: 400; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.event-id { color: var(--muted); font-size: .8rem; font-weight: 500; font-variant-numeric: tabular-nums; }
+.event-id-compact { display: none; white-space: nowrap; }
 .event-tags, .compact-update { color: var(--muted); font-size: .8rem; font-weight: 400; }
 .event-update .cell-text { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; overflow-wrap: anywhere; }
 .compact-update { display: none; }
@@ -145,6 +147,10 @@ button:disabled { opacity: .6; cursor: wait; }
 #tag-options label { display: inline-flex; align-items: center; }
 #workspace { padding-bottom: 32px; }
 @media (max-width: 1410px) { .events .event-reporter { display: none; } }
+@media (max-width: 1300px) {
+  .events .event-id-column { display: none; }
+  .event-id-compact { display: inline; }
+}
 @media (max-width: 1200px) { .events .event-recent { display: none; } }
 @media (max-width: 1050px) { .event-new-tab { display: none; } }
 @media (max-width: 950px) {

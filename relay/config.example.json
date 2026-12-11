@@ -4,6 +4,7 @@
     "payments": "支付与退款"
   },
   "members": [
+    {"id": "relay-owner", "label": "Relay 管理负责人", "role": "super_admin", "tokenSha256": "<填入超级管理员的令牌 SHA-256>"},
     {"id": "alice", "label": "Alice", "role": "admin", "tokenSha256": "<填入 Alice 的令牌 SHA-256>"},
     {"id": "bob", "label": "Bob", "tokenSha256": "<填入 Bob 的令牌 SHA-256>"},
     {"id": "assistant", "label": "团队助手", "automation": true, "tokenSha256": "<填入助手的令牌 SHA-256>"}

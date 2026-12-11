@@ -44,8 +44,13 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          GIT_TERMINAL_PROMPT: '0'
         run: |
           set -euo pipefail
+          fetch_release_ref() {
+            git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+              fetch --depth=1 origin "$1"
+          }
           version=$(sed -nE 's/^project\(IssueTrace VERSION ([0-9]+\.[0-9]+\.[0-9]+) LANGUAGES .*/\1/p' CMakeLists.txt)
           if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo 'Expected a three-part CMake project version' >&2
@@ -71,7 +76,7 @@ jobs:
                   and .path == ".github/workflows/portable-release.yml" and .head_branch == "main")
                 | .head_sha')"
               [[ "$source_ref" =~ ^[0-9a-f]{40}$ ]]
-              git fetch --depth=1 origin "$source_ref"
+              fetch_release_ref "$source_ref"
               test "$(git log -1 --format=%s "$source_ref")" = "release: prepare Desk $release_tag"
               gh api "$run_api/jobs?filter=latest&per_page=100" | jq -e '
                 [.jobs[] | select(.conclusion == "success") | .name] as $passed
@@ -81,7 +86,7 @@ jobs:
               create_tag=true
             else
               test "$subject" = "release: build Desk $release_tag"
-              git fetch --depth=1 origin "refs/tags/$release_tag:refs/tags/$release_tag"
+              fetch_release_ref "refs/tags/$release_tag:refs/tags/$release_tag"
               source_ref="$(git rev-parse "refs/tags/$release_tag^{commit}")"
             fi
             source_version=$(git show "$source_ref:CMakeLists.txt" |
@@ -333,6 +338,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          GIT_TERMINAL_PROMPT: '0'
         run: |
           set -euo pipefail
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
@@ -340,8 +346,9 @@ jobs:
             exit 1
           fi
           tag_path="refs/tags/$RELEASE_TAG"
-          remote="https://github.com/$GITHUB_REPOSITORY.git"
-          refs=$(git ls-remote --tags "$remote" "$tag_path" "$tag_path^{}")
+          remote="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          refs=$(git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+            ls-remote --tags "$remote" "$tag_path" "$tag_path^{}")
           tagged_commit=$(printf '%s\n' "$refs" | awk -v ref="$tag_path" '
             $2 == ref { tag = $1 } $2 == ref "^{}" { commit = $1 }
             END { if (commit != "") print commit; else print tag }')
@@ -371,5 +378,6 @@ jobs:
           fi
           printf '%s\n' "$output"
           gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
-            --json isDraft,isPrerelease,assets |
-            jq -e '.isDraft and .isPrerelease and (.assets | length == 10)'
+            --json isDraft,isPrerelease,assets,url |
+            jq -er 'select(.isDraft and .isPrerelease and (.assets | length == 10)) | "[IssueTrace Desk 草稿](\(.url))"' |
+            tee -a "$GITHUB_STEP_SUMMARY"

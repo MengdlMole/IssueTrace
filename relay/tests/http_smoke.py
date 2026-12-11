@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import concurrent.futures
 from contextlib import closing
+import csv
 import hashlib
 import io
 import json
@@ -19,7 +20,7 @@ server, source = sys.argv[1:]
 source = Path(source)
 web_dir = source / "web" if (source / "web").is_dir() else source / "share" / "issuetrace-relay"
 cli_dir = source / "cli" if (source / "cli").is_dir() else source / "bin"
-tokens = {actor: actor + "x" * 40 for actor in ("alice", "bob", "assistant")}
+tokens = {actor: actor + "x" * 40 for actor in ("alice", "bob", "assistant", "hidden-owner")}
 
 
 def free_port():
@@ -34,7 +35,7 @@ with tempfile.TemporaryDirectory(prefix="issuetrace-测试-") as directory:
     config.write_text(json.dumps({
         "queues": {"triage": "Request intake"},
         "members": [{"id": actor, "label": actor.upper(), "automation": actor == "assistant",
-                     "role": "admin" if actor == "alice" else "user",
+                     "role": {"alice": "admin", "hidden-owner": "super_admin"}.get(actor, "user"),
                      "tokenSha256": hashlib.sha256(token.encode()).hexdigest()}
                     for actor, token in tokens.items()],
     }), encoding="utf-8")
@@ -63,6 +64,8 @@ with tempfile.TemporaryDirectory(prefix="issuetrace-测试-") as directory:
                 if response.headers.get_content_type() == "application/octet-stream":
                     assert "filename*=UTF-8''" in response.headers["Content-Disposition"]
                     return response.read()
+                if response.headers.get_content_type() == "text/csv":
+                    return list(csv.DictReader(io.StringIO(response.read().decode("utf-8-sig"))))
                 return response.read() if path in ("/", "/relay.css", "/relay.js", "/markdown-it.min.js") else json.load(response)
         except error.HTTPError as exc:
             assert exc.code == status, (exc.code, status, exc.read().decode("utf-8"))
@@ -106,6 +109,14 @@ with tempfile.TemporaryDirectory(prefix="issuetrace-测试-") as directory:
             process.communicate()
 
     process = start()
+    stop(process)
+    tokens["late-owner"] = "late" + "x" * 40
+    changed_bootstrap = json.loads(config.read_text(encoding="utf-8"))
+    changed_bootstrap["groups"] = {"other": "Changed bootstrap"}
+    changed_bootstrap["members"].append({"id": "late-owner", "label": "Late owner", "role": "super_admin",
+        "tokenSha256": hashlib.sha256(tokens["late-owner"].encode()).hexdigest()})
+    config.write_text(json.dumps(changed_bootstrap), encoding="utf-8")
+    process = start()
     try:
         assert b"IssueTrace Relay" in call("/")
         assert b"renderEvent" in call("/relay.js")
@@ -115,6 +126,19 @@ with tempfile.TemporaryDirectory(prefix="issuetrace-测试-") as directory:
         call("/api/v1/events", status=401)
         call("/api/v1/session", payload={}, status=401)
         assert call("/api/v1/context", "bob")["actor"] == "bob"
+        call("/api/v1/context", "late-owner", status=401)
+        owner_context = call("/api/v1/context", "hidden-owner")
+        assert owner_context["role"] == "super_admin" and set(owner_context["groups"]) == {"triage"}
+        assert call("/api/v1/context", cookie=browser_session("hidden-owner"))["role"] == "super_admin"
+        for actor in ("alice", "bob", "assistant"):
+            assert all(member["id"] != "hidden-owner" for member in call("/api/v1/context", actor)["members"])
+        for actor in ("alice", "hidden-owner"):
+            assert all(member["id"] != "hidden-owner" for member in call("/api/v1/admin", actor)["members"])
+            call("/api/v1/admin", actor, {"type": "rotateToken", "id": "hidden-owner"}, 404)
+            call("/api/v1/admin", actor, {"type": "rotateToken", "id": "_hidden-owner"}, 404)
+            call("/api/v1/admin", actor,
+                 {"type": "addMember", "id": "manual-owner", "label": "Manual", "role": "super_admin"}, 400)
+        call("/api/v1/events", "hidden-owner", {"title": "Hidden", "group": "triage"}, 403)
         browser = browser_session("alice")
         assert call("/api/v1/context", cookie=browser)["role"] == "admin"
         assert "members" in call("/api/v1/admin", cookie=browser)
@@ -124,6 +148,9 @@ with tempfile.TemporaryDirectory(prefix="issuetrace-测试-") as directory:
                        {"title": "支付超时", "queue": "triage", "tags": ["支付"]}, 201)
         endpoint = "/api/v1/events/" + str(created["id"])
         action = endpoint + "/actions"
+        call(action, "hidden-owner", {"type": "claim", "revision": 0, "checkpointMinutes": 5}, 403)
+        call(action, "assistant",
+             {"type": "propose", "revision": 0, "recipient": "_hidden-owner", "offerMinutes": 5}, 400)
         call(endpoint + "/material", "alice", status=403)
         call(action, "assistant", {"type": "claim", "revision": 0, "checkpointMinutes": 5}, 403)
         call(action, "assistant", {"type": "propose", "revision": 0, "recipient": "alice", "offerMinutes": 5})
@@ -222,6 +249,13 @@ with tempfile.TemporaryDirectory(prefix="issuetrace-测试-") as directory:
         assert [item["id"] for item in search(q="支付超时", sort="created", order="desc")["events"]] == [done["id"]]
         legacy = search(q="分页")
         assert [item["id"] for item in search(q="分页", before=legacy["nextBefore"])["events"]] == batch_ids[2::-1]
+        report = call("/api/v1/events/report?by=group&group=triage", "assistant")
+        assert report["total"] == 105 and report["buckets"] == [{"key": "triage", "count": 105}]
+        exported = call("/api/v1/events/export?group=triage&format=csv", "assistant")
+        assert len(exported) == 105 and all(row["group"] == "triage" for row in exported)
+        assert call("/api/v1/events/report?by=tag&tag=" + parse.quote("支付"), "assistant")["buckets"] == [
+            {"key": "支付", "count": 1}]
+        call("/api/v1/events/export", status=401)
         assert done["group"] == done["queue"] == "triage"
         admin = "/api/v1/admin"
         group = {"type": "saveGroup", "id": "payments", "label": "支付业务"}
@@ -258,9 +292,11 @@ with tempfile.TemporaryDirectory(prefix="issuetrace-测试-") as directory:
         call(admin, "alice", {"type": "saveGroup", "id": "ops", "label": "运维"})
         classify = {"revision": done["revision"], "group": "ops", "tags": ["支付"]}
         call(endpoint + "/classification", "bob", classify, 403)
-        classified = call(endpoint + "/classification", "alice", classify)
+        classified = call(endpoint + "/classification", "hidden-owner", classify)
         assert classified["group"] == "ops" and classified["tags"] == ["支付"]
         assert classified["completedAt"] == done["completedAt"] and classified["history"][-1]["type"] == "classify"
+        assert classified["history"][-1]["actor"] == "@system"
+        assert "hidden-owner" not in json.dumps(call(endpoint, "bob"))
         call(endpoint + "/classification", "alice", classify, 409)
         assert [item["id"] for item in search(group="ops", tag="支付", sort="completed",
             dateField="completed", **{"from": done["completedAt"]})["events"]] == [done["id"]]
@@ -291,6 +327,7 @@ with tempfile.TemporaryDirectory(prefix="issuetrace-测试-") as directory:
         call("/api/v1/context", status=401, cookie=browser)
     finally:
         stop(process)
+    config.unlink()
     process = start()
     try:
         restored = call(endpoint, "bob")
@@ -302,6 +339,22 @@ with tempfile.TemporaryDirectory(prefix="issuetrace-测试-") as directory:
         assert "payments" not in context["groupLabels"]
         assert call(f"/api/v1/events/{payment_event['id']}", "carol")["group"] == "ops"
         assert call(attachment_path, peer) == content
+        assert call("/api/v1/context", "hidden-owner")["role"] == "super_admin"
         call("/api/v1/context", "old-carol", status=401)
+    finally:
+        stop(process)
+
+    # Simulate a 0.4.1 database whose team settings were already saved in the UI.
+    with closing(sqlite3.connect(root / "relay.sqlite3")) as database, database:
+        stored = json.loads(database.execute("SELECT value FROM team_settings WHERE id=1").fetchone()[0])
+        stored.pop("bootstrapComplete")
+        stored["members"] = [person for person in stored["members"] if person["role"] != "super_admin"]
+        database.execute("UPDATE team_settings SET value=? WHERE id=1", (json.dumps(stored),))
+    config.write_text(json.dumps(changed_bootstrap), encoding="utf-8")
+    process = start()
+    try:
+        assert call("/api/v1/context", "late-owner")["role"] == "super_admin"
+        assert call("/api/v1/context", "carol")["role"] == "user"
+        assert call("/api/v1/context", "bob")["groups"] == {"triage": "Request intake", "ops": "运维"}
     finally:
         stop(process)

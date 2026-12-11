@@ -16,6 +16,7 @@
 #include <charconv>
 #include <chrono>
 #include <cstdlib>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -98,12 +99,19 @@ bool sameHash(std::string_view left, std::string_view right) {
     return difference == 0;
 }
 
+enum class Role { user, admin, superAdmin };
+
 struct Member {
     std::string id;
     std::string label;
     std::string tokenHash;
     bool automation;
-    bool admin;
+    Role role;
+
+    bool managesTeam() const { return role != Role::user; }
+    bool hidden() const { return role == Role::superAdmin; }
+    std::string key() const { return hidden() ? "_" + id : id; }
+    const char* roleName() const { return hidden() ? "super_admin" : managesTeam() ? "admin" : "user"; }
 };
 
 bool validId(const std::string& id) {
@@ -120,6 +128,25 @@ Json readConfig(const std::filesystem::path& path) {
     std::ifstream input(path);
     if (!input) throw std::runtime_error("Cannot open member configuration");
     return Json::parse(input);
+}
+
+Json initialConfig(const Json& stored, const std::filesystem::path& path) {
+    if (stored.is_null()) return readConfig(path);
+    if (stored.value("bootstrapComplete", false) || !std::filesystem::exists(path)) return stored;
+
+    // An existing team's catalog is authoritative. Its first upgrade can add protected accounts.
+    const auto file = readConfig(path);
+    auto updated = stored;
+    const auto& people = file.at("members");
+    if (!people.is_array()) throw std::invalid_argument("members must be an array");
+    for (const auto& person : people) {
+        if (person.value("role", std::string("user")) == "super_admin") updated["members"].push_back(person);
+    }
+    return updated;
+}
+
+void requireParticipant(const Member& actor) {
+    if (actor.hidden()) throw Forbidden("Use a team member account for event processing");
 }
 
 struct Config {
@@ -139,13 +166,16 @@ struct Config {
         bool human = false;
         for (const auto& person : people) {
             const auto role = person.value("role", std::string("user"));
+            if (role != "user" && role != "admin" && role != "super_admin")
+                throw std::invalid_argument("Invalid member role");
             Member member{person.at("id").get<std::string>(), person.at("label").get<std::string>(),
-                person.at("tokenSha256").get<std::string>(), person.value("automation", false), role == "admin"};
+                person.at("tokenSha256").get<std::string>(), person.value("automation", false),
+                role == "super_admin" ? Role::superAdmin : role == "admin" ? Role::admin : Role::user};
             human |= !member.automation;
-            if ((role != "user" && role != "admin") || (member.automation && member.admin) ||
+            if ((member.automation && member.managesTeam()) ||
                 !validId(member.id) || !std::regex_match(member.tokenHash, hash) ||
                 !validText(member.label, 128) || !hashes.insert(member.tokenHash).second ||
-                !members.emplace(member.id, member).second) {
+                !members.emplace(member.key(), member).second) {
                 throw std::invalid_argument("Invalid or duplicate member configuration");
             }
         }
@@ -172,9 +202,10 @@ struct Config {
 
     Json people(bool includeHashes = false) const {
         Json result = Json::array();
-        for (const auto& [id, member] : members) {
-            Json person{{"id", id}, {"label", member.label}, {"automation", member.automation},
-                        {"role", member.admin ? "admin" : "user"}};
+        for (const auto& [key, member] : members) {
+            if (member.hidden() && !includeHashes) continue;
+            Json person{{"id", member.id}, {"label", member.label}, {"automation", member.automation},
+                        {"role", member.roleName()}};
             if (includeHashes) person["tokenSha256"] = member.tokenHash;
             result.push_back(std::move(person));
         }
@@ -185,7 +216,7 @@ struct Config {
 
     Json stored() const {
         return {{"groups", groups}, {"archivedGroups", archivedGroups}, {"tags", tagList()},
-                {"members", people(true)}};
+                {"members", people(true)}, {"bootstrapComplete", true}};
     }
 
     const Member& authenticate(const Request& request) const {
@@ -223,11 +254,13 @@ struct Config {
                 const auto role = input.at("role").get<std::string>();
                 if (!validId(id) || !validText(label, 128) || (role != "admin" && role != "user"))
                     throw std::invalid_argument("Invalid member ID, name, or role");
-                if (!members.emplace(id, Member{id, label, sha256(token), false, role == "admin"}).second)
+                if (!members.emplace(id, Member{id, label, sha256(token), false,
+                        role == "admin" ? Role::admin : Role::user}).second)
                     throw issuetrace::relay::Conflict("Member ID already exists");
             } else {
-                if (id == actor.id) throw std::invalid_argument("Another administrator must rotate your token");
-                if (!members.contains(id)) throw issuetrace::relay::NotFound("Member not found");
+                if (!validId(id) || !members.contains(id)) throw issuetrace::relay::NotFound("Member not found");
+                if (!actor.hidden() && id == actor.id)
+                    throw std::invalid_argument("Another administrator must rotate your token");
                 members.at(id).tokenHash = sha256(token);
             }
             return {{"member", id}, {"token", token}};
@@ -294,7 +327,7 @@ public:
         std::scoped_lock guard(mutex_);
         std::erase_if(sessions_, [now](const auto& item) { return item.second.expires <= now; });
         sessions_.erase(previous);
-        sessions_.emplace(id, Session{member.id, member.tokenHash, now + std::chrono::hours(12)});
+        sessions_.emplace(id, Session{member.key(), member.tokenHash, now + std::chrono::hours(12)});
         setCookie(response, id);
     }
 
@@ -431,8 +464,98 @@ Json normalizedAction(const Json& input) {
     return command;
 }
 
+std::string timeBucket(const Json& value, bool monthly) {
+    if (value.is_null()) return "";
+    const auto seconds = value.get<std::time_t>();
+    std::tm date{};
+#ifdef _WIN32
+    if (gmtime_s(&date, &seconds)) return "";
+#else
+    if (!gmtime_r(&seconds, &date)) return "";
+#endif
+    char result[32]{};
+    std::strftime(result, sizeof result, monthly ? "%Y-%m" : "%Y-%m-%d", &date);
+    return result;
+}
+
+void appendCsvCell(std::string& csv, std::string_view value) {
+    csv += '"';
+    const auto first = value.find_first_not_of(" \t\r\n");
+    if (!value.empty() && (value.starts_with('\t') || value.starts_with('\r') || value.starts_with('\n') ||
+        (first != std::string_view::npos && std::string_view("=+-@").find(value[first]) != std::string_view::npos)))
+        csv += '\'';
+    for (const auto ch : value) {
+        if (ch == '"') csv += '"';
+        csv += ch;
+    }
+    csv += '"';
+}
+
+void sendEventReport(Response& response, const Request& request, EventStore& store, bool exportRows) {
+    const auto query = listQuery(request);
+    if (query.cursor) throw std::invalid_argument("Reports use filters without pagination");
+    const auto format = request.get_param_value("format");
+    auto by = request.get_param_value("by");
+    if (by.empty()) by = "group";
+    if ((!format.empty() && format != "json" && format != "csv") ||
+        (!exportRows && by != "group" && by != "tag" && by != "status" && by != "day" && by != "month"))
+        throw std::invalid_argument("Invalid report format or dimension");
+    auto events = store.list(query, true).at("events");
+    const auto total = events.size();
+    const auto dateField = query.range == EventTime::updated ? "updated" :
+        query.range == EventTime::completed ? "completed" : "created";
+    const auto timeField = std::string(dateField) + "At";
+    Json rows = Json::array();
+    if (exportRows) {
+        for (auto& event : events) {
+            rows.push_back({{"id", event.at("id")}, {"title", event.at("title")}, {"status", event.at("status")},
+                {"group", event.at("group")}, {"tags", event.at("tags")}, {"owner", event.at("owner")},
+                {"reporter", event.at("reporter")}, {"createdAt", event.at("createdAt")},
+                {"updatedAt", event.at("updatedAt")}, {"completedAt", event.at("completedAt")},
+                {"effortMinutes", event.at("effortMinutes")}});
+        }
+    } else {
+        std::map<std::string, std::size_t> buckets;
+        for (const auto& event : events) {
+            if (by == "tag") {
+                const auto tags = event.at("tags").get<std::set<std::string>>();
+                if (tags.empty()) ++buckets[""];
+                for (const auto& tag : tags) ++buckets[tag];
+            } else if (by == "day" || by == "month") {
+                ++buckets[timeBucket(event.at(timeField), by == "month")];
+            } else {
+                ++buckets[event.at(by).get<std::string>()];
+            }
+        }
+        for (const auto& [key, count] : buckets) rows.push_back({{"key", key}, {"count", count}});
+    }
+    if (format != "csv") {
+        if (exportRows) send(response, {{"total", total}, {"events", std::move(rows)}});
+        else send(response, {{"total", total}, {"by", by}, {"dateField", dateField}, {"buckets", std::move(rows)}});
+        return;
+    }
+    const auto columns = exportRows
+        ? std::vector<std::string_view>{"id","title","status","group","tags","owner","reporter","createdAt","updatedAt","completedAt","effortMinutes"}
+        : std::vector<std::string_view>{"key","count"};
+    std::string csv = "\xef\xbb\xbf";
+    const auto appendRow = [&](const auto& get) {
+        for (std::size_t index = 0; index < columns.size(); ++index) {
+            if (index > 0) csv += ',';
+            appendCsvCell(csv, get(columns[index]));
+        }
+        csv += "\r\n";
+    };
+    appendRow([](std::string_view name) { return name; });
+    for (const auto& row : rows) appendRow([&](std::string_view name) -> std::string {
+        const auto& value = row.at(name);
+        return value.is_null() ? "" : value.is_string() ? value.get<std::string>() : value.dump();
+    });
+    response.set_header("Content-Disposition", exportRows ? "attachment; filename=events.csv" : "attachment; filename=summary.csv");
+    response.set_content(std::move(csv), "text/csv; charset=utf-8");
+}
+
 void serve(EventStore& store, Config& config, const std::filesystem::path& assets,
-           const std::string& address, int port) {
+           const std::string& address, int port, const Json* bootstrapFrom) {
     std::shared_mutex configMutex;
     const bool loopback = address == "127.0.0.1" || address == "::1";
     BrowserSessions sessions(port, loopback);
@@ -489,8 +612,8 @@ void serve(EventStore& store, Config& config, const std::filesystem::path& asset
     const auto contextFor = [&](const Member& actor) -> Json {
         auto groups = config.groups;
         for (const auto& id : config.archivedGroups) groups.erase(id);
-        return {{"actor", actor.id}, {"automation", actor.automation},
-                        {"role", actor.admin ? "admin" : "user"}, {"members", config.people()},
+        return {{"actor", actor.id}, {"actorLabel", actor.label}, {"automation", actor.automation},
+                        {"role", actor.roleName()}, {"members", config.people()},
                         {"groups", groups}, {"queues", groups}, {"groupLabels", config.groups},
                         {"tags", config.tagList()}};
     };
@@ -511,14 +634,14 @@ void serve(EventStore& store, Config& config, const std::filesystem::path& asset
     });
     server.Get("/api/v1/admin", [&](const Request& request, Response& response) {
         std::shared_lock guard(configMutex);
-        if (!sessions.authenticate(config, request).admin) throw Forbidden("Administrator access required");
+        if (!sessions.authenticate(config, request).managesTeam()) throw Forbidden("Administrator access required");
         send(response, {{"members", config.people()}, {"groups", config.groups},
                         {"archivedGroups", config.archivedGroups}, {"tags", config.tagList()}});
     });
     server.Post("/api/v1/admin", [&](const Request& request, Response& response) {
         std::unique_lock guard(configMutex);
         const auto& actor = sessions.authenticate(config, request);
-        if (!actor.admin) throw Forbidden("Administrator access required");
+        if (!actor.managesTeam()) throw Forbidden("Administrator access required");
         auto updated = config;
         const auto input = readObject(request);
         if (input.at("type") == "deleteGroup" && store.usesGroup(input.at("id").get<std::string>()))
@@ -533,9 +656,18 @@ void serve(EventStore& store, Config& config, const std::filesystem::path& asset
         sessions.authenticate(config, request);
         send(response, store.list(listQuery(request)));
     });
+    for (const auto* path : {"/api/v1/events/export", "/api/v1/events/report"}) {
+        const bool exportRows = std::string_view(path).ends_with("/export");
+        server.Get(path, [&, exportRows](const Request& request, Response& response) {
+            std::shared_lock guard(configMutex);
+            sessions.authenticate(config, request);
+            sendEventReport(response, request, store, exportRows);
+        });
+    }
     server.Post("/api/v1/events", [&](const Request& request, Response& response) {
         std::shared_lock guard(configMutex);
         const auto& actor = sessions.authenticate(config, request);
+        requireParticipant(actor);
         auto input = readObject(request);
         config.normalizeGroup(input);
         if (config.tags) {
@@ -555,7 +687,7 @@ void serve(EventStore& store, Config& config, const std::filesystem::path& asset
     server.Post(R"(/api/v1/events/(\d+)/classification)", [&](const Request& request, Response& response) {
         std::shared_lock guard(configMutex);
         const auto& actor = sessions.authenticate(config, request);
-        if (!actor.admin) throw Forbidden("Administrator access required");
+        if (!actor.managesTeam()) throw Forbidden("Administrator access required");
         const auto id = positiveNumber(request.matches[1].str());
         const auto input = readObject(request);
         const auto group = input.at("group").get<std::string>();
@@ -570,11 +702,13 @@ void serve(EventStore& store, Config& config, const std::filesystem::path& asset
                     throw std::invalid_argument("Unknown or retired tag");
             }
         }
-        send(response, store.classify(id, actor.id, input, !config.archivedGroups.contains(group)));
+        send(response, store.classify(id, actor.hidden() ? "@system" : actor.id,
+                                     input, !config.archivedGroups.contains(group)));
     });
     server.Post(R"(/api/v1/events/(\d+)/attachments)", [&](const Request& request, Response& response) {
         std::shared_lock guard(configMutex);
         const auto& actor = sessions.authenticate(config, request);
+        requireParticipant(actor);
         if (request.get_header_value("Content-Type") != "application/octet-stream")
             throw std::invalid_argument("Content-Type must be application/octet-stream");
         const auto id = positiveNumber(request.matches[1].str());
@@ -594,12 +728,14 @@ void serve(EventStore& store, Config& config, const std::filesystem::path& asset
         std::shared_lock guard(configMutex);
         const auto& actor = sessions.authenticate(config, request);
         const auto id = positiveNumber(request.matches[1].str());
+        requireParticipant(actor);
         auto material = store.material(id, actor.id);
         const auto group = material.event.at("group").get<std::string>();
         const auto revision = material.event.at("revision").get<std::int64_t>();
         const auto label = config.groups.find(group);
         auto archive = issuetrace::relay::materialArchive(std::move(material),
             label == config.groups.end() ? group : label->second, [&](const std::string& memberId) {
+                if (memberId == "@system") return std::string("系统");
                 const auto member = config.members.find(memberId);
                 return member == config.members.end() ? memberId : member->second.label;
             });
@@ -610,6 +746,7 @@ void serve(EventStore& store, Config& config, const std::filesystem::path& asset
     server.Post(R"(/api/v1/events/(\d+)/actions)", [&](const Request& request, Response& response) {
         std::shared_lock guard(configMutex);
         const auto& actor = sessions.authenticate(config, request);
+        requireParticipant(actor);
         const auto id = positiveNumber(request.matches[1].str());
         auto input = normalizedAction(readObject(request));
         const auto type = input.at("type").get<std::string>();
@@ -617,7 +754,8 @@ void serve(EventStore& store, Config& config, const std::filesystem::path& asset
         input.erase("group");
         if (type == "propose") {
             const auto recipient = config.members.find(input.at("recipient").get<std::string>());
-            if (recipient == config.members.end() || (actor.automation && recipient->second.automation)) {
+            if (recipient == config.members.end() || recipient->second.hidden() ||
+                (actor.automation && recipient->second.automation)) {
                 throw std::invalid_argument("Invalid recipient");
             }
         }
@@ -628,6 +766,7 @@ void serve(EventStore& store, Config& config, const std::filesystem::path& asset
         send(response, store.act(id, actor.id, actor.automation, input));
     });
     if (!server.bind_to_port(address, port)) throw std::runtime_error("Unable to bind Relay address or port");
+    if (bootstrapFrom) store.saveTeamSettings(config.stored(), bootstrapFrom);
     std::cout << "IssueTrace Relay " << ISSUETRACE_RELAY_VERSION
               << " http://" << (address.find(':') == std::string::npos ? address : "[" + address + "]")
               << ':' << port << '\n' << std::flush;
@@ -661,8 +800,9 @@ int run(int argc, Char** argv) try {
     }
     EventStore store(argv[1]);
     const auto stored = store.teamSettings();
-    Config config(stored.is_null() ? readConfig(argv[2]) : stored);
-    serve(store, config, argv[3], address, static_cast<int>(port));
+    const bool initialized = !stored.is_null() && stored.value("bootstrapComplete", false);
+    Config config(initialConfig(stored, argv[2]));
+    serve(store, config, argv[3], address, static_cast<int>(port), initialized ? nullptr : &stored);
     return 0;
 } catch (const std::exception& error) {
     std::cerr << "Relay startup failed: " << error.what() << '\n';

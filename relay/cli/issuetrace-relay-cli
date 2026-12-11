@@ -1,16 +1,40 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 import argparse
+from datetime import date
 import ipaddress
 import json
 import os
 import sys
+from pathlib import Path
 from urllib import error, parse, request
 
 
 class NoRedirect(request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+def date_boundary(value):
+    try:
+        seconds = int(value) if value.isascii() and value.isdigit() else (date.fromisoformat(value) - date(1970, 1, 1)).days * 86400
+    except ValueError:
+        raise argparse.ArgumentTypeError("Use a UTC date (YYYY-MM-DD) or Unix seconds") from None
+    if not 0 <= seconds <= 2**63 - 1:
+        raise argparse.ArgumentTypeError("Time boundary is out of range")
+    return seconds
+
+
+def filter_options(parser):
+    parser.add_argument("--status", choices=["queued", "inProgress", "completed"])
+    parser.add_argument("--followup", action="store_true")
+    parser.add_argument("--group")
+    parser.add_argument("--tag")
+    parser.add_argument("--owner")
+    parser.add_argument("--query", dest="q")
+    parser.add_argument("--date-field", dest="dateField", choices=["created", "updated", "completed"])
+    parser.add_argument("--from", type=date_boundary)
+    parser.add_argument("--until", type=date_boundary)
 
 
 def main():
@@ -22,10 +46,21 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("context", help="Show the authenticated actor, groups, tags and members")
     listing = commands.add_parser("list")
-    listing.add_argument("--status", choices=["queued", "inProgress", "completed"])
-    listing.add_argument("--followup", action="store_true")
-    listing.add_argument("--group")
+    filter_options(listing)
     listing.add_argument("--before", type=int)
+    listing.add_argument("--cursor")
+    listing.add_argument("--sort", choices=["created", "updated", "completed"])
+    listing.add_argument("--order", choices=["asc", "desc"])
+    for command in ("report", "export"):
+        report = commands.add_parser(command)
+        filter_options(report)
+        if command == "report":
+            report.add_argument("--by", choices=["group", "tag", "status", "day", "month"])
+        report.add_argument("--format", choices=["json", "csv"], default="json")
+        report.add_argument("--output", type=Path)
+    material = commands.add_parser("material", help="Download the event materials ZIP as its handler")
+    material.add_argument("id", type=int)
+    material.add_argument("--output", required=True, type=Path)
     commands.add_parser("show").add_argument("id", type=int)
     submit = commands.add_parser("submit")
     submit.add_argument("--title", required=True)
@@ -55,17 +90,16 @@ def main():
     payload = None
     if args.command == "context":
         path += "context"
-    elif args.command == "list":
-        filters = {}
-        if args.status:
-            filters["status"] = args.status
+    elif args.command in ("list", "report", "export"):
+        keys = ("status", "group", "tag", "owner", "q", "dateField", "from", "until",
+                "before", "cursor", "sort", "order", "by", "format")
+        values = vars(args)
+        filters = {key: values[key] for key in keys if values.get(key) is not None}
         if args.followup:
             filters["followup"] = 1
-        if args.group:
-            filters["group"] = args.group
-        if args.before is not None:
-            filters["before"] = args.before
-        path += "events?" + parse.urlencode(filters)
+        path += "events" + ("" if args.command == "list" else "/" + args.command) + "?" + parse.urlencode(filters)
+    elif args.command == "material":
+        path += f"events/{args.id}/material"
     elif args.command == "show":
         path += f"events/{args.id}"
     elif args.command == "submit":
@@ -95,7 +129,16 @@ def main():
         handlers.append(request.ProxyHandler({}))
     try:
         with request.build_opener(*handlers).open(call, timeout=15) as response:
-            print(json.dumps(json.load(response), ensure_ascii=False))
+            output = getattr(args, "output", None)
+            if output is not None:
+                data = response.read()
+                with output.open("xb") as destination:
+                    destination.write(data)
+                print(json.dumps({"path": str(output.resolve())}, ensure_ascii=False))
+            elif getattr(args, "format", None) == "csv":
+                sys.stdout.buffer.write(response.read())
+            else:
+                print(json.dumps(json.load(response), ensure_ascii=False))
     except error.HTTPError as exc:
         print(json.dumps({"status": exc.code, "error": exc.read(4096).decode("utf-8", "replace")},
                          ensure_ascii=False), file=sys.stderr)

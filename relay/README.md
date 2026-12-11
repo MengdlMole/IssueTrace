@@ -4,16 +4,16 @@ Relay 是独立的团队事件箱。它提供团队 Web、JSON API 和 CLI，同
 
 ## 选择运行包
 
-从 [GitHub Releases](https://github.com/MengdlMole/IssueTrace/releases) 选择 Relay 版本。以下以 `0.4.1` 为例。服务只需在团队选定的主机上运行一份，成员通过浏览器访问。每个 Relay 实例对应一个团队。
+从 [GitHub Releases](https://github.com/MengdlMole/IssueTrace/releases) 选择 Relay 版本。以下以 `0.4.2` 为例。服务只需在团队选定的主机上运行一份，成员通过浏览器访问。每个 Relay 实例对应一个团队。
 
 若版本仍处于草稿阶段，请由有仓库写权限的维护者下载并分发归档及对应的 `.sha256` 文件。
 
 | 服务主机 | 归档 | 运行依赖 |
 |---|---|---|
-| Windows 11 x64 | `IssueTrace-Relay-0.4.1-windows-x86_64.zip` | 系统 UCRT 和 CNG，包内已编译 SQLite |
-| Ubuntu 24.04 x64 | `IssueTrace-Relay-0.4.1-linux-x86_64.tar.gz` | 系统 SQLite 与 OpenSSL 3 |
-| Ubuntu 24.04 arm64 | `IssueTrace-Relay-0.4.1-linux-arm64.tar.gz` | 系统 SQLite 与 OpenSSL 3 |
-| macOS Apple Silicon | `IssueTrace-Relay-0.4.1-macos-arm64.tar.gz` | 系统 SQLite 与 CommonCrypto |
+| Windows 11 x64 | `IssueTrace-Relay-0.4.2-windows-x86_64.zip` | 系统 UCRT 和 CNG，包内已编译 SQLite |
+| Ubuntu 24.04 x64 | `IssueTrace-Relay-0.4.2-linux-x86_64.tar.gz` | 系统 SQLite 与 OpenSSL 3 |
+| Ubuntu 24.04 arm64 | `IssueTrace-Relay-0.4.2-linux-arm64.tar.gz` | 系统 SQLite 与 OpenSSL 3 |
+| macOS Apple Silicon | `IssueTrace-Relay-0.4.2-macos-arm64.tar.gz` | 系统 SQLite 与 CommonCrypto |
 
 启动服务和使用 Web 界面只需表中依赖。使用团队 CLI 时另准备 Python 3.8+。
 
@@ -21,7 +21,7 @@ Relay 是独立的团队事件箱。它提供团队 Web、JSON API 和 CLI，同
 
 | 文件或目录 | 如何准备 | 用途 |
 |---|---|---|
-| `members.json` | 从包内 [`config.example.json`](config.example.json) 复制到数据目录，填入分组和成员令牌哈希 | 初始化团队配置 |
+| `members.json` | 从包内 [`config.example.json`](config.example.json) 复制到数据目录，填入分组和成员令牌哈希 | 一次性初始化，成功后备份并移出运行目录 |
 | `relay.sqlite3` | 首次启动时自动创建，预先创建其父目录 | 持久化团队事件、进展及接力历史 |
 | `share/issuetrace-relay/` | 随运行包解压，启动时传入该目录 | Web 页面与静态资源 |
 | `Caddyfile` | 按[团队 HTTPS](#团队-https)示例准备 | 多台机器通过同一 HTTPS 地址访问时使用 |
@@ -38,6 +38,12 @@ Relay 是独立的团队事件箱。它提供团队 Web、JSON API 和 CLI，同
     "payments": "支付与退款"
   },
   "members": [
+    {
+      "id": "relay-owner",
+      "label": "Relay 管理负责人",
+      "role": "super_admin",
+      "tokenSha256": "<替换为超级管理员令牌的 SHA-256>"
+    },
     {
       "id": "zhangsan",
       "label": "张三",
@@ -62,9 +68,11 @@ Relay 是独立的团队事件箱。它提供团队 Web、JSON API 和 CLI，同
 填写全部占位值，使用 UTF-8 保存文件。
 
 - `groups` 至少有一项。键用于 API 和 CLI，值用于列表、筛选和详情。旧配置的 `queues` 仍可读取，既有事件沿用原分组 ID。
-- `members` 至少有一位人工成员。给首位管理员添加 `"role": "admin"`，省略角色时默认为普通用户。已有部署可先停服务，修改 `members.json`，再用新版启动。分组和成员 ID 各自唯一，最长 64 个字符，首字符为英文字母或数字，其余可用英文字母、数字、`_`、`-`、`.`。成员显示名可用中文。
+- `members` 至少有一位人工成员。管理员设置 `"role": "admin"`，超级管理员设置 `"role": "super_admin"`，省略角色时默认为普通用户。分组和成员 ID 最长 64 个字符，首字符为英文字母或数字，其余可用英文字母、数字、`_`、`-`、`.`。成员显示名可用中文。
 - 每位成员使用不同的令牌。配置文件存 64 位小写十六进制哈希，网页和 CLI 使用原始令牌。助手专用账号设置 `automation: true`。
-- 首次在管理页保存后，Relay 从 SQLite 读取团队配置。成员、分组和标签的 Web 修改立即生效，备份和恢复时包含该 SQLite 数据库。升级前应备份数据库，回退到旧版时恢复升级前的备份。
+- 第一次启动时，Relay 将配置写入 SQLite。验证管理员和超级管理员可以登录后，建议把 `members.json` 安全备份到运行目录之外，然后删除运行目录中的副本。后续启动从 SQLite 读取配置，启动命令中的配置路径仍可沿用。
+- 从尚未支持一次性初始化的版本升级时，若数据库已有团队配置，首次启动只从文件补录超级管理员，现有成员、分组和标签来自数据库。想启用超级管理员的已有实例应在这次启动前准备好条目。
+- 请安全保存超级管理员的原始令牌。配置文件保存的是哈希，管理页面无法重置超级管理员密钥。
 
 在 Linux 或 macOS 中，为每位成员分别运行一次：
 
@@ -104,13 +112,13 @@ Remove-Variable token, hash, bytes
 打开 PowerShell，校验、解压并创建数据目录：
 
 ```powershell
-$archive = 'IssueTrace-Relay-0.4.1-windows-x86_64.zip'
+$archive = 'IssueTrace-Relay-0.4.2-windows-x86_64.zip'
 $expected = ((Get-Content -LiteralPath "$archive.sha256" -Raw).Trim() -split '\s+')[0]
 $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
 if ($actual -ne $expected) { throw 'Relay SHA-256 不匹配' }
 Expand-Archive -LiteralPath $archive -DestinationPath .
 
-$app = (Resolve-Path '.\IssueTrace-Relay-0.4.1-windows-x86_64').Path
+$app = (Resolve-Path '.\IssueTrace-Relay-0.4.2-windows-x86_64').Path
 $data = Join-Path $env:LOCALAPPDATA 'IssueTrace\Relay'
 New-Item -ItemType Directory -Path $data -Force | Out-Null
 $members = Join-Path $data 'members.json'
@@ -143,8 +151,8 @@ sudo apt-get install libsqlite3-0 libssl3t64
 
 ```sh
 case "$(uname -m)" in
-    x86_64) archive=IssueTrace-Relay-0.4.1-linux-x86_64.tar.gz ;;
-    aarch64|arm64) archive=IssueTrace-Relay-0.4.1-linux-arm64.tar.gz ;;
+    x86_64) archive=IssueTrace-Relay-0.4.2-linux-x86_64.tar.gz ;;
+    aarch64|arm64) archive=IssueTrace-Relay-0.4.2-linux-arm64.tar.gz ;;
     *) printf '当前架构没有对应的 Relay 包\n' >&2; exit 1 ;;
 esac
 sha256sum -c "$archive.sha256" && tar -xzf "$archive"
@@ -199,7 +207,7 @@ sudo journalctl -u issuetrace-relay.service -n 50 --no-pager
 用 `uname -m` 确认是 `arm64`。从终端执行：
 
 ```sh
-archive=IssueTrace-Relay-0.4.1-macos-arm64.tar.gz
+archive=IssueTrace-Relay-0.4.2-macos-arm64.tar.gz
 shasum -a 256 -c "$archive.sha256" && tar -xzf "$archive"
 app="$PWD/${archive%.tar.gz}"
 data="$HOME/Library/Application Support/IssueTrace Relay"
@@ -281,15 +289,15 @@ caddy run --config Caddyfile --adapter caddyfile
 
 ## 备份、升级和排查
 
-1. 用 SQLite 客户端执行在线备份，并复制同一时期的 `members.json`。以下示例在数据目录运行，备份文件名使用新的名称。Windows 可单独准备 `sqlite3.exe`，在 PowerShell 中执行同样的命令。运行中直接复制数据库主文件会遗漏可能仍在 WAL 中的写入。[SQLite CLI](https://www.sqlite.org/cli.html)
+1. 用 SQLite 客户端执行在线备份。初始化后的成员与团队配置随数据库备份保存。以下示例在数据目录运行，备份文件名使用新的名称。Windows 可单独准备 `sqlite3.exe`，在 PowerShell 中执行同样的命令。运行中直接复制数据库主文件会遗漏可能仍在 WAL 中的写入。[SQLite CLI](https://www.sqlite.org/cli.html)
 
    ```sh
    sqlite3 relay.sqlite3 ".backup relay-backup.sqlite3"
    sqlite3 relay-backup.sqlite3 "PRAGMA integrity_check;"
    ```
 
-2. 升级时停止 Relay，将新版解压到另一个程序目录，改用新二进制和对应的 `share/issuetrace-relay`。数据库和成员配置继续使用原数据目录。
-3. 启动后检查 `/health`、成员登录和旧事件详情。恢复时先停机，将备份数据库和成员配置复制到干净的数据目录，再用一致的路径启动。保留旧程序包和备份，以便必要时按对应版本恢复。
+2. 升级时停止 Relay，将新版解压到另一个程序目录，改用新二进制和对应的 `share/issuetrace-relay`，继续使用原 SQLite 数据库。
+3. 启动后检查 `/health`、成员登录和旧事件详情。恢复时先停机，使用备份数据库和相应版本的程序启动。若回退到旧版，请使用升级前的备份。
 
 | 现象 | 检查项 |
 |---|---|
@@ -329,7 +337,9 @@ caddy run --config Caddyfile --adapter caddyfile
 
 ## 团队管理
 
-首次开通时，停止 Relay，在启动参数所指向的 `members.json` 中给现有人工成员添加 `"role": "admin"`，保留原 `tokenSha256`。重启后用该成员原来的访问令牌登录，点击页眉的 **团队管理**。若团队已经通过管理页保存过配置，请由现有管理员新增管理员账号并分配密钥，当前角色从 SQLite 读取。
+管理员和超级管理员使用各自的访问令牌登录后，可以打开页眉的 **团队管理**。超级管理员只能通过一次性配置载入，成员列表和团队管理页面都不会展示该账号。超级管理员可管理团队和修改事件分类，分类历史统一显示「系统」。日常提交、认领、接力和上传材料请使用普通团队账号。
+
+事件列表和详情顶部均显示事件 ID，例如 `#42`。窄屏列表在事件标题旁显示编号，详情页的浏览器标签页标题也包含编号。使用 CLI 或 API 引用事件时传入数字部分，例如 `42`。
 
 网页登录会话在同一站点的浏览器标签页之间共享。复制事件链接或点击列表的 **新标签页** 可直接访问。会话最长 12 小时，退出登录、重置成员令牌或重启 Relay 会让相应会话失效。
 
@@ -353,6 +363,8 @@ caddy run --config Caddyfile --adapter caddyfile
 助手可以用成员 ID 关联团队通讯录，按人合并跟催内容并调用团队消息渠道。Relay 提供跟催数据，成员联系方式和实际推送由团队助手管理。
 
 ## CLI
+
+团队事件可通过现有 IP/端口 API 提交、检索、汇总和导出。CLI 的 `report` 与 `export` 支持时间、分组、标签等组合条件，以及 JSON 和 CSV 输出。[AI 接入与完整示例](https://github.com/MengdlMole/IssueTrace/blob/main/docs/ai-integration.md)
 
 先设置 `ISSUETRACE_RELAY_TOKEN`。配置 `ISSUETRACE_RELAY_URL` 可连接团队 HTTPS 地址。默认地址是 `http://127.0.0.1:8400`。URL 填写基础地址，命令会自动追加 API 路径。命令输出 JSON。每次编辑先读当前 `revision`。遇到 HTTP 409 时重新读取事件再决定下一步。
 
