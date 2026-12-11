@@ -3,6 +3,7 @@
 #include "local_queries.hpp"
 #include "local_materials.hpp"
 
+#include <QCryptographicHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 
@@ -13,6 +14,10 @@
 
 namespace local_queries {
 namespace {
+
+struct EventNotFound : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 
 void send(httplib::Response& response, const QJsonObject& object, int status = 200) {
     response.status = status;
@@ -33,6 +38,36 @@ QJsonObject jsonBody(const httplib::Request& request) {
     const auto data = QJsonDocument::fromJson(QByteArray::fromStdString(request.body));
     if (!data.isObject()) throw std::invalid_argument("Expected a JSON object");
     return data.object();
+}
+
+template <typename Write>
+void sendWrite(issuetrace::IssueStore& store, const httplib::Request& request,
+               httplib::Response& response, Write write) {
+    const auto body = jsonBody(request);
+    if (!request.has_header("Idempotency-Key")) {
+        send(response, write(body), 201);
+        return;
+    }
+    const auto key = request.get_header_value("Idempotency-Key");
+    if (request.get_header_value_count("Idempotency-Key") != 1 || key.empty() || key.size() > 128 ||
+        !std::ranges::all_of(key, [](unsigned char byte) { return byte >= 33 && byte <= 126; }))
+        throw std::invalid_argument("Idempotency-Key must contain 1 to 128 visible ASCII characters");
+    auto input = QByteArray::fromStdString(request.path);
+    input += '\0';
+    input += QJsonDocument(body).toJson(QJsonDocument::Compact);
+    const auto fingerprint = QCryptographicHash::hash(input, QCryptographicHash::Sha256).toHex().toStdString();
+    const auto result = store.replayableWrite(key, fingerprint, [&] {
+        const auto data = write(body);
+        const auto eventId = data.contains("event") ? data.value("event").toObject().value("id") : data.value("eventId");
+        return issuetrace::WriteReceipt{eventId.toString().toStdString(),
+            data.value("entryId").toString().toStdString(), QJsonDocument(data).toJson(QJsonDocument::Compact).toStdString()};
+    });
+    if (!result) {
+        send(response, {{"ok", false}, {"error", "The original result was permanently deleted"}}, 410);
+        return;
+    }
+    response.status = 201;
+    response.set_content(*result, "application/json; charset=utf-8");
 }
 
 int pageValue(const Parameters& params, const QString& key, int fallback, int minimum, int maximum) {
@@ -74,9 +109,26 @@ int serve(issuetrace::IssueStore& store, int port, bool allowCreate, bool allowR
             std::rethrow_exception(error);
         } catch (const std::invalid_argument& e) {
             send(response, {{"ok", false}, {"error", QString::fromUtf8(e.what())}}, 400);
+        } catch (const issuetrace::IdempotencyConflict& e) {
+            send(response, {{"ok", false}, {"error", QString::fromUtf8(e.what())}}, 409);
+        } catch (const EventNotFound& e) {
+            send(response, {{"ok", false}, {"error", QString::fromUtf8(e.what())}}, 404);
         } catch (...) {
             send(response, {{"ok", false}, {"error", "Unable to access the workspace"}}, 500);
         }
+    });
+    server.Get("/api/v1/capabilities", [&](const auto&, auto& response) {
+        send(response, {
+            {"target", "desk"}, {"apiVersion", 1}, {"productVersion", ISSUETRACE_APP_VERSION},
+            {"identity", QJsonObject{{"role", "local"}}},
+            {"permissions", QJsonObject{{"createEvent", allowCreate}, {"appendRecord", allowRecord}}},
+            {"writeIdempotency", true},
+            {"filters", QJsonArray{"q", "owner", "status", "group", "tag", "dateField", "from", "until"}},
+            {"statuses", QJsonArray{"pending", "investigating", "waiting", "completed"}},
+            {"groupFilter", "pathWithDescendants"},
+            {"page", QJsonObject{{"parameter", "offset"}, {"responseField", "nextOffset"}}},
+            {"timeUnits", QJsonObject{{"rangeQuery", "unixSeconds"}, {"event", "unixMilliseconds"}}}
+        });
     });
     server.Get("/api/v1/events", [&](const auto& request, auto& response) {
         const auto params = queryParameters(request);
@@ -104,28 +156,25 @@ int serve(issuetrace::IssueStore& store, int port, bool allowCreate, bool allowR
             send(response, {{"ok", false}, {"error", "Event creation requires --allow-create"}}, 403);
             return;
         }
-        send(response, create(store, jsonBody(request)), 201);
+        sendWrite(store, request, response, [&](const auto& data) { return create(store, data); });
     });
     server.Post(R"(/api/v1/events/([A-Za-z0-9_-]+)/records)", [&](const auto& request, auto& response) {
         if (!allowRecord) {
             send(response, {{"ok", false}, {"error", "Appending records requires --allow-record"}}, 403);
             return;
         }
-        const auto data = jsonBody(request);
-        const auto type = data.value("type").toString();
-        const auto content = data.value("content").toString();
-        if (content.trimmed().isEmpty() || content.contains(QChar::Null) || content.toUtf8().size() > 16384)
-            throw std::invalid_argument("content must be non-empty text of at most 16384 UTF-8 bytes");
-
-        const auto id = request.matches[1].str();
-        if (!store.findIssue(id)) {
-            send(response, {{"ok", false}, {"error", "Event not found"}}, 404);
-            return;
-        }
-        const auto record = local_materials::importRecord(store, QString::fromStdString(id), type, content, {});
-        send(response, {{"ok", true}, {"eventId", QString::fromStdString(id)},
-            {"entryId", QString::fromStdString(record.id)}, {"type", QString::fromStdString(record.type)},
-            {"occurredAtMs", static_cast<qint64>(record.occurredAt)}}, 201);
+        sendWrite(store, request, response, [&](const auto& data) {
+            const auto type = data.value("type").toString();
+            const auto content = data.value("content").toString();
+            if (content.trimmed().isEmpty() || content.contains(QChar::Null) || content.toUtf8().size() > 16384)
+                throw std::invalid_argument("content must be non-empty text of at most 16384 UTF-8 bytes");
+            const auto id = request.matches[1].str();
+            if (!store.findIssue(id)) throw EventNotFound("Event not found");
+            const auto record = local_materials::importRecord(store, QString::fromStdString(id), type, content, {});
+            return QJsonObject{{"ok", true}, {"eventId", QString::fromStdString(id)},
+                {"entryId", QString::fromStdString(record.id)}, {"type", QString::fromStdString(record.type)},
+                {"occurredAtMs", static_cast<qint64>(record.occurredAt)}};
+        });
     });
     server.Get(R"(/api/v1/events/([A-Za-z0-9_-]+))", [&](const auto& request, auto& response) {
         const auto data = detail(store, QString::fromStdString(request.matches[1].str()),

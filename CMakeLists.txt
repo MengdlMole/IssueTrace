@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(IssueTrace VERSION 2.1.4 LANGUAGES C CXX)
+project(IssueTrace VERSION 2.1.5 LANGUAGES C CXX)
 
 # Placeholder identity for development archives. A stable release must override
 # this with an identifier controlled by the publisher.
@@ -406,7 +406,7 @@ if(ISSUETRACE_BUILD_DESKTOP)
     install(FILES "${desk_http_SOURCE_DIR}/LICENSE" DESTINATION licenses RENAME cpp-httplib.txt)
     install(FILES docs/ai-integration.md DESTINATION docs)
     install(FILES integrations/issue_trace_mcp.py DESTINATION integrations)
-    install(FILES skills/issuetrace-events/SKILL.md DESTINATION skills/issuetrace-events)
+    install(FILES skills/issuetrace-desk/SKILL.md DESTINATION skills/issuetrace-desk)
     # Qt's deployment tool must run natively for the target platform. Native
     # builds use the official deployment API; cross builds are staged by the
     # platform packaging script using PE dependency inspection.

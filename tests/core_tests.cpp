@@ -519,6 +519,36 @@ void testIssueStoreCrudAndPersistence() {
     std::filesystem::remove_all(restoredRoot);
 }
 
+void testPurgedWritesCannotBeReplayed() {
+    const auto root = std::filesystem::temp_directory_path() /
+        ("issuetrace-purged-writes-" + std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+    {
+        issuetrace::IssueStore store(root);
+        std::string issueId;
+        const auto create = [&] {
+            issueId = store.createIssue("Private event").id;
+            return issuetrace::WriteReceipt{issueId, {}, "private event response"};
+        };
+        assert(store.replayableWrite("create", "create-fingerprint", create) == "private event response");
+        std::string recordId;
+        const auto append = [&] {
+            recordId = store.createTimelineEntry(issueId, "note", "Private record").id;
+            return issuetrace::WriteReceipt{issueId, recordId, "private record response"};
+        };
+        assert(store.replayableWrite("append", "append-fingerprint", append) == "private record response");
+        store.softDeleteTimelineEntry(recordId);
+        store.permanentlyDeleteTimelineEntry(recordId);
+        assert(!store.replayableWrite("append", "append-fingerprint", append));
+        assert(store.listTimelineEntries(issueId).empty());
+        store.softDeleteIssue(issueId);
+        store.permanentlyDeleteIssue(issueId);
+        assert(!store.replayableWrite("create", "create-fingerprint", create));
+        assert(store.listIssues().empty());
+    }
+    std::filesystem::remove_all(root);
+}
+
 void testHierarchicalGroupFiltering() {
     const auto root = std::filesystem::temp_directory_path() /
                       "issuetrace-group-filter-tests";
@@ -731,6 +761,7 @@ int main() {
     testSummaryRenderingPreservesManualContent();
     testXlsxExport();
     testIssueStoreCrudAndPersistence();
+    testPurgedWritesCannotBeReplayed();
     testHierarchicalGroupFiltering();
     testSchemaMigrationSafety();
     testSchema8EventTimeMigration();

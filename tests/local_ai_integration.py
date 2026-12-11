@@ -30,8 +30,10 @@ with tempfile.TemporaryDirectory(prefix="issuetrace-local-ai-") as directory:
         port = listener.getsockname()[1]
     base = f"http://127.0.0.1:{port}/api/v1"
 
-    def call(path, payload=None, auth=True, status=200):
+    def call(path, payload=None, auth=True, status=200, key=None):
         headers = {"Authorization": "Bearer " + token} if auth else {}
+        if key is not None:
+            headers["Idempotency-Key"] = key
         data = None
         if payload is not None:
             headers["Content-Type"] = "application/json"
@@ -47,7 +49,7 @@ with tempfile.TemporaryDirectory(prefix="issuetrace-local-ai-") as directory:
     payload = {"title": "API sample", "description": "private record", "group": "Ops/Relay", "tags": ["triage"]}
     sample_records = f"/events/{sample_id}/records"
     note = {"type": "note", "content": "已核对 **回调日志**"}
-    for allow_create, allow_record in ((False, False), (True, False), (False, True)):
+    for allow_create, allow_record in ((False, False), (True, False), (False, True), (True, True)):
         args = [cli, "local", "serve", "--workspace", str(workspace), "--port", str(port)]
         if allow_create:
             args.append("--allow-create")
@@ -63,6 +65,19 @@ with tempfile.TemporaryDirectory(prefix="issuetrace-local-ai-") as directory:
                     if process.poll() is not None:
                         raise
                     time.sleep(0.05)
+            call("/capabilities", auth=False, status=401)
+            capabilities = call("/capabilities")
+            assert capabilities["target"] == "desk" and capabilities["apiVersion"] == 1
+            assert capabilities["permissions"] == {"createEvent": allow_create, "appendRecord": allow_record}
+            assert capabilities["writeIdempotency"] is True
+            assert capabilities["page"] == {"parameter": "offset", "responseField": "nextOffset"}
+            assert capabilities["timeUnits"] == {"rangeQuery": "unixSeconds", "event": "unixMilliseconds"}
+            assert str(workspace) not in json.dumps(capabilities)
+            if allow_create and allow_record:
+                assert call("/events", payload, status=201, key="create-1") == original_create
+                assert call(sample_records, note, status=201, key="record-note") == original_note
+                assert len(call(f"/events/{sample_id}")["records"]) == 3
+                continue
             if not allow_record:
                 call(sample_records, note, status=403)
             if not allow_create:
@@ -76,10 +91,16 @@ with tempfile.TemporaryDirectory(prefix="issuetrace-local-ai-") as directory:
                 assert call(f"/events/{sample_id}")["records"] == []
                 records = {}
                 for kind in ("note", "progress", "conclusion"):
-                    created = call(sample_records, {**note, "type": kind}, status=201)
+                    body = {**note, "type": kind}
+                    key = f"record-{kind}"
+                    created = call(sample_records, body, status=201, key=key)
+                    assert call(sample_records, body, status=201, key=key) == created
                     assert created["eventId"] == sample_id and created["type"] == kind
                     assert created["occurredAtMs"] > 0
                     records[created["entryId"]] = created
+                    if kind == "note":
+                        original_note = created
+                call(sample_records, {**note, "content": "不相同"}, status=409, key="record-note")
                 assert all("content" not in row for row in call(f"/events/{sample_id}")["records"])
                 local = command("show", "--event", sample_id, "--include-content")
                 assert {row["id"] for row in local["records"]} == records.keys()
@@ -88,7 +109,11 @@ with tempfile.TemporaryDirectory(prefix="issuetrace-local-ai-") as directory:
                     assert row["occurredAtMs"] == records[row["id"]]["occurredAtMs"]
             if not allow_create:
                 continue
-            event_id = call("/events", payload, status=201)["event"]["id"]
+            call("/events", {"title": ""}, status=400, key="create-1")
+            original_create = call("/events", payload, status=201, key="create-1")
+            assert call("/events", payload, status=201, key="create-1") == original_create
+            call("/events", {**payload, "title": "Other"}, status=409, key="create-1")
+            event_id = original_create["event"]["id"]
             assert "description" not in call("/events/" + event_id)["event"]
             assert call(f"/events/{event_id}?includeContent=1")["event"]["description"] == "private record"
             assert call("/events?group=Ops&tag=triage&limit=1")["nextOffset"] == 1

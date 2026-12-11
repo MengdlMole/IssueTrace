@@ -2,13 +2,25 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 namespace issuetrace {
+
+struct IdempotencyConflict final : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+struct WriteReceipt {
+    std::string eventId;
+    std::string recordId;
+    std::string response;
+};
 
 struct StoredIssue {
     std::string id;
@@ -121,6 +133,9 @@ public:
 
     [[nodiscard]] const std::filesystem::path& workspaceRoot() const;
     [[nodiscard]] std::int64_t dataVersion() const;
+    // The callback must write through this store and must not create external files.
+    [[nodiscard]] std::optional<std::string> replayableWrite(const std::string& key,
+        const std::string& fingerprint, const std::function<WriteReceipt()>& write);
     [[nodiscard]] StoredIssue createIssue(std::string title,
                                           std::string reporter = {});
     [[nodiscard]] StoredIssue createIssue(IssueDraft draft);

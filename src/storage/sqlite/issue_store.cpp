@@ -702,6 +702,9 @@ public:
                     "CREATE TABLE IF NOT EXISTS metadata("
                     "key TEXT PRIMARY KEY,value TEXT NOT NULL);"
                     "INSERT OR IGNORE INTO metadata VALUES('schema_version','1');"
+                    "CREATE TABLE IF NOT EXISTS api_write_receipts("
+                    "key TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,event_id TEXT NOT NULL,"
+                    "record_id TEXT NOT NULL,response TEXT NOT NULL);"
                     "CREATE TABLE IF NOT EXISTS issues("
                     "id TEXT PRIMARY KEY,title TEXT NOT NULL CHECK(length(trim(title))>0),"
                     "original_problem TEXT NOT NULL DEFAULT '',reporter TEXT NOT NULL DEFAULT '',"
@@ -882,6 +885,45 @@ const std::filesystem::path& IssueStore::workspaceRoot() const {
     return impl_->root_;
 }
 
+std::optional<std::string> IssueStore::replayableWrite(const std::string& key,
+    const std::string& fingerprint, const std::function<WriteReceipt()>& write) {
+    execute(impl_->db_, "BEGIN IMMEDIATE");
+    try {
+        std::optional<std::string> response;
+        {
+            Statement query(impl_->db_, "SELECT fingerprint,response FROM api_write_receipts WHERE key=?");
+            bindText(query.get(), 1, key);
+            const auto result = sqlite3_step(query.get());
+            if (result == SQLITE_ROW) {
+                if (columnText(query.get(), 0) != fingerprint)
+                    throw IdempotencyConflict("Idempotency-Key was already used for a different request");
+                response = columnText(query.get(), 1);
+            } else if (result != SQLITE_DONE) {
+                throw std::runtime_error(sqlite3_errmsg(impl_->db_));
+            }
+        }
+        if (!response) {
+            auto receipt = write();
+            Statement insert(impl_->db_, "INSERT INTO api_write_receipts VALUES(?,?,?,?,?)");
+            bindText(insert.get(), 1, key);
+            bindText(insert.get(), 2, fingerprint);
+            bindText(insert.get(), 3, receipt.eventId);
+            bindText(insert.get(), 4, receipt.recordId);
+            bindText(insert.get(), 5, receipt.response);
+            if (sqlite3_step(insert.get()) != SQLITE_DONE) {
+                throw std::runtime_error(sqlite3_errmsg(impl_->db_));
+            }
+            response = std::move(receipt.response);
+        }
+        execute(impl_->db_, "COMMIT");
+        if (response->empty()) return std::nullopt;
+        return response;
+    } catch (...) {
+        execute(impl_->db_, "ROLLBACK");
+        throw;
+    }
+}
+
 StoredIssue IssueStore::createIssue(std::string title, std::string reporter) {
     return createIssue(IssueDraft{std::move(title), std::move(reporter), {}, {}, {}});
 }
@@ -901,7 +943,7 @@ StoredIssue IssueStore::createIssue(IssueDraft draft) {
     issue.createdAt = now;
     issue.updatedAt = now;
     issue.statusChangedAt = now;
-    execute(impl_->db_, "BEGIN IMMEDIATE");
+    execute(impl_->db_, "SAVEPOINT create_issue");
     try {
         Statement statement(impl_->db_,
             "INSERT INTO issues(id,title,reporter,status,priority,created_at,"
@@ -921,9 +963,9 @@ StoredIssue IssueStore::createIssue(IssueDraft draft) {
             throw std::runtime_error(sqlite3_errmsg(impl_->db_));
         }
         refreshSearchDocument(impl_->db_, issue.id);
-        execute(impl_->db_, "COMMIT");
+        execute(impl_->db_, "RELEASE create_issue");
     } catch (...) {
-        execute(impl_->db_, "ROLLBACK");
+        execute(impl_->db_, "ROLLBACK TO create_issue; RELEASE create_issue");
         throw;
     }
     return issue;
@@ -1691,6 +1733,11 @@ void IssueStore::permanentlyDeleteIssue(const std::string& id) {
             sqlite3_changes(impl_->db_) != 1) {
             throw std::runtime_error("Deleted issue does not exist");
         }
+        Statement retire(impl_->db_,
+            "UPDATE api_write_receipts SET event_id='',record_id='',response='' WHERE event_id=?");
+        bindText(retire.get(), 1, id);
+        if (sqlite3_step(retire.get()) != SQLITE_DONE)
+            throw std::runtime_error(sqlite3_errmsg(impl_->db_));
         execute(impl_->db_, "COMMIT");
     } catch (...) {
         execute(impl_->db_, "ROLLBACK");
@@ -1727,7 +1774,7 @@ TimelineEntry IssueStore::createTimelineEntry(const std::string& issueId,
     TimelineEntry entry{createUuid(), issueId, std::move(type),
                         std::move(contentMarkdown), now, now, now, std::nullopt};
     std::vector<std::filesystem::path> written;
-    execute(impl_->db_, "BEGIN IMMEDIATE");
+    execute(impl_->db_, "SAVEPOINT create_timeline_entry");
     try {
         Statement insert(impl_->db_,
             "INSERT INTO timeline_entries(id,issue_id,type,content_markdown,"
@@ -1755,10 +1802,10 @@ TimelineEntry IssueStore::createTimelineEntry(const std::string& issueId,
                 impl_->db_, impl_->root_, issueId, entry.id, attachment, now, written));
         }
         refreshSearchDocument(impl_->db_, issueId);
-        execute(impl_->db_, "COMMIT");
+        execute(impl_->db_, "RELEASE create_timeline_entry");
     } catch (...) {
         removeUncommittedFiles(written);
-        execute(impl_->db_, "ROLLBACK");
+        execute(impl_->db_, "ROLLBACK TO create_timeline_entry; RELEASE create_timeline_entry");
         throw;
     }
     return entry;
@@ -1965,6 +2012,11 @@ void IssueStore::permanentlyDeleteTimelineEntry(const std::string& id) {
             sqlite3_changes(impl_->db_) != 1) {
             throw std::runtime_error("Deleted timeline entry does not exist");
         }
+        Statement retire(impl_->db_,
+            "UPDATE api_write_receipts SET event_id='',record_id='',response='' WHERE record_id=?");
+        bindText(retire.get(), 1, id);
+        if (sqlite3_step(retire.get()) != SQLITE_DONE)
+            throw std::runtime_error(sqlite3_errmsg(impl_->db_));
         Statement touch(impl_->db_,
             "UPDATE issues SET updated_at=? WHERE id=? AND deleted_at IS NULL");
         sqlite3_bind_int64(touch.get(), 1, now);
