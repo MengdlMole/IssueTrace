@@ -632,6 +632,22 @@ void serve(EventStore& store, Config& config, const std::filesystem::path& asset
         std::shared_lock guard(configMutex);
         send(response, contextFor(sessions.authenticate(config, request)));
     });
+    server.Get("/api/v1/capabilities", [&](const Request& request, Response& response) {
+        std::shared_lock guard(configMutex);
+        const auto& actor = sessions.authenticate(config, request);
+        send(response, {
+            {"target", "relay"}, {"apiVersion", 1}, {"productVersion", ISSUETRACE_RELAY_VERSION},
+            {"identity", {{"id", actor.id}, {"label", actor.label}, {"role", actor.roleName()},
+                          {"automation", actor.automation}}},
+            {"permissions", {{"createEvent", !actor.hidden()}, {"appendRecord", false}}},
+            {"writeIdempotency", true},
+            {"filters", {"q", "owner", "status", "group", "tag", "dateField", "from", "until", "followup"}},
+            {"statuses", {"queued", "inProgress", "completed"}},
+            {"groupFilter", "exactId"},
+            {"page", {{"parameter", "cursor"}, {"responseField", "nextCursor"}}},
+            {"timeUnits", {{"rangeQuery", "unixSeconds"}, {"event", "unixSeconds"}}}
+        });
+    });
     server.Get("/api/v1/admin", [&](const Request& request, Response& response) {
         std::shared_lock guard(configMutex);
         if (!sessions.authenticate(config, request).managesTeam()) throw Forbidden("Administrator access required");
@@ -669,15 +685,24 @@ void serve(EventStore& store, Config& config, const std::filesystem::path& asset
         const auto& actor = sessions.authenticate(config, request);
         requireParticipant(actor);
         auto input = readObject(request);
-        config.normalizeGroup(input);
-        if (config.tags) {
-            const auto tags = input.value("tags", Json::array());
-            if (!tags.is_array()) throw std::invalid_argument("Invalid tags");
-            for (const auto& tag : tags) {
-                if (!config.tags->contains(tag.get<std::string>())) throw std::invalid_argument("Unknown or retired tag");
-            }
+        const auto requestKey = request.get_header_value("Idempotency-Key");
+        if (request.has_header("Idempotency-Key") &&
+            (request.get_header_value_count("Idempotency-Key") != 1 || requestKey.empty() || requestKey.size() > 128 ||
+             !std::ranges::all_of(requestKey, [](unsigned char byte) { return byte >= 33 && byte <= 126; }))) {
+            throw std::invalid_argument("Idempotency-Key must contain 1 to 128 visible ASCII characters");
         }
-        send(response, store.submit(actor.id, input), 201);
+        const auto fingerprint = requestKey.empty() ? std::string{} : sha256(input.dump());
+        send(response, store.submit(actor.id, requestKey, fingerprint, [&] {
+            config.normalizeGroup(input);
+            if (config.tags) {
+                const auto tags = input.value("tags", Json::array());
+                if (!tags.is_array()) throw std::invalid_argument("Invalid tags");
+                for (const auto& tag : tags) {
+                    if (!config.tags->contains(tag.get<std::string>())) throw std::invalid_argument("Unknown or retired tag");
+                }
+            }
+            return std::move(input);
+        }), 201);
     });
     server.Get(R"(/api/v1/events/(\d+))", [&](const Request& request, Response& response) {
         std::shared_lock guard(configMutex);

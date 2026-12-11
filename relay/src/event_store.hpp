@@ -6,6 +6,7 @@
 #include <nlohmann/json.hpp>
 
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -49,7 +50,9 @@ class EventStore final {
 public:
     explicit EventStore(const std::filesystem::path& database);
     ~EventStore();
-    [[nodiscard]] nlohmann::json submit(const std::string& actor, const nlohmann::json& input);
+    [[nodiscard]] nlohmann::json submit(const std::string& actor, const std::string& requestKey,
+                                       const std::string& fingerprint,
+                                       const std::function<nlohmann::json()>& prepare);
     [[nodiscard]] nlohmann::json list(const EventListQuery& query, bool all = false);
     [[nodiscard]] nlohmann::json show(std::int64_t id);
     [[nodiscard]] nlohmann::json act(std::int64_t id, const std::string& actor,

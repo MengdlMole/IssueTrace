@@ -4,16 +4,16 @@ Relay 是独立的团队事件箱。它提供团队 Web、JSON API 和 CLI，同
 
 ## 选择运行包
 
-从 [GitHub Releases](https://github.com/MengdlMole/IssueTrace/releases) 选择 Relay 版本。以下以 `0.4.2` 为例。服务只需在团队选定的主机上运行一份，成员通过浏览器访问。每个 Relay 实例对应一个团队。
+从 [GitHub Releases](https://github.com/MengdlMole/IssueTrace/releases) 选择 Relay 版本。以下以 `0.4.3` 为例。服务只需在团队选定的主机上运行一份，成员通过浏览器访问。每个 Relay 实例对应一个团队。
 
 若版本仍处于草稿阶段，请由有仓库写权限的维护者下载并分发归档及对应的 `.sha256` 文件。
 
 | 服务主机 | 归档 | 运行依赖 |
 |---|---|---|
-| Windows 11 x64 | `IssueTrace-Relay-0.4.2-windows-x86_64.zip` | 系统 UCRT 和 CNG，包内已编译 SQLite |
-| Ubuntu 24.04 x64 | `IssueTrace-Relay-0.4.2-linux-x86_64.tar.gz` | 系统 SQLite 与 OpenSSL 3 |
-| Ubuntu 24.04 arm64 | `IssueTrace-Relay-0.4.2-linux-arm64.tar.gz` | 系统 SQLite 与 OpenSSL 3 |
-| macOS Apple Silicon | `IssueTrace-Relay-0.4.2-macos-arm64.tar.gz` | 系统 SQLite 与 CommonCrypto |
+| Windows 11 x64 | `IssueTrace-Relay-0.4.3-windows-x86_64.zip` | 系统 UCRT 和 CNG，包内已编译 SQLite |
+| Ubuntu 24.04 x64 | `IssueTrace-Relay-0.4.3-linux-x86_64.tar.gz` | 系统 SQLite 与 OpenSSL 3 |
+| Ubuntu 24.04 arm64 | `IssueTrace-Relay-0.4.3-linux-arm64.tar.gz` | 系统 SQLite 与 OpenSSL 3 |
+| macOS Apple Silicon | `IssueTrace-Relay-0.4.3-macos-arm64.tar.gz` | 系统 SQLite 与 CommonCrypto |
 
 启动服务和使用 Web 界面只需表中依赖。使用团队 CLI 时另准备 Python 3.8+。
 
@@ -112,13 +112,13 @@ Remove-Variable token, hash, bytes
 打开 PowerShell，校验、解压并创建数据目录：
 
 ```powershell
-$archive = 'IssueTrace-Relay-0.4.2-windows-x86_64.zip'
+$archive = 'IssueTrace-Relay-0.4.3-windows-x86_64.zip'
 $expected = ((Get-Content -LiteralPath "$archive.sha256" -Raw).Trim() -split '\s+')[0]
 $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
 if ($actual -ne $expected) { throw 'Relay SHA-256 不匹配' }
 Expand-Archive -LiteralPath $archive -DestinationPath .
 
-$app = (Resolve-Path '.\IssueTrace-Relay-0.4.2-windows-x86_64').Path
+$app = (Resolve-Path '.\IssueTrace-Relay-0.4.3-windows-x86_64').Path
 $data = Join-Path $env:LOCALAPPDATA 'IssueTrace\Relay'
 New-Item -ItemType Directory -Path $data -Force | Out-Null
 $members = Join-Path $data 'members.json'
@@ -151,8 +151,8 @@ sudo apt-get install libsqlite3-0 libssl3t64
 
 ```sh
 case "$(uname -m)" in
-    x86_64) archive=IssueTrace-Relay-0.4.2-linux-x86_64.tar.gz ;;
-    aarch64|arm64) archive=IssueTrace-Relay-0.4.2-linux-arm64.tar.gz ;;
+    x86_64) archive=IssueTrace-Relay-0.4.3-linux-x86_64.tar.gz ;;
+    aarch64|arm64) archive=IssueTrace-Relay-0.4.3-linux-arm64.tar.gz ;;
     *) printf '当前架构没有对应的 Relay 包\n' >&2; exit 1 ;;
 esac
 sha256sum -c "$archive.sha256" && tar -xzf "$archive"
@@ -207,7 +207,7 @@ sudo journalctl -u issuetrace-relay.service -n 50 --no-pager
 用 `uname -m` 确认是 `arm64`。从终端执行：
 
 ```sh
-archive=IssueTrace-Relay-0.4.2-macos-arm64.tar.gz
+archive=IssueTrace-Relay-0.4.3-macos-arm64.tar.gz
 shasum -a 256 -c "$archive.sha256" && tar -xzf "$archive"
 app="$PWD/${archive%.tar.gz}"
 data="$HOME/Library/Application Support/IssueTrace Relay"
@@ -364,7 +364,7 @@ caddy run --config Caddyfile --adapter caddyfile
 
 ## CLI
 
-团队事件可通过现有 IP/端口 API 提交、检索、汇总和导出。CLI 的 `report` 与 `export` 支持时间、分组、标签等组合条件，以及 JSON 和 CSV 输出。[AI 接入与完整示例](https://github.com/MengdlMole/IssueTrace/blob/main/docs/ai-integration.md)
+团队事件可通过现有 IP/端口 API 提交、检索、汇总和导出。CLI 的 `report` 与 `export` 支持时间、分组、标签等组合条件，以及 JSON 和 CSV 输出。本发行包包含独立的 Relay MCP 和操作 Skill。[Relay AI 接入与完整示例](docs/ai-integration.md)
 
 先设置 `ISSUETRACE_RELAY_TOKEN`。配置 `ISSUETRACE_RELAY_URL` 可连接团队 HTTPS 地址。默认地址是 `http://127.0.0.1:8400`。URL 填写基础地址，命令会自动追加 API 路径。命令输出 JSON。每次编辑先读当前 `revision`。遇到 HTTP 409 时重新读取事件再决定下一步。
 

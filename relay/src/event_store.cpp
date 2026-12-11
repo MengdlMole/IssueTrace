@@ -247,6 +247,10 @@ struct EventStore::Impl {
                 "actor TEXT NOT NULL,time INTEGER NOT NULL,data BLOB NOT NULL);"
                 "CREATE INDEX attachments_event ON attachments(event_id,id);"
                 "PRAGMA user_version=3;");
+            execute(db,
+                "CREATE TABLE IF NOT EXISTS api_write_receipts("
+                "actor TEXT NOT NULL,key TEXT NOT NULL,fingerprint TEXT NOT NULL,response TEXT NOT NULL,"
+                "PRIMARY KEY(actor,key));");
             transaction.commit();
         } catch (...) {
             sqlite3_close(db);
@@ -329,15 +333,27 @@ void EventStore::saveTeamSettings(const Json& settings, const Json* expected) {
     transaction.commit();
 }
 
-Json EventStore::submit(const std::string& actor, const Json& input) {
+Json EventStore::submit(const std::string& actor, const std::string& requestKey,
+                       const std::string& fingerprint, const std::function<Json()>& prepare) {
+    std::scoped_lock guard(impl_->mutex);
+    Transaction transaction(impl_->db, true);
+    if (!requestKey.empty()) {
+        Statement receipt(impl_->db, "SELECT fingerprint,response FROM api_write_receipts WHERE actor=? AND key=?");
+        receipt.bind(1, actor);
+        receipt.bind(2, requestKey);
+        if (receipt.next()) {
+            if (receipt.text(0) != fingerprint)
+                throw Conflict("Idempotency-Key was already used for a different request");
+            return Json::parse(receipt.text(1));
+        }
+    }
+    const auto input = prepare();
     const auto title = field(input, "title", 512);
     const auto description = field(input, "description", 16384, false);
     const auto queue = field(input, "queue", 80);
     const auto tags = input.value("tags", Json::array());
     if (!tags.is_array() || tags.size() > 20) throw std::invalid_argument("Invalid tags");
     for (const auto& tag : tags) static_cast<void>(field(Json{{"tag", tag}}, "tag", 80));
-    std::scoped_lock guard(impl_->mutex);
-    Transaction transaction(impl_->db, true);
     Statement insert(impl_->db, "INSERT INTO events(title,description,reporter,tags,created_at,initial_queue)"
                                 "VALUES(?,?,?,?,?,?)");
     const auto at = currentTime();
@@ -350,6 +366,14 @@ Json EventStore::submit(const std::string& actor, const Json& input) {
     insert.next();
     const auto id = sqlite3_last_insert_rowid(impl_->db);
     auto result = impl_->detail(id, at);
+    if (!requestKey.empty()) {
+        Statement receipt(impl_->db, "INSERT INTO api_write_receipts VALUES(?,?,?,?)");
+        receipt.bind(1, actor);
+        receipt.bind(2, requestKey);
+        receipt.bind(3, fingerprint);
+        receipt.bind(4, result.dump());
+        receipt.next();
+    }
     transaction.commit();
     return result;
 }

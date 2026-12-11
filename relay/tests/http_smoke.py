@@ -43,8 +43,10 @@ with tempfile.TemporaryDirectory(prefix="issuetrace-测试-") as directory:
     origin = f"http://127.0.0.1:{port}"
     http = request.build_opener(request.ProxyHandler({}))
 
-    def call(path, actor=None, payload=None, status=200, cookie=None):
+    def call(path, actor=None, payload=None, status=200, cookie=None, key=None):
         headers = {"Authorization": "Bearer " + tokens[actor]} if actor else {}
+        if key is not None:
+            headers["Idempotency-Key"] = key
         if cookie:
             headers["Cookie"] = cookie
         data = None
@@ -124,6 +126,7 @@ with tempfile.TemporaryDirectory(prefix="issuetrace-测试-") as directory:
         assert b"markdown-it" in call("/")
         assert call("/markdown-it.min.js")
         call("/api/v1/events", status=401)
+        call("/api/v1/capabilities", status=401)
         call("/api/v1/session", payload={}, status=401)
         assert call("/api/v1/context", "bob")["actor"] == "bob"
         call("/api/v1/context", "late-owner", status=401)
@@ -132,6 +135,16 @@ with tempfile.TemporaryDirectory(prefix="issuetrace-测试-") as directory:
         assert call("/api/v1/context", cookie=browser_session("hidden-owner"))["role"] == "super_admin"
         for actor in ("alice", "bob", "assistant"):
             assert all(member["id"] != "hidden-owner" for member in call("/api/v1/context", actor)["members"])
+            capabilities = call("/api/v1/capabilities", actor)
+            assert capabilities["target"] == "relay" and capabilities["apiVersion"] == 1
+            assert capabilities["identity"]["id"] == actor
+            assert capabilities["identity"]["automation"] == (actor == "assistant")
+            assert capabilities["permissions"] == {"createEvent": True, "appendRecord": False}
+            assert capabilities["writeIdempotency"] is True
+            assert capabilities["page"] == {"parameter": "cursor", "responseField": "nextCursor"}
+            assert "followup" in capabilities["filters"]
+            assert "hidden-owner" not in json.dumps(capabilities)
+        assert call("/api/v1/capabilities", "hidden-owner")["permissions"]["createEvent"] is False
         for actor in ("alice", "hidden-owner"):
             assert all(member["id"] != "hidden-owner" for member in call("/api/v1/admin", actor)["members"])
             call("/api/v1/admin", actor, {"type": "rotateToken", "id": "hidden-owner"}, 404)
@@ -144,8 +157,10 @@ with tempfile.TemporaryDirectory(prefix="issuetrace-测试-") as directory:
         assert "members" in call("/api/v1/admin", cookie=browser)
         call("/api/v1/session/logout", payload={}, cookie=browser)
         call("/api/v1/context", status=401, cookie=browser)
-        created = call("/api/v1/events", "assistant",
-                       {"title": "支付超时", "queue": "triage", "tags": ["支付"]}, 201)
+        submission = {"title": "支付超时", "queue": "triage", "tags": ["支付"]}
+        created = call("/api/v1/events", "assistant", submission, 201, key="submit-1")
+        assert call("/api/v1/events", "assistant", submission, 201, key="submit-1") == created
+        call("/api/v1/events", "assistant", {**submission, "title": "Other"}, 409, key="submit-1")
         endpoint = "/api/v1/events/" + str(created["id"])
         action = endpoint + "/actions"
         call(action, "hidden-owner", {"type": "claim", "revision": 0, "checkpointMinutes": 5}, 403)
@@ -331,6 +346,7 @@ with tempfile.TemporaryDirectory(prefix="issuetrace-测试-") as directory:
     process = start()
     try:
         restored = call(endpoint, "bob")
+        assert call("/api/v1/events", "assistant", submission, 201, key="submit-1") == created
         assert restored == classified
         assert restored["conclusion"] == "验证通过"
         call(action, "bob", {"type": "progress", "revision": classified["revision"], "text": "Too late"}, 409)
