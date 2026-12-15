@@ -66,9 +66,12 @@ try {
     try {
         $env:ISSUETRACE_EXIT_AFTER_HEALTH = "1"
         $env:ISSUETRACE_WORKSPACE = Join-Path $TestRoot "workspace"
-        if (Test-Path (Join-Path $installRoot "plugins\platforms\qoffscreen.dll")) {
-            $env:QT_QPA_PLATFORM = "offscreen"
+        # Use the same required platform plugin for both launches.
+        $platformPlugin = Join-Path $installRoot "plugins\platforms\qwindows.dll"
+        if (-not (Test-Path -LiteralPath $platformPlugin -PathType Leaf)) {
+            throw "Missing Qt platform plugin: $platformPlugin"
         }
+        $env:QT_QPA_PLATFORM = "windows"
         Invoke-Checked $updater --archive $Archive --install-root $installRoot `
             --executable "IssueTrace.exe" --wait-pid "4294967294"
         Remove-Item Env:ISSUETRACE_EXIT_AFTER_HEALTH

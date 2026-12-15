@@ -14,10 +14,23 @@ if(STEP STREQUAL "seed")
     file(WRITE "${TEST_ROOT}/seed-id" "${id}")
 elseif(STEP STREQUAL "verify")
     set(marker "${TEST_ROOT}/.issuetrace-health-portable")
-    execute_process(COMMAND "${CMAKE_COMMAND}" -E env
-        "ISSUETRACE_WORKSPACE=${TEST_ROOT}/workspace" ISSUETRACE_EXIT_AFTER_HEALTH=1
-        QT_QPA_PLATFORM=offscreen "${DESK}" --update-health-marker "${marker}"
-        TIMEOUT 30 COMMAND_ERROR_IS_FATAL ANY)
+    file(REMOVE "${marker}")
+    # This script runs in its own cmake -P process. Launch Desk directly so
+    # the timeout applies to the GUI process, not a cmake -E env wrapper.
+    set(ENV{ISSUETRACE_WORKSPACE} "${TEST_ROOT}/workspace")
+    set(ENV{ISSUETRACE_EXIT_AFTER_HEALTH} "1")
+    if(WIN32)
+        set(ENV{QT_QPA_PLATFORM} "windows")
+        set(ENV{QT_LOGGING_TO_CONSOLE} "1")
+    else()
+        set(ENV{QT_QPA_PLATFORM} "offscreen")
+    endif()
+    message(STATUS "Checking packaged Desk startup (QT_QPA_PLATFORM=$ENV{QT_QPA_PLATFORM})")
+    execute_process(COMMAND "${DESK}" --update-health-marker "${marker}"
+        TIMEOUT 30 RESULT_VARIABLE status ERROR_VARIABLE diagnostics)
+    if(NOT status STREQUAL "0" OR NOT EXISTS "${marker}")
+        message(FATAL_ERROR "Desk health check failed (result=${status}, platform=$ENV{QT_QPA_PLATFORM}, marker=${marker}): ${diagnostics}")
+    endif()
     file(READ "${marker}" started)
     string(STRIP "${started}" started)
     if(NOT started STREQUAL "IssueTrace ${VERSION} started")
