@@ -101,25 +101,30 @@ jobs:
               reuse_run="${subject##* }"
               [[ "$reuse_run" =~ ^[0-9]+$ ]]
               run_api="repos/$GITHUB_REPOSITORY/actions/runs/$reuse_run"
-              source_ref="$(gh api "$run_api" | jq -er --arg repo "$GITHUB_REPOSITORY" '
+              run="$(gh api "$run_api" | jq -ce --arg repo "$GITHUB_REPOSITORY" --arg tag "$release_tag" '
                 select(.head_repository.full_name == $repo and .status == "completed"
-                  and .path == ".github/workflows/portable-release.yml" and .head_branch == "main")
-                | .head_sha')"
+                  and .event == "push" and .path == ".github/workflows/portable-release.yml"
+                  and (.head_branch == "main" or .head_branch == $tag))')"
+              source_ref="$(jq -er .head_sha <<<"$run")"
               [[ "$source_ref" =~ ^[0-9a-f]{40}$ ]]
-              fetch_release_ref "$source_ref"
-              test "$(git log -1 --format=%s "$source_ref")" = "release: prepare Desk $release_tag"
+              if [[ "$(jq -r .head_branch <<<"$run")" == main ]]; then
+                fetch_release_ref "$source_ref"
+                test "$(git log -1 --format=%s "$source_ref")" = "release: prepare Desk $release_tag"
+                create_tag=true
+              else
+                bash .github/ensure-release-tag.sh "$release_tag" "$source_ref" false
+              fi
               gh api "$run_api/jobs?filter=latest&per_page=100" | jq -e '
                 [.jobs[] | select(.conclusion == "success") | .name] as $passed
                 | (["version", "Package windows-x86_64", "Package macos-arm64",
                     "Package linux-x86_64", "Package linux-arm64", "Package corresponding source"]
                    - $passed) == []' >/dev/null
-              create_tag=true
             else
               test "$subject" = "release: build Desk $release_tag"
               fetch_release_ref "refs/tags/$release_tag:refs/tags/$release_tag"
               source_ref="$(git rev-parse "refs/tags/$release_tag^{commit}")"
             fi
-            source_version=$(git show "$source_ref:CMakeLists.txt" |
+            source_version=$(gh api -H "Accept: application/vnd.github.raw+json" "repos/$GITHUB_REPOSITORY/contents/CMakeLists.txt?ref=$source_ref" |
               sed -nE 's/^project\(IssueTrace VERSION ([0-9]+\.[0-9]+\.[0-9]+) LANGUAGES .*/\1/p')
             test "$source_version" = "$version"
           fi
