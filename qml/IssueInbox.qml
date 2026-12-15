@@ -8,10 +8,77 @@ Pane {
     required property var controller
     required property var statusOptions
     property string selectedIssueId: ""
-    property string selectedGroupPath: ""
-    property var selectedTags: []
+    property alias selectedGroupPath: filters.groupPath
     property var collapsedGroups: ({})
-    property bool advancedFiltersVisible: false
+    property alias compact: filters.compact
+    signal progressRequested(string issueId)
+    property string returnToId: ""
+    onIssueRequested: issueId => returnToId = issueId
+    onProgressRequested: issueId => returnToId = issueId
+    onVisibleChanged: {
+        if (!visible || !returnToId) return
+        const id = returnToId
+        returnToId = ""
+        Qt.callLater(() => {
+            if (!root.visible) return
+            const index = root.controller.issues.findIndex(row => row.id === id)
+            if (index < 0) return
+            issueList.forceLayout()
+            issueList.positionViewAtIndex(index, ListView.Contain)
+        })
+    }
+    readonly property var keywords: (filters.queryText.match(/"[^"]+"|\S+/g) || [])
+        .map(t => t.replace(/^"|"$/g, "").toLowerCase()).filter(t => t.length).slice(0, 16)
+    function highlight(text) {
+        const escape = s => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+        const lower = text.toLowerCase()
+        let pos = 0, out = ""
+        while (pos < text.length) {
+            let at = -1, length = 0
+            for (const word of keywords) {
+                const found = lower.indexOf(word, pos)
+                if (found >= 0 && (at < 0 || found < at)) {
+                    at = found
+                    length = word.length
+                }
+            }
+            if (at < 0) break
+            out += escape(text.slice(pos, at)) + '<b><font color="' + accent + '">' +
+                   escape(text.slice(at, at + length)) + '</font></b>'
+            pos = at + length
+        }
+        return out + escape(text.slice(pos))
+    }
+    function excerpt(issue) {
+        if (!keywords.length) return ""
+        if (issue.searchExcerpt) return issue.searchExcerpt.replace(/\s+/g, " ")
+        if (filters.queryScope === "id") return issue.id
+        if (filters.queryScope) return ""
+        for (const [label, text] of [["描述", issue.originalProblem], ["进展", issue.progress],
+                                     ["结论", issue.conclusion]]) {
+            if (!text) continue
+            const lower = text.toLowerCase()
+            for (const word of keywords) {
+                const at = lower.indexOf(word)
+                if (at >= 0) return label + " · " + (at > 16 ? "…" : "") +
+                    text.slice(Math.max(0, at - 16), at + 100).replace(/\s+/g, " ")
+            }
+        }
+        return ""
+    }
+    property string expandedId: ""
+    property bool progressOnly: false
+    property var preview: []
+    function loadPreview() {
+        preview = expandedId ? controller.previewTimeline(expandedId, progressOnly) : []
+    }
+    function togglePreview(issueId) {
+        expandedId = expandedId === issueId ? "" : issueId
+        loadPreview()
+    }
+    readonly property bool dark: palette.base.hslLightness < 0.5
+    readonly property color muted: dark ? "#bfc9d6" : "#516075"
+    readonly property color accent: dark ? "#9bc6ff" : "#205c9c"
     property string draggedGroupPath: ""
     property string draggedGroupLabel: ""
     property real groupDragListY: -1
@@ -27,10 +94,6 @@ Pane {
     signal issueRequested(string issueId)
     signal editIssueRequested(string issueId)
     signal deleteIssueRequested(string issueId, string issueTitle)
-    signal filterRequested(string text, string status, string priority, string tags,
-                           int minimumMinutes, int maximumMinutes, string groupPath,
-                           string service, string version, string ticket, string sort)
-
     Timer {
         interval: 35
         repeat: true
@@ -65,16 +128,16 @@ Pane {
         return "普通"
     }
     function priorityColor(value) {
-        if (value === "urgent") return "#d92d20"
-        if (value === "high") return "#d97706"
-        if (value === "low") return "#667085"
-        return "#2563eb"
+        if (value === "urgent") return root.dark ? "#ffada3" : "#b42318"
+        if (value === "high") return root.dark ? "#ffcd81" : "#934b03"
+        if (value === "low") return root.muted
+        return root.accent
     }
     function statusColor(value) {
-        if (value === "investigating") return "#2563eb"
-        if (value === "waiting") return "#d97706"
-        if (value === "completed") return "#15803d"
-        return "#667085"
+        if (value === "investigating") return root.accent
+        if (value === "waiting") return root.dark ? "#ffcd81" : "#934b03"
+        if (value === "completed") return root.dark ? "#8de5b8" : "#116739"
+        return root.muted
     }
     function durationLabel(milliseconds) {
         const minutes = Math.floor(Number(milliseconds || 0) / 60000)
@@ -85,25 +148,16 @@ Pane {
         if (!value) return []
         return value.split(",").map(tag => tag.trim()).filter(tag => tag.length > 0)
     }
-    function tagSelected(tag) { return selectedTags.indexOf(tag) >= 0 }
-    function toggleTag(tag) {
-        const next = selectedTags.slice()
-        const index = next.indexOf(tag)
-        if (index >= 0) next.splice(index, 1)
-        else next.push(tag)
-        selectedTags = next
-        applyFilters()
-    }
-    function clearTags() {
-        selectedTags = []
-        applyFilters()
-    }
+    function tagSelected(tag) { return filters.tags.includes(tag) }
+    function toggleTag(tag) { filters.toggleTag(tag) }
     function selectedGroupLabel() {
         if (selectedGroupPath === "") return "全部事件"
         if (selectedGroupPath === "__default__") return "默认分组"
         return selectedGroupPath.replace(/\//g, "  ›  ")
     }
     function groupVisible(path) {
+        const term = groupSearch.text.trim().toLowerCase()
+        if (term) return !path || (path === "__default__" ? "默认分组" : path.toLowerCase()).includes(term)
         if (!path || path === "__default__") return true
         const levels = path.split("/")
         let parent = ""
@@ -129,270 +183,28 @@ Pane {
         }
         collapsedGroups = next
     }
-    function applyFilters() {
-        filterRequested(searchInput.text, statusFilter.currentValue,
-                        priorityFilter.currentValue, selectedTags.join(","),
-                        minimumDuration.value, maximumDuration.value,
-                        selectedGroupPath,
-                        serviceFilter.currentIndex > 0 ? serviceFilter.currentText : "",
-                        versionFilter.currentIndex > 0 ? versionFilter.currentText : "",
-                        ticketFilter.text, sortFilter.currentValue)
-    }
+    function applyFilters() { filters.apply() }
     function selectGroup(path) {
         selectedGroupPath = path
         applyFilters()
     }
-    function activeFilterCount() {
-        let count = 0
-        if (searchInput.text.trim()) ++count
-        if (statusFilter.currentValue) ++count
-        if (priorityFilter.currentValue) ++count
-        if (selectedGroupPath) ++count
-        count += selectedTags.length
-        if (serviceFilter.currentIndex > 0) ++count
-        if (versionFilter.currentIndex > 0) ++count
-        if (ticketFilter.text.trim()) ++count
-        if (minimumDuration.value > 0) ++count
-        if (maximumDuration.value > 0) ++count
-        return count
-    }
-    function advancedFilterCount() {
-        return (serviceFilter.currentIndex > 0 ? 1 : 0)
-            + (versionFilter.currentIndex > 0 ? 1 : 0)
-            + (ticketFilter.text.trim() ? 1 : 0)
-            + (minimumDuration.value > 0 ? 1 : 0)
-            + (maximumDuration.value > 0 ? 1 : 0)
-    }
-    function clearAllFilters() {
-        searchInput.clear()
-        statusFilter.currentIndex = 0
-        priorityFilter.currentIndex = 0
-        serviceFilter.currentIndex = 0
-        versionFilter.currentIndex = 0
-        ticketFilter.clear()
-        minimumDuration.value = 0
-        maximumDuration.value = 0
-        selectedTags = []
-        selectedGroupPath = ""
-        applyFilters()
-    }
-
     padding: 0
-
     ColumnLayout {
         anchors.fill: parent
         spacing: 0
-
-        ColumnLayout {
+        ManagementFilters {
+            id: filters
             Layout.fillWidth: true
             Layout.leftMargin: 16
             Layout.rightMargin: 16
-            Layout.topMargin: 12
-            Layout.bottomMargin: 12
-            spacing: 10
-            RowLayout {
-                Layout.fillWidth: true
-                Label { text: "事件管理"; font.pixelSize: 23; font.bold: true }
-                Label { Layout.fillWidth: true; text: "按分组浏览、筛选和维护事件"; color: palette.mid }
-                Label {
-                    text: root.controller.issues.length + " 个结果"
-                    color: palette.mid
-                    font.bold: true
-                }
-                QuietButton {
-                    visible: root.activeFilterCount() > 0
-                    objectName: "resetManagementFiltersButton"
-                    text: "重置筛选"
-                    onClicked: root.clearAllFilters()
-                }
-            }
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 8
-                TextField {
-                    id: searchInput
-                    Layout.fillWidth: true
-                    objectName: "managementSearchInput"
-                    placeholderText: "搜索事件、描述、进展、标签、服务、版本或问题单"
-                    onTextEdited: searchDelay.restart()
-                    onAccepted: root.applyFilters()
-                }
-                ComboBox {
-                    id: statusFilter
-                    model: [{value:"",label:"全部状态"}].concat(root.statusOptions)
-                    textRole: "label"; valueRole: "value"
-                    onActivated: root.applyFilters()
-                }
-                ComboBox {
-                    id: priorityFilter
-                    model: [{value:"",label:"全部优先级"},{value:"urgent",label:"紧急"},
-                        {value:"high",label:"高"},{value:"normal",label:"普通"},{value:"low",label:"低"}]
-                    textRole: "label"; valueRole: "value"
-                    onActivated: root.applyFilters()
-                }
-                Button {
-                    objectName: "advancedFiltersButton"
-                    function activate() {
-                        root.advancedFiltersVisible = !root.advancedFiltersVisible
-                    }
-                    text: "更多筛选" + (root.advancedFilterCount() > 0
-                        ? " · " + root.advancedFilterCount() : "")
-                        + (root.advancedFiltersVisible ? "  ▴" : "  ▾")
-                    checkable: true
-                    checked: root.advancedFiltersVisible
-                    highlighted: root.advancedFilterCount() > 0
-                    onClicked: activate()
-                }
-            }
-
-            Rectangle {
-                objectName: "advancedFiltersPanel"
-                Layout.fillWidth: true
-                Layout.preferredHeight: advancedGrid.implicitHeight + 20
-                visible: root.advancedFiltersVisible
-                color: palette.alternateBase
-                border.color: palette.midlight
-                radius: 8
-                GridLayout {
-                    id: advancedGrid
-                    anchors.fill: parent
-                    anchors.margins: 10
-                    columns: width >= 760 ? 4 : 2
-                    columnSpacing: 10
-                    rowSpacing: 8
-                    ColumnLayout {
-                        Layout.fillWidth: true
-                        spacing: 3
-                        Label { text: "服务"; color: palette.mid; font.pixelSize: 11 }
-                        ComboBox {
-                            id: serviceFilter
-                            Layout.fillWidth: true
-                            model: ["全部服务"].concat(root.controller.serviceOptions)
-                            onActivated: root.applyFilters()
-                        }
-                    }
-                    ColumnLayout {
-                        Layout.fillWidth: true
-                        spacing: 3
-                        Label { text: "版本号"; color: palette.mid; font.pixelSize: 11 }
-                        ComboBox {
-                            id: versionFilter
-                            Layout.fillWidth: true
-                            model: ["全部版本"].concat(root.controller.versionOptions)
-                            onActivated: root.applyFilters()
-                        }
-                    }
-                    ColumnLayout {
-                        Layout.fillWidth: true
-                        spacing: 3
-                        Label { text: "问题单"; color: palette.mid; font.pixelSize: 11 }
-                        TextField {
-                            id: ticketFilter
-                            Layout.fillWidth: true
-                            placeholderText: "编号包含…"
-                            onTextEdited: searchDelay.restart()
-                            onAccepted: root.applyFilters()
-                        }
-                    }
-                    ColumnLayout {
-                        Layout.fillWidth: true
-                        spacing: 3
-                        Label { text: "处理时长（分钟）"; color: palette.mid; font.pixelSize: 11 }
-                        RowLayout {
-                            Layout.fillWidth: true
-                            SpinBox {
-                                id: minimumDuration
-                                Layout.fillWidth: true
-                                from: 0; to: 100000; editable: true
-                                onValueModified: searchDelay.restart()
-                                ToolTip.visible: hovered; ToolTip.text: "最小时长；0 表示不限"
-                            }
-                            Label { text: "—"; color: palette.mid }
-                            SpinBox {
-                                id: maximumDuration
-                                Layout.fillWidth: true
-                                from: 0; to: 100000; editable: true
-                                onValueModified: searchDelay.restart()
-                                ToolTip.visible: hovered; ToolTip.text: "最大时长；0 表示不限"
-                            }
-                        }
-                    }
-                }
-            }
-
-            Flow {
-                Layout.fillWidth: true
-                visible: root.activeFilterCount() > 0
-                spacing: 6
-                Label {
-                    text: "当前条件"
-                    height: 28
-                    verticalAlignment: Text.AlignVCenter
-                    color: palette.mid
-                }
-                QuietButton {
-                    visible: searchInput.text.trim().length > 0
-                    text: "搜索：" + searchInput.text.trim() + "  ×"
-                    height: 28
-                    onClicked: { searchInput.clear(); root.applyFilters() }
-                }
-                QuietButton {
-                    visible: root.selectedGroupPath.length > 0
-                    text: "分组：" + root.selectedGroupLabel() + "  ×"
-                    height: 28
-                    onClicked: root.selectGroup("")
-                }
-                QuietButton {
-                    visible: statusFilter.currentIndex > 0
-                    text: "状态：" + statusFilter.currentText + "  ×"
-                    height: 28
-                    onClicked: { statusFilter.currentIndex = 0; root.applyFilters() }
-                }
-                QuietButton {
-                    visible: priorityFilter.currentIndex > 0
-                    text: "优先级：" + priorityFilter.currentText + "  ×"
-                    height: 28
-                    onClicked: { priorityFilter.currentIndex = 0; root.applyFilters() }
-                }
-                QuietButton {
-                    visible: serviceFilter.currentIndex > 0
-                    text: "服务：" + serviceFilter.currentText + "  ×"
-                    height: 28
-                    onClicked: { serviceFilter.currentIndex = 0; root.applyFilters() }
-                }
-                QuietButton {
-                    visible: versionFilter.currentIndex > 0
-                    text: "版本：" + versionFilter.currentText + "  ×"
-                    height: 28
-                    onClicked: { versionFilter.currentIndex = 0; root.applyFilters() }
-                }
-                QuietButton {
-                    visible: ticketFilter.text.trim().length > 0
-                    text: "问题单：" + ticketFilter.text.trim() + "  ×"
-                    height: 28
-                    onClicked: { ticketFilter.clear(); root.applyFilters() }
-                }
-                QuietButton {
-                    visible: minimumDuration.value > 0
-                    text: "时长 ≥ " + minimumDuration.value + " 分钟  ×"
-                    height: 28
-                    onClicked: { minimumDuration.value = 0; root.applyFilters() }
-                }
-                QuietButton {
-                    visible: maximumDuration.value > 0
-                    text: "时长 ≤ " + maximumDuration.value + " 分钟  ×"
-                    height: 28
-                    onClicked: { maximumDuration.value = 0; root.applyFilters() }
-                }
-                Repeater {
-                    model: root.selectedTags
-                    delegate: QuietButton {
-                        required property string modelData
-                        text: "标签：#" + modelData + "  ×"
-                        height: 28
-                        onClicked: root.toggleTag(modelData)
-                    }
-                }
+            Layout.topMargin: 10
+            Layout.bottomMargin: 10
+            controller: root.controller
+            statuses: root.statusOptions
+            onRequested: options => {
+                issueList.resetting = true
+                root.controller.filterIssues(options)
+                if (!root.controller.searching) issueList.finishSearch()
             }
         }
 
@@ -403,7 +215,7 @@ Pane {
             Layout.fillHeight: true
 
             Pane {
-                SplitView.preferredWidth: 280
+                SplitView.preferredWidth: Math.max(235, Math.min(282, root.width * 0.245))
                 SplitView.minimumWidth: 235
                 SplitView.maximumWidth: 400
                 padding: 12
@@ -416,14 +228,23 @@ Pane {
                         QuietButton { text: "展开"; onClicked: root.setAllCollapsed(false) }
                         QuietButton { text: "折叠"; onClicked: root.setAllCollapsed(true) }
                     }
+                    TextField {
+                        id: groupSearch
+                        Layout.fillWidth: true
+                        placeholderText: "查找分组"
+                        Accessible.name: "查找分组"
+                        Keys.onEscapePressed: clear()
+                        onTextChanged: groupList.positionViewAtBeginning()
+                    }
                     Label {
                         Layout.fillWidth: true
+                        textFormat: Text.PlainText
                         text: root.draggedGroupLabel
                             ? "正在移动“" + root.draggedGroupLabel
                               + "”· 蓝线排序，高亮区移入"
                             : "按住 ⋮⋮ 拖动：上下边缘排序，中部移为子分组"
                         wrapMode: Text.Wrap
-                        color: root.draggedGroupLabel ? palette.highlight : palette.mid
+                        color: root.draggedGroupLabel ? palette.highlight : root.muted
                         font.pixelSize: 12
                     }
                     ListView {
@@ -538,7 +359,7 @@ Pane {
                                 anchors.rightMargin: 9
                                 anchors.verticalCenter: parent.verticalCenter
                                 text: "移入"
-                                font.pixelSize: 11
+                                font.pixelSize: 12
                                 font.bold: true
                                 color: palette.highlight
                                 z: 3
@@ -581,7 +402,7 @@ Pane {
                                         text: "⋮⋮"
                                         font.pixelSize: 16
                                         color: root.selectedGroupPath === groupRow.modelData.path
-                                            ? palette.highlightedText : palette.mid
+                                            ? palette.highlightedText : root.muted
                                         ToolTip.visible: groupDragArea.drag.active
                                         ToolTip.text: "拖动分组"
                                     }
@@ -631,6 +452,7 @@ Pane {
                                 }
                                 Label {
                                     Layout.fillWidth: true
+                                    textFormat: Text.PlainText
                                     text: groupRow.modelData.label
                                     elide: Text.ElideRight
                                     verticalAlignment: Text.AlignVCenter
@@ -639,9 +461,9 @@ Pane {
                                 }
                                 Label {
                                     text: groupRow.modelData.count
-                                    font.pixelSize: 11
+                                    font.pixelSize: 12
                                     color: root.selectedGroupPath === groupRow.modelData.path
-                                        ? palette.highlightedText : palette.mid
+                                        ? palette.highlightedText : root.muted
                                 }
                             }
                         }
@@ -661,22 +483,33 @@ Pane {
                         Label {
                             objectName: "managementEventHeading"
                             text: "事件"
-                            font.pixelSize: 20
+                            font.pixelSize: 17
                             font.bold: true
                         }
-                        Label { text: root.selectedGroupLabel(); color: palette.mid }
-                        Label { text: "· " + root.controller.issues.length + " 个"; color: palette.mid }
-                        Item { Layout.fillWidth: true }
-                        Label { text: "排序"; color: palette.mid }
+                        Label {
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            text: " / " + root.selectedGroupLabel()
+                            textFormat: Text.PlainText
+                            elide: Text.ElideMiddle
+                        }
+                        Label { text: root.controller.searching ? "检索中…" : issueList.count + " 个结果"; color: root.muted }
+                        QuietButton {
+                            text: root.compact ? "详细视图" : "紧凑视图"
+                            onClicked: root.compact = !root.compact
+                        }
+                        Label { text: "排序" }
                         ComboBox {
                             id: sortFilter
                             model: [{value:"updated_desc",label:"最后修改时间"},
-                                {value:"created_desc",label:"事件时间"},
+                                {value:"updated_asc",label:"最早更新"},
+                                {value:"created_desc",label:"创建时间"},
                                 {value:"priority_desc",label:"优先级"},
                                 {value:"title_asc",label:"事件名称"},
                                 {value:"tracked_desc",label:"事件处理时间"}]
                             textRole: "label"; valueRole: "value"
-                            onActivated: root.applyFilters()
+                            currentIndex: Math.max(0, model.findIndex(o => o.value === filters.sort))
+                            onActivated: { filters.sort = currentValue; root.applyFilters() }
                         }
                     }
                     ListView {
@@ -684,22 +517,50 @@ Pane {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         clip: true
-                        spacing: 7
-                        model: root.controller.issues
+                        spacing: root.compact ? 4 : 8
+                        ScrollBar.vertical: ScrollBar {}
+                        property bool resetting: false
+                        model: root.controller.managementModel
+                        property string anchorId: ""
+                        property real anchorOffset: 0
+                        function finishSearch() {
+                            resetting = false
+                            positionViewAtBeginning()
+                        }
+                        function rememberAnchor() {
+                            let index = indexAt(1, contentY + 1)
+                            if (index < 0) index = indexAt(1, contentY + spacing + 1)
+                            const item = itemAtIndex(index)
+                            anchorId = item && !resetting && contentY > originY + 1 ? item.issue.id : ""
+                            anchorOffset = item ? contentY - item.y : 0
+                        }
+                        function restoreAnchor() {
+                            if (!anchorId) return
+                            const found = root.controller.issues.findIndex(r => r.id === anchorId)
+                            if (found < 0) return
+                            forceLayout()
+                            positionViewAtIndex(found, ListView.Beginning)
+                            const restored = itemAtIndex(found)
+                            if (restored) {
+                                contentY = restored.y + Math.min(anchorOffset, restored.height - 1)
+                                returnToBounds()
+                            }
+                        }
                         delegate: Rectangle {
                             id: issueCard
-                            required property var modelData
-                            property var issue: modelData
+                            required property var issue
+                            required property int index
+                            readonly property bool expanded: root.expandedId === issue.id
                             readonly property bool selected:
                                 root.selectedIssueId === issue.id
-                            width: issueList.width
-                            height: Math.max(134, cardContent.implicitHeight + 18)
+                            width: issueList.width - 12
+                            height: cardContent.implicitHeight + 22
                             color: selected
                                 ? Qt.rgba(palette.highlight.r, palette.highlight.g,
                                           palette.highlight.b, 0.08)
                                 : cardMouse.containsMouse ? palette.alternateBase : palette.base
                             border.color: selected ? palette.highlight : palette.midlight
-                            border.width: selected ? 1.5 : 1
+                            border.width: 1
                             radius: 8
 
                             Rectangle {
@@ -707,7 +568,7 @@ Pane {
                                 anchors.top: parent.top
                                 anchors.bottom: parent.bottom
                                 anchors.margins: 5
-                                width: 4
+                                width: 3
                                 radius: 2
                                 color: root.priorityColor(issueCard.issue.priority)
                             }
@@ -725,13 +586,19 @@ Pane {
                                 anchors.rightMargin: 12
                                 anchors.topMargin: 8
                                 anchors.bottomMargin: 8
-                                spacing: 4
+                                spacing: 6
                                 RowLayout {
                                     Layout.fillWidth: true
                                     spacing: 8
                                     Label {
                                         Layout.fillWidth: true
-                                        text: issueCard.issue.title
+                                        Layout.minimumWidth: 0
+                                        textFormat: root.keywords.length ? Text.StyledText : Text.PlainText
+                                        text: (issueCard.issue.relayEventId ? "团队 #" + issueCard.issue.relayEventId + "  " : "") +
+                                            (root.keywords.length ? root.highlight(issueCard.issue.title) : issueCard.issue.title)
+                                        ToolTip.visible: cardMouse.containsMouse && truncated
+                                        ToolTip.delay: 500
+                                        ToolTip.text: issueCard.issue.title
                                         font.bold: true
                                         font.pixelSize: 16
                                         elide: Text.ElideRight
@@ -747,7 +614,7 @@ Pane {
                                             anchors.centerIn: parent
                                             text: root.priorityLabel(issueCard.issue.priority)
                                             color: parent.tone
-                                            font.pixelSize: 11
+                                            font.pixelSize: 12
                                             font.bold: issueCard.issue.priority === "urgent"
                                         }
                                     }
@@ -762,8 +629,19 @@ Pane {
                                             anchors.centerIn: parent
                                             text: root.statusLabel(issueCard.issue.status)
                                             color: parent.tone
-                                            font.pixelSize: 11
+                                            font.pixelSize: 12
                                             font.bold: true
+                                        }
+                                    }
+                                    QuietButton {
+                                        objectName: "toggleEventPreview"
+                                        text: issueCard.expanded ? "收起" : "展开"
+                                        Accessible.name: text + "事件预览"
+                                        Layout.preferredHeight: 28
+                                        onClicked: {
+                                            root.togglePreview(issueCard.issue.id)
+                                            if (issueCard.expanded)
+                                                Qt.callLater(() => issueList.positionViewAtIndex(issueCard.index, ListView.Contain))
                                         }
                                     }
                                     QuietButton {
@@ -783,7 +661,19 @@ Pane {
                                         ToolTip.text: "删除事件"
                                     }
                                 }
+                                Label {
+                                    readonly property string snippet: root.excerpt(issueCard.issue)
+                                    visible: !!snippet
+                                    Layout.fillWidth: true
+                                    Layout.minimumWidth: 0
+                                    textFormat: Text.StyledText
+                                    text: root.highlight(snippet)
+                                    color: root.muted
+                                    elide: Text.ElideRight
+                                    maximumLineCount: 1
+                                }
                                 Flow {
+                                    visible: !root.compact
                                     Layout.fillWidth: true
                                     spacing: 6
                                     Repeater {
@@ -791,33 +681,25 @@ Pane {
                                             {label: "分组", value: issueCard.issue.groupDisplay || "默认分组"},
                                             {label: "服务", value: issueCard.issue.service || ""},
                                             {label: "版本", value: issueCard.issue.version || ""},
-                                            {label: "问题单", value: issueCard.issue.ticket || ""}
+                                            {label: "跟踪单", value: issueCard.issue.ticket || ""}
                                         ]
-                                        delegate: Rectangle {
+                                        delegate: Label {
                                             required property var modelData
                                             visible: modelData.value.length > 0
-                                            width: Math.min(metadataText.implicitWidth + 18,
-                                                            issueList.width - 54)
-                                            height: 26
-                                            radius: 5
-                                            color: "transparent"
-                                            border.width: 1
-                                            border.color: palette.midlight
-                                            Label {
-                                                id: metadataText
-                                                anchors.fill: parent
-                                                anchors.leftMargin: 9
-                                                anchors.rightMargin: 9
-                                                text: modelData.label + " · " + modelData.value
-                                                color: palette.mid
-                                                font.pixelSize: 11
-                                                verticalAlignment: Text.AlignVCenter
-                                                elide: Text.ElideRight
-                                            }
+                                            width: Math.min(implicitWidth, issueCard.width - 40)
+                                            height: 21
+                                            rightPadding: 8
+                                            textFormat: Text.PlainText
+                                            text: modelData.label + "  " + modelData.value
+                                            color: root.muted
+                                            font.pixelSize: 12
+                                            verticalAlignment: Text.AlignVCenter
+                                            elide: Text.ElideRight
                                         }
                                     }
                                 }
                                 Flow {
+                                    visible: !root.compact && !!issueCard.issue.tags
                                     Layout.fillWidth: true
                                     spacing: 6
                                     Repeater {
@@ -825,21 +707,24 @@ Pane {
                                         delegate: Rectangle {
                                             required property string modelData
                                             readonly property bool selected: root.tagSelected(modelData)
-                                            width: tagText.implicitWidth + 18
+                                            width: Math.min(tagText.implicitWidth + 18, issueCard.width - 42)
                                             height: 25
                                             radius: 12
                                             color: selected
                                                 ? Qt.rgba(palette.highlight.r, palette.highlight.g,
                                                           palette.highlight.b, 0.16)
-                                                : "transparent"
-                                            border.width: 1
-                                            border.color: selected ? palette.highlight : palette.midlight
+                                                : Qt.alpha(root.muted, 0.09)
+                                            border.width: selected ? 1 : 0
+                                            border.color: root.accent
                                             Label {
                                                 id: tagText
                                                 anchors.centerIn: parent
+                                                width: parent.width - 18
+                                                elide: Text.ElideRight
+                                                textFormat: Text.PlainText
                                                 text: "#" + modelData
-                                                color: selected ? palette.highlight : palette.mid
-                                                font.pixelSize: 11
+                                                color: selected ? root.accent : root.muted
+                                                font.pixelSize: 12
                                             }
                                             MouseArea {
                                                 anchors.fill: parent
@@ -848,43 +733,122 @@ Pane {
                                             }
                                         }
                                     }
-                                    Label {
-                                        visible: !issueCard.issue.tags
-                                        text: "暂无标签"
-                                        color: palette.mid
-                                        height: 25
-                                        font.pixelSize: 11
-                                        verticalAlignment: Text.AlignVCenter
-                                    }
-                                }
-                                Rectangle {
-                                    Layout.fillWidth: true
-                                    Layout.preferredHeight: 1
-                                    color: palette.midlight
                                 }
                                 RowLayout {
                                     Layout.fillWidth: true
                                     spacing: 12
                                     Label {
-                                        text: "处理时长  " + root.durationLabel(
-                                                  issueCard.issue.trackedTotalMilliseconds)
-                                        color: palette.mid
-                                        font.pixelSize: 11
+                                        Layout.fillWidth: true
+                                        Layout.minimumWidth: 0
+                                        elide: Text.ElideRight
+                                        textFormat: Text.PlainText
+                                        text: (issueCard.issue.assignee || "未分配") +
+                                            (issueCard.issue.reporter ? "  ·  提出 " + issueCard.issue.reporter : "")
+                                        font.pixelSize: 12
                                     }
-                                    Item { Layout.fillWidth: true }
+                                    Label {
+                                        text: (issueCard.issue.timerRunning ? "计时中  " : "处理  ") + root.durationLabel(
+                                                  issueCard.issue.trackedTotalMilliseconds)
+                                        color: root.muted
+                                        font.pixelSize: 12
+                                    }
                                     Label {
                                         text: "更新于  " + issueCard.issue.updatedAt
-                                        color: palette.mid
-                                        font.pixelSize: 11
+                                        color: root.muted
+                                        font.pixelSize: 12
+                                    }
+                                }
+                                Loader {
+                                    active: issueCard.expanded
+                                    visible: active
+                                    Layout.fillWidth: true
+                                    sourceComponent: ColumnLayout {
+                                        spacing: 7
+                                        Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: palette.midlight }
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            Label { text: "处理时间线"; font.bold: true }
+                                            Label { text: "最近 5 条"; color: root.muted }
+                                            Item { Layout.fillWidth: true }
+                                            CheckBox {
+                                                text: "只看进展"
+                                                checked: root.progressOnly
+                                                onToggled: { root.progressOnly = checked; root.loadPreview() }
+                                            }
+                                            QuietButton {
+                                                text: "写进展"
+                                                ToolTip.visible: hovered
+                                                ToolTip.text: "Ctrl/⌘ + Shift + J · 保留已有草稿"
+                                                onClicked: root.progressRequested(issueCard.issue.id)
+                                            }
+                                            QuietButton {
+                                                text: "进入记录"
+                                                onClicked: root.issueRequested(issueCard.issue.id)
+                                            }
+                                        }
+                                        Label {
+                                            Layout.fillWidth: true
+                                            color: root.muted
+                                            text: "创建于 " + issueCard.issue.createdAt + "    ·    当前状态 " +
+                                                issueCard.issue.statusDurationText + "    ·    累计处理 " +
+                                                root.durationLabel(issueCard.issue.trackedTotalMilliseconds)
+                                            wrapMode: Text.Wrap
+                                        }
+                                        Label {
+                                            visible: !root.preview.length
+                                            text: root.progressOnly ? "还没有进展，取消勾选可查看其他记录" : "还没有处理记录"
+                                            color: root.muted
+                                        }
+                                        Repeater {
+                                            model: root.preview
+                                            delegate: RowLayout {
+                                                required property var modelData
+                                                Layout.fillWidth: true
+                                                Layout.bottomMargin: 3
+                                                spacing: 10
+                                                Label {
+                                                    text: modelData.time
+                                                    Layout.alignment: Qt.AlignTop
+                                                    font.pixelSize: 12
+                                                    color: root.muted
+                                                }
+                                                Label {
+                                                    text: modelData.type === "progress" ? "进展" :
+                                                          modelData.type === "conclusion" ? "结论" : "记录"
+                                                    Layout.alignment: Qt.AlignTop
+                                                    color: root.accent
+                                                    font.bold: true
+                                                }
+                                                Label {
+                                                    Layout.fillWidth: true
+                                                    Layout.minimumWidth: 0
+                                                    textFormat: Text.PlainText
+                                                    text: modelData.content.trim() || "附件记录"
+                                                    wrapMode: Text.Wrap
+                                                    maximumLineCount: 2
+                                                    elide: Text.ElideRight
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
-                        Label {
+                        ColumnLayout {
                             anchors.centerIn: parent
-                            visible: issueList.count === 0
-                            text: "当前分组或筛选条件下没有事件"
-                            color: palette.mid
+                            visible: !root.controller.searching && issueList.count === 0
+                            Label {
+                                Layout.alignment: Qt.AlignHCenter
+                                text: filters.invalidDuration ? "请检查处理时长范围" : "没有匹配的事件"
+                                font.pixelSize: 16
+                                font.bold: true
+                            }
+                            Label { text: "可减少关键词、移除筛选条件或切换分组" }
+                            QuietButton {
+                                Layout.alignment: Qt.AlignHCenter
+                                text: "查看全部事件"
+                                onClicked: filters.clearAll()
+                            }
                         }
                     }
                 }
@@ -892,12 +856,40 @@ Pane {
         }
     }
 
-    Timer { id: searchDelay; interval: 250; onTriggered: root.applyFilters() }
     Connections {
         target: root.controller
+        function onSearchingChanged() {
+            if (!root.controller.searching && issueList.resetting) issueList.finishSearch()
+        }
+        function onIssuesAboutToChange() { issueList.rememberAnchor() }
+        function onIssuesChanged() {
+            issueList.restoreAnchor()
+            if (!root.expandedId) return
+            if (!root.controller.issues.some(item => item.id === root.expandedId)) root.expandedId = ""
+            root.loadPreview()
+        }
+        function onWorkspacePathChanged() {
+            root.returnToId = ""
+            root.expandedId = ""
+            root.preview = []
+            root.collapsedGroups = {}
+            filters.sort = "updated_desc"
+            filters.compact = false
+            groupSearch.clear()
+            filters.clearAll()
+            Qt.callLater(filters.loadStartupView)
+        }
         function onIssueGroupMoved(sourcePath, destinationPath) {
-            if (root.selectedGroupPath === sourcePath ||
-                    root.selectedGroupPath.indexOf(sourcePath + "/") === 0) {
+            const matches = path => path === sourcePath || path.startsWith(sourcePath + "/")
+            if (filters.views.some(v => matches(v.filters.group || ""))) {
+                filters.persist(filters.views.map(v => {
+                    const path = v.filters.group || ""
+                    if (!matches(path)) return v
+                    return {name: v.name, startup: v.startup, filters: Object.assign({}, v.filters,
+                        {group: destinationPath + path.slice(sourcePath.length)})}
+                }))
+            }
+            if (matches(root.selectedGroupPath)) {
                 root.selectedGroupPath = destinationPath
                     + root.selectedGroupPath.substring(sourcePath.length)
                 root.applyFilters()

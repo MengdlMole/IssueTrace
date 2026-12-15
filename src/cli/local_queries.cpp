@@ -1,4 +1,5 @@
 #include "local_queries.hpp"
+#include "event_service.hpp"
 
 #include "issuetrace/xlsx_exporter.hpp"
 #include "local_materials.hpp"
@@ -62,14 +63,17 @@ QJsonArray attachmentFields(const std::vector<issuetrace::Attachment>& items) {
 
 }
 
-QJsonObject issueFields(const issuetrace::StoredIssue& event) {
+QJsonObject issueFields(const issuetrace::StoredIssue& event, qint64 asOf) {
     return {{"id", text(event.id)}, {"title", text(event.title)}, {"status", text(event.status)},
         {"group", text(event.groupName)}, {"tags", QJsonArray::fromStringList(tags(event))},
         {"owner", text(event.assignee)}, {"reporter", text(event.reporter)}, {"priority", text(event.priority)},
         {"service", text(event.service)}, {"version", text(event.version)}, {"ticket", text(event.ticket)},
         {"createdAtMs", static_cast<qint64>(event.createdAt)}, {"updatedAtMs", static_cast<qint64>(event.updatedAt)},
         {"completedAtMs", event.resolvedAt ? QJsonValue(static_cast<qint64>(*event.resolvedAt)) : QJsonValue()},
-        {"trackedMs", static_cast<qint64>(event.trackedMilliseconds)}};
+        {"trackedMs", static_cast<qint64>(event.trackedAt(asOf))}, {"asOfMs", asOf},
+        {"settledMs", static_cast<qint64>(event.trackedMilliseconds)},
+        {"timerRunning", event.timerStartedAt.has_value()},
+        {"timerStartedAtMs", event.timerStartedAt ? QJsonValue(static_cast<qint64>(*event.timerStartedAt)) : QJsonValue()}};
 }
 
 QJsonObject create(issuetrace::IssueStore& store, const QJsonObject& fields) {
@@ -88,22 +92,28 @@ QJsonObject create(issuetrace::IssueStore& store, const QJsonObject& fields) {
         if (!requested.isArray() || list.size() > 20) throw std::invalid_argument("Invalid tags");
         for (const auto& value : list) {
             const auto tag = value.toString().trimmed();
-            if (!value.isString() || tag.isEmpty() || tag.contains(u',') || tag.contains(QChar::Null) ||
+            if (!value.isString() || tag.isEmpty() || tag.contains(u',') || tag.contains(u'，') || tag.contains(QChar::Null) ||
                 tag.toUtf8().size() > 80) throw std::invalid_argument("Invalid tag");
             labels.append(tag);
         }
         labels.removeDuplicates();
     }
-    return {{"ok", true}, {"event", issueFields(store.createIssue(issuetrace::IssueDraft{
-        field("title", 512).trimmed().toStdString(), field("reporter", 256).trimmed().toStdString(),
-        field("description", 16384).toStdString(), field("group", 512).trimmed().toStdString(),
-        labels.join(", ").toStdString()}))}};
+    const auto event = event_service::create(store, {
+        .title = field("title", 512), .reporter = field("reporter", 256),
+        .description = field("description", 16384), .group = field("group", 512),
+        .tags = labels.join(u','), .owner = field("owner", 256), .version = field("version", 256),
+        .service = field("service", 256), .ticket = field("ticket", 256), .priority = field("priority", 16)});
+    return {{"ok", true}, {"event", issueFields(event)}};
 }
 
 QJsonObject detail(const issuetrace::IssueStore& store, const QString& id, bool withContent) {
     const auto event = store.findIssue(id.toStdString());
     if (!event) return {};
     auto fields = issueFields(*event);
+    if (const auto link = store.relayLink(event->id)) {
+        fields.insert("relay", QJsonObject{{"instanceId", text(link->instanceId)},
+            {"eventId", static_cast<qint64>(link->eventId)}, {"revision", static_cast<qint64>(link->revision)}});
+    }
     if (withContent) {
         fields.insert("description", text(event->originalProblem));
         fields.insert("conclusion", text(event->conclusion));
@@ -112,7 +122,7 @@ QJsonObject detail(const issuetrace::IssueStore& store, const QString& id, bool 
     for (const auto& record : store.listTimelineEntries(event->id)) {
         QJsonObject data{{"id", text(record.id)}, {"type", text(record.type)},
             {"occurredAtMs", static_cast<qint64>(record.occurredAt)},
-            {"attachments", attachmentFields(store.listAttachments(record.id))}};
+            {"attachments", attachmentFields(record.attachments)}};
         if (withContent) data.insert("content", text(record.contentMarkdown));
         records.append(data);
     }
@@ -125,7 +135,7 @@ std::vector<issuetrace::StoredIssue> select(const issuetrace::IssueStore& store,
     query.titleText = params.value("q").toStdString();
     query.status = params.value("status").toStdString();
     query.assignee = params.value("owner").toStdString();
-    query.groupPath = params.value("group").toStdString();
+    query.groupPath = event_service::normalizedGroup(params.value("group"));
     query.tag = params.value("tag").toStdString();
     const auto field = dateField(params);
     const auto from = parseBoundary(params.value("from"));
@@ -176,11 +186,12 @@ void writeTable(const std::vector<issuetrace::StoredIssue>& events, const QJsonO
         }
     } else {
         table.headers = {"ID", "标题", "状态", "分组", "标签", "处理人", "提出人", "创建时间 (本地)", "更新时间 (本地)", "解决时间 (本地)", "累计处理时间 (毫秒)"};
+        const auto asOf = QDateTime::currentMSecsSinceEpoch();
         for (const auto& event : events) {
             table.rows.push_back({{event.id, {}}, {event.title, {}}, {event.status, {}},
                 {event.groupName, {}}, {event.tags, {}}, {event.assignee, {}}, {event.reporter, {}},
                 {{}, event.createdAt}, {{}, event.updatedAt}, {{}, event.resolvedAt},
-                {{}, {}, static_cast<double>(event.trackedMilliseconds)}});
+                {{}, {}, static_cast<double>(event.trackedAt(asOf))}});
         }
     }
     const auto bytes = issuetrace::buildXlsx(table);

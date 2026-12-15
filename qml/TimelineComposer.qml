@@ -8,6 +8,8 @@ Frame {
     required property var controller
     required property var typeOptions
     property string loadedIssueId: ""
+    property bool restoring: false
+    signal entryAdded()
 
     function optionIndex(value) {
         for (let i = 0; i < typeOptions.length; ++i)
@@ -15,25 +17,38 @@ Frame {
         return 0
     }
     function saveDraft() {
+        draftSaveTimer.stop()
         const issueId = controller.selectedIssue.id
-        if (issueId !== undefined)
+        if (issueId && loadedIssueId === issueId)
             controller.saveTimelineDraft(issueId, timelineType.currentValue, timelineInput.text)
     }
     function reloadDraft() {
         const issueId = controller.selectedIssue.id || ""
         if (loadedIssueId === issueId) return
+        draftSaveTimer.stop()
+        restoring = true
         loadedIssueId = issueId
-        timelineInput.text = controller.loadTimelineDraft(issueId)
-        timelineType.currentIndex = optionIndex(controller.loadTimelineDraftType(issueId))
+        const draft = controller.loadTimelineDraft(issueId)
+        timelineInput.text = draft.content || ""
+        timelineType.currentIndex = optionIndex(draft.type || "note")
+        restoring = false
     }
     function submit(asProgress) {
         if (!timelineInput.text.trim()) return
         const type = asProgress ? "progress" : timelineType.currentValue
         if (controller.addTimelineEntry(type, timelineInput.text)) {
             timelineInput.clear()
+            entryAdded()
+            draftSaveTimer.stop()
             controller.saveTimelineDraft(controller.selectedIssue.id, type, "")
             timelineInput.forceActiveFocus()
         }
+    }
+    function focusProgress() {
+        reloadDraft()
+        if (!timelineInput.text.trim()) timelineType.currentIndex = optionIndex("progress")
+        timelineInput.forceActiveFocus()
+        timelineInput.cursorPosition = timelineInput.length
     }
     function forceInputFocus() { timelineInput.forceActiveFocus() }
     function openImport(files, captureImage) {
@@ -54,8 +69,9 @@ Frame {
                 id: timelineInput
                 objectName: "timelineComposerInput"
                 wrapMode: TextEdit.Wrap
+                placeholderTextColor: Qt.alpha(palette.text, 0.7)
                 placeholderText: "随手记下发现、进展或下一步；可粘贴截图、拖入日志和附件"
-                onTextChanged: draftSaveTimer.restart()
+                onTextChanged: if (!root.restoring) draftSaveTimer.restart()
                 Keys.onPressed: function(event) {
                     if ((event.modifiers & (Qt.ControlModifier | Qt.MetaModifier)) &&
                             (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) {
@@ -129,6 +145,7 @@ Frame {
         onImported: {
             timelineInput.clear()
             root.saveDraft()
+            root.entryAdded()
         }
     }
 }

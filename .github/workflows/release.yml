@@ -1,0 +1,44 @@
+name: IssueTrace release drafts
+run-name: Draft ${{ inputs.product }} from ${{ github.ref_name }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      product:
+        description: Products to build and stage as draft prereleases
+        required: true
+        type: choice
+        options: [both, desk, relay]
+        default: both
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require the main branch
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Choose main when starting a draft release"
+          exit 1
+
+  desk:
+    needs: check
+    if: inputs.product == 'both' || inputs.product == 'desk'
+    permissions:
+      actions: read
+      contents: write
+    uses: ./.github/workflows/portable-release.yml
+    with:
+      create_draft: true
+
+  relay:
+    needs: check
+    if: inputs.product == 'both' || inputs.product == 'relay'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/relay-ci.yml
+    with:
+      create_draft: true

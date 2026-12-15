@@ -39,6 +39,12 @@ struct Followups {
     bool offerOverdue{};
 };
 
+struct Deadlines {
+    std::optional<Timestamp> queue, checkpoint, handoff;
+    [[nodiscard]] Followups at(Timestamp now) const;
+    [[nodiscard]] std::optional<Timestamp> earliest() const;
+};
+
 // Domain state only. The future service authenticates the actor, validates
 // workspace and queue membership, and persists each command transactionally.
 class Workflow final {
@@ -52,7 +58,10 @@ public:
     [[nodiscard]] const std::string& conclusion() const { return conclusion_; }
     [[nodiscard]] Timestamp queuedAt() const { return queuedAt_; }
     [[nodiscard]] std::optional<Timestamp> completedAt() const { return completedAt_; }
-    [[nodiscard]] Followups followups(Timestamp now, Timestamp queueLimit) const;
+    [[nodiscard]] Deadlines deadlines(Timestamp queueLimit) const;
+    [[nodiscard]] Followups followups(Timestamp now, Timestamp queueLimit) const {
+        return deadlines(queueLimit).at(now);
+    }
 
     void claim(Revision expected, std::string member, Timestamp now, Timestamp checkpoint);
     void propose(Revision expected, const std::string& actor, std::string recipient,

@@ -8,6 +8,7 @@
 #include <string>
 #include <span>
 #include <stdexcept>
+#include <unordered_map>
 #include <vector>
 
 namespace issuetrace {
@@ -23,6 +24,10 @@ struct WriteReceipt {
 };
 
 struct StoredIssue {
+    bool operator==(const StoredIssue&) const = default;
+    [[nodiscard]] std::int64_t trackedAt(std::int64_t asOf) const {
+        return trackedMilliseconds + (timerStartedAt && asOf > *timerStartedAt ? asOf - *timerStartedAt : 0);
+    }
     std::string id;
     std::string title;
     std::string originalProblem;
@@ -44,30 +49,18 @@ struct StoredIssue {
     std::int64_t trackedMilliseconds{};
     std::optional<std::int64_t> timerStartedAt;
     std::optional<std::int64_t> deletedAt;
+    std::optional<std::int64_t> relayEventId;
+    std::string searchExcerpt;
+};
+
+struct QuickDraftImage {
+    std::string id, name, mime, bytes;
 };
 
 struct IssueDraft {
     std::string title, reporter, description, group, tags;
-};
-
-struct TimelineEntry {
-    std::string id;
-    std::string issueId;
-    std::string type{"note"};
-    std::string contentMarkdown;
-    std::int64_t occurredAt{};
-    std::int64_t createdAt{};
-    std::int64_t updatedAt{};
-    std::optional<std::int64_t> deletedAt;
-};
-
-struct IssueTimeSession {
-    std::string id;
-    std::string issueId;
-    std::int64_t startedAt{};
-    std::optional<std::int64_t> endedAt;
-    std::int64_t createdAt{};
-    std::int64_t updatedAt{};
+    std::string assignee, version, service, ticket;
+    std::string priority{"normal"};
 };
 
 struct Attachment {
@@ -79,6 +72,28 @@ struct Attachment {
     std::int64_t byteSize{};
     std::string sha256;
     std::int64_t createdAt{};
+};
+
+struct TimelineEntry {
+    std::string id;
+    std::string issueId;
+    std::string type{"note"};
+    std::string contentMarkdown;
+    std::int64_t occurredAt{};
+    std::int64_t createdAt{};
+    std::int64_t updatedAt{};
+    std::optional<std::int64_t> deletedAt;
+    // Populated by listTimelineEntries, omitted for previews and trash.
+    std::vector<Attachment> attachments{};
+};
+
+struct IssueTimeSession {
+    std::string id;
+    std::string issueId;
+    std::int64_t startedAt{};
+    std::optional<std::int64_t> endedAt;
+    std::int64_t createdAt{};
+    std::int64_t updatedAt{};
 };
 
 struct AttachmentInput {
@@ -104,6 +119,13 @@ struct IssueQuery {
     std::string groupPath;
     std::string version;
     std::string ticket;
+    std::string reporter;
+    std::vector<std::string> terms;
+    std::string scope;
+    std::string quickView;
+    std::int64_t since{}, until{};
+    bool createdRange{}, exactFields{};
+    bool operator==(const IssueQuery&) const = default;
 };
 
 struct SummaryDraft {
@@ -112,6 +134,28 @@ struct SummaryDraft {
     std::string contentMarkdown;
     std::int64_t createdAt{};
     std::int64_t updatedAt{};
+};
+
+struct RelayLink {
+    std::string instanceId;
+    std::int64_t eventId{}, revision{};
+};
+
+struct LocalRelayIssue {
+    std::string issueId;
+    std::int64_t revision{};
+    bool deleted{};
+};
+
+struct RelayInboxState {
+    LocalRelayIssue link;
+    bool progress{}, handoff{}, closure{};
+};
+
+struct RelayImportResult {
+    std::string issueId;
+    std::int64_t revision{};
+    bool created{}, appended{};
 };
 
 struct WorkspaceVerification {
@@ -138,21 +182,37 @@ public:
         const std::string& fingerprint, const std::function<WriteReceipt()>& write);
     [[nodiscard]] StoredIssue createIssue(std::string title,
                                           std::string reporter = {});
-    [[nodiscard]] StoredIssue createIssue(IssueDraft draft);
+    [[nodiscard]] StoredIssue createIssue(IssueDraft draft,
+        std::span<const AttachmentInput> descriptionImages = {}, bool consumeQuickDraft = false);
+    void addQuickImage(const QuickDraftImage& image);
+    [[nodiscard]] std::vector<QuickDraftImage> quickImages() const;
+    void removeQuickImage(const std::string& id);
+    void discardQuickDraft();
+    [[nodiscard]] RelayImportResult importRelay(const RelayLink& source, IssueDraft draft,
+        std::string note, std::span<const AttachmentInput> files);
+    [[nodiscard]] std::optional<LocalRelayIssue> localRelayIssue(
+        const std::string& instance, std::int64_t eventId) const;
+    [[nodiscard]] std::unordered_map<std::int64_t, RelayInboxState> relayInboxStates(
+        const std::string& instance, std::span<const std::int64_t> eventIds) const;
+    [[nodiscard]] std::optional<RelayLink> relayLink(const std::string& issueId) const;
     [[nodiscard]] std::vector<StoredIssue> listIssues() const;
     [[nodiscard]] std::vector<StoredIssue> listDeletedIssues() const;
     [[nodiscard]] std::vector<StoredIssue> searchIssues(
         const IssueQuery& query) const;
+    [[nodiscard]] static std::vector<StoredIssue> searchReadOnly(
+        const std::filesystem::path& workspace, const IssueQuery& query);
     [[nodiscard]] std::optional<StoredIssue> findIssue(
         const std::string& id) const;
-    void updateIssue(const StoredIssue& issue);
+    void updateIssue(const StoredIssue& issue, const StoredIssue* expected = nullptr,
+                     bool clearDetailsDraft = false);
     void renameIssueGroupPrefix(const std::string& sourcePrefix,
-                                const std::string& destinationPrefix);
+                                const std::string& destinationPrefix,
+                                const std::optional<std::string>& groupOrder = std::nullopt);
     void setIssueReminder(const std::string& id,
                           std::optional<std::int64_t> remindAt);
     void setIssueTrackedMilliseconds(const std::string& id,
                                      std::int64_t trackedMilliseconds);
-    void startIssueTimer(const std::string& id);
+    void startIssueTimer(const std::string& id, bool pauseOthers = false);
     void pauseIssueTimer(const std::string& id);
     [[nodiscard]] IssueTimeSession createIssueTimeSession(
         const std::string& issueId, std::int64_t startedAt,
@@ -172,20 +232,25 @@ public:
     [[nodiscard]] std::vector<std::string> distinctGroups() const;
     void softDeleteIssue(const std::string& id);
     void restoreIssue(const std::string& id);
-    void permanentlyDeleteIssue(const std::string& id);
+    bool permanentlyDeleteIssue(const std::string& id);
     [[nodiscard]] TimelineEntry createTimelineEntry(
         const std::string& issueId, std::string type, std::string contentMarkdown,
         std::span<const AttachmentInput> attachments = {});
     [[nodiscard]] std::vector<TimelineEntry> listTimelineEntries(
-        const std::string& issueId) const;
+        const std::string& issueId, int limit = -1, int offset = 0) const;
+    void visitTimeline(const std::string& issueId, const std::string& type,
+                       const std::function<void(const TimelineEntry&)>& visit) const;
+    [[nodiscard]] int timelineCount(const std::string& issueId) const;
+    [[nodiscard]] std::vector<TimelineEntry> previewTimeline(const std::string& issueId, bool progressOnly) const;
     [[nodiscard]] std::vector<TimelineEntry> listDeletedTimelineEntries() const;
     void updateTimelineEntry(const std::string& id, std::string type,
                              std::string contentMarkdown,
-                             std::int64_t occurredAt);
+                             std::int64_t occurredAt, std::int64_t expectedUpdatedAt);
     void softDeleteTimelineEntry(const std::string& id);
     void restoreTimelineEntry(const std::string& id);
-    void permanentlyDeleteTimelineEntry(const std::string& id);
+    bool permanentlyDeleteTimelineEntry(const std::string& id);
     [[nodiscard]] std::string currentProgress(const std::string& issueId) const;
+    [[nodiscard]] std::unordered_map<std::string, std::string> currentProgressByIssue() const;
     [[nodiscard]] Attachment addAttachment(
         const std::string& timelineEntryId, const std::string& originalName,
         const std::string& mimeType, const std::string& sha256,
@@ -196,8 +261,11 @@ public:
         const std::string& issueId) const;
     void renameAttachment(const std::string& id, std::string displayName);
     void softDeleteAttachment(const std::string& id);
+    [[nodiscard]] std::unordered_map<std::string, std::string> entryDrafts() const;
+    void saveEntryDraft(const std::string& entryId, const std::string& json);
     [[nodiscard]] std::optional<std::string> workspaceValue(
         const std::string& key) const;
+    void saveDraftBatch(const std::unordered_map<std::string, std::string>& drafts);
     void setWorkspaceValue(const std::string& key, const std::string& value);
     [[nodiscard]] std::optional<std::string> activeFormTemplateJson() const;
     void publishFormTemplate(const std::string& templateId, int version,

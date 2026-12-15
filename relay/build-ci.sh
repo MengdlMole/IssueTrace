@@ -19,6 +19,6 @@ bash relay/package.sh build/relay
 if [[ "$(uname -s)-$(uname -m)" == Linux-x86_64 ]]; then
   archive="build/relay/artifacts/IssueTrace-Relay-$version-source.tar.gz"
   git archive --format=tar.gz --prefix="IssueTrace-Relay-$version-source/" \
-    -o "$archive" HEAD relay LICENSE packaging/generate-archive-checksum.cmake
+    -o "$archive" HEAD relay LICENSE docs/user-manual.md packaging/generate-archive-checksum.cmake packaging/check-product.cmake
   cmake -DARTIFACT="$archive" -P packaging/generate-archive-checksum.cmake
 fi

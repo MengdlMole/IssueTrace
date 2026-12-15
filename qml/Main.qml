@@ -73,6 +73,7 @@ ApplicationWindow {
         App.setSelectedIssueStatus(status)
     }
     function createIssue(startNow) {
+        timelineComposer.saveDraft()
         if (!App.createQuickIssue(quickDraft.title || "", quickDraft.reporter || "",
                                   quickDraft.assignee || "",
                                   quickDraft.group_name || "",
@@ -122,13 +123,34 @@ ApplicationWindow {
     }
 
     onClosing: function(close) {
-        if (!issueDetails.flush()) {
+        if (!issueDetails.flush() || !App.flushDrafts()) {
             close.accepted = false
             return
         }
         timelineComposer.saveDraft()
     }
-    Shortcut { sequences: [StandardKey.New]; onActivated: quickCreate.open() }
+    readonly property string progressTarget: currentPage === 0
+        ? (inbox.expandedId || (App.issues.some(row => row.id === App.selectedIssue.id)
+                                ? App.selectedIssue.id : ""))
+        : (App.selectedIssue.id || "")
+    function writeProgress(issueId) {
+        if (!issueId || !issueDetails.flush()) return
+        if (App.selectedIssue.id !== issueId) {
+            timelineComposer.saveDraft()
+            App.selectIssue(issueId)
+        }
+        if (App.selectedIssue.id !== issueId) return
+        currentPage = 1
+        timelineSearch.clear()
+        timelineKind.currentIndex = 0
+        timelineComposer.focusProgress()
+    }
+    Shortcut { sequences: [StandardKey.New]; enabled: !root.Overlay.overlay.visible; onActivated: quickCreate.begin() }
+    Shortcut {
+        sequence: "Ctrl+Shift+J"
+        enabled: !root.Overlay.overlay.visible && !!root.progressTarget
+        onActivated: root.writeProgress(root.progressTarget)
+    }
 
     header: ToolBar {
         RowLayout {
@@ -142,6 +164,8 @@ ApplicationWindow {
             }
             Label {
                 Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                elide: Text.ElideRight
                 text: "记下来 · 持续跟进 · 到时提醒"
                 color: palette.mid
             }
@@ -230,12 +254,21 @@ ApplicationWindow {
                 text: "有未保存修改"
                 color: "#b66a00"
             }
+            Button {
+                text: root.width < 1050 && teamInbox.unread ?
+                    "待办 · 未读 " + teamInbox.unread + (teamInbox.incomplete ? " *" : "") : teamInbox.badgeText
+                Accessible.name: teamInbox.badgeText
+                ToolTip.visible: hovered
+                ToolTip.text: teamInbox.badgeText + " · " + teamInbox.badgeHint
+                enabled: !App.materialJobActive
+                onClicked: teamInbox.open()
+            }
             Button { text: "工具"; onClicked: toolsMenu.popup() }
             Button {
                 id: quickCreateButton
                 objectName: "quickCreateButton"
                 text: "+ 记录事件"
-                onClicked: quickCreate.open()
+                onClicked: quickCreate.begin()
                 contentItem: Label {
                     text: quickCreateButton.text
                     color: root.palette.highlightedText
@@ -258,6 +291,8 @@ ApplicationWindow {
         currentIndex: root.currentPage
 
         IssueInbox {
+            id: inbox
+            onProgressRequested: issueId => root.writeProgress(issueId)
             controller: App
             selectedIssueId: App.selectedIssue.id || ""
             statusOptions: root.statusOptions
@@ -265,16 +300,11 @@ ApplicationWindow {
             onEditIssueRequested: issueId => root.editIssue(issueId)
             onDeleteIssueRequested: (issueId, issueTitle) =>
                 root.requestIssueDeletion(issueId, issueTitle)
-            onFilterRequested: (text, status, priority, tags, minimumMinutes,
-                                maximumMinutes, groupPath, service, version,
-                                ticket, sort) =>
-                App.filterIssues(text, status, service, "", sort, 0, priority,
-                                 tags, "", minimumMinutes, maximumMinutes,
-                                 groupPath, version, ticket)
         }
 
         SplitView {
             IssueEditorList {
+                clockNow: root.clockNow
                 SplitView.preferredWidth: 320
                 SplitView.minimumWidth: 265
                 SplitView.maximumWidth: 430
@@ -304,16 +334,24 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         Label {
                             Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            textFormat: Text.PlainText
                             text: App.selectedIssue.title || ""
                             font.pixelSize: 22
                             font.bold: true
                             elide: Text.ElideRight
                         }
                         Label {
+                            Layout.fillWidth: true
+                            elide: Text.ElideRight
                             text: "事件已记录 " + (root.liveSelectedIssue().ageText || "")
                                 + " · 当前状态停留 "
                                 + (root.liveSelectedIssue().statusDurationText || "")
-                            color: palette.mid
+                            ToolTip.visible: statusHover.hovered && truncated
+                            ToolTip.text: text
+                            HoverHandler { id: statusHover }
+                            color: palette.text
+                            opacity: 0.74
                         }
                     }
                     Button { text: "更多信息"; onClicked: issueDetails.open() }
@@ -325,29 +363,37 @@ ApplicationWindow {
                     Button {
                         text: App.selectedIssue.timerRunning ? "暂停计时" : "开始计时"
                         highlighted: App.selectedIssue.timerRunning === true
-                        onClicked: App.selectedIssue.timerRunning
-                            ? App.pauseSelectedIssueTimer() : App.startSelectedIssueTimer()
-                    }
-                    RowLayout {
-                        spacing: 2
-                        Button {
-                            text: App.defaultExportPath.length > 0 ? "导出事件" : "导出事件…"
-                            onClicked: App.defaultExportPath.length > 0
-                                ? App.exportMarkdownToDefault() : exportDialog.open()
-                            ToolTip.visible: hovered && App.defaultExportPath.length > 0
-                            ToolTip.text: "导出到：" + App.defaultExportPath
-                        }
-                        ToolButton {
-                            text: "▾"
-                            Accessible.name: "导出选项"
-                            onClicked: exportMenu.popup()
+                        onClicked: {
+                            if (App.selectedIssue.timerRunning) return App.pauseSelectedIssueTimer()
+                            timerChoice.others = App.otherRunningTimers()
+                            if (timerChoice.others.length) timerChoice.open()
+                            else App.startSelectedIssueTimer(false)
                         }
                     }
                     QuietButton {
-                        text: "删除事件"
-                        onClicked: root.requestIssueDeletion(
-                            App.selectedIssue.id, App.selectedIssue.title)
+                        text: "操作 ▾"
+                        onClicked: eventMenu.popup()
                     }
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    visible: !!App.selectedIssue.relaySource
+                    enabled: !App.materialJobActive
+                    Label {
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        textFormat: Text.PlainText
+                        text: (App.selectedIssue.relaySource || "") + " · " + relayReturn.returnStatus
+                        elide: Text.ElideRight
+                        ToolTip.visible: teamHover.hovered && truncated
+                        ToolTip.text: text
+                        HoverHandler { id: teamHover }
+                    }
+                    QuietButton { text: "团队状态"; onClicked: teamInbox.openLinked(App.selectedIssue) }
+                    QuietButton { text: "回传"; onClicked: relayReturn.begin(0) }
+                    QuietButton { text: "移交"; onClicked: relayReturn.begin(1) }
+                    QuietButton { text: "团队结案"; onClicked: relayReturn.begin(2) }
                 }
 
                 RowLayout {
@@ -392,14 +438,28 @@ ApplicationWindow {
                     Item { Layout.fillWidth: true }
                     Label {
                         visible: (App.selectedIssue.remindAt || "").length > 0
-                        text: "提醒 " + App.selectedIssue.remindAt
-                        color: App.selectedIssue.reminderDue ? "#b42318" : palette.mid
+                        readonly property bool due: Number(App.selectedIssue.remindAtMs || 0) <= root.clockNow
+                        Layout.minimumWidth: 0
+                        elide: Text.ElideRight
+                        text: (due ? "已到期 " : "提醒 ") + App.selectedIssue.remindAt
+                        color: due ? palette.text : Qt.alpha(palette.text, 0.76)
+                        font.bold: due
+                        ToolTip.visible: hoverReminder.hovered && truncated
+                        ToolTip.text: text
+                        HoverHandler { id: hoverReminder }
                     }
                     Button { text: "稍后提醒 ▾"; onClicked: reminderMenu.popup() }
                 }
 
                 TimelineComposer {
                     id: timelineComposer
+                    onEntryAdded: {
+                        timelineSearch.clear()
+                        timelineKind.currentIndex = 0
+                        const day = App.timelinePage[0]?.occurredAt.slice(0, 10)
+                        if (day && timelineList.collapsedDays[day]) timelineList.toggleDay(day)
+                        Qt.callLater(() => timelineList.positionViewAtBeginning())
+                    }
                     controller: App
                     typeOptions: root.timelineTypeOptions
                 }
@@ -407,23 +467,37 @@ ApplicationWindow {
                 RowLayout {
                     Layout.fillWidth: true
                     Label {
-                        text: "处理时间线"
-                        font.pixelSize: 18
+                        text: (timelineList.filtering ? "匹配 " + App.timelineMatches : "时间线 " + timelineList.matches.length) + "/" + App.timelineTotal
+                        font.pixelSize: 15
                         font.bold: true
+                    }
+                    TextField {
+                        id: timelineSearch
+                        objectName: "timelineSearch"
                         Layout.fillWidth: true
+                        Layout.minimumWidth: 80
+                        placeholderTextColor: Qt.alpha(palette.text, 0.7)
+                        placeholderText: "查找内容、附件名"
+                        selectByMouse: true
+                        Keys.onEscapePressed: clear()
+                    }
+                    ComboBox {
+                        id: timelineKind
+                        Accessible.name: "记录类型"
+                        textRole: "label"; valueRole: "value"
+                        model: [{label:"全部类型",value:""}].concat(root.timelineTypeOptions)
                     }
                     QuietButton {
-                        text: "归档材料…"
-                        onClicked: materialArchive.begin()
-                    }
-                    Label {
-                        text: "最近更新：" + (root.liveSelectedIssue().inactiveText || "刚刚") + "前"
-                        color: palette.mid
+                        text: "重置"
+                        enabled: !!timelineSearch.text || timelineKind.currentIndex > 0
+                        onClicked: { timelineSearch.clear(); timelineKind.currentIndex = 0 }
                     }
                 }
 
                 TimelineList {
                     id: timelineList
+                    filterText: timelineSearch.text
+                    filterType: timelineKind.currentValue || ""
                     controller: App
                     typeOptions: root.timelineTypeOptions
                     onDeleteRequested: (entryId, preview) =>
@@ -463,27 +537,61 @@ ApplicationWindow {
     Timer { interval: 60000; running: true; repeat: true; onTriggered: App.refreshIssues() }
     Connections {
         target: App
-        function onSelectedIssueChanged() { timelineList.contentY = 0 }
+        property string lastId: ""
+        function onSelectedIssueChanged() {
+            const next = App.selectedIssue.id || ""
+            if (lastId === next) return
+            lastId = next
+            timelineSearch.clear()
+            timelineList.collapsedDays = ({})
+            timelineKind.currentIndex = 0
+            timelineList.positionViewAtBeginning()
+        }
     }
 
     IssueDetailsDialog { id: issueDetails; controller: App }
 
     Dialog {
         id: quickCreate
-        title: "快速记录事件"
+        objectName: "quickCreateDialog"
+        title: "快速记录事件    " + (Qt.platform.os === "osx" ? "⌘" : "Ctrl") + "+Enter 先记下 · 加 Shift 开始处理"
+        property bool expanded: false
+        function begin() {
+            const saved = App.loadQuickDraft()
+            if (!saved.priority) return
+            root.quickDraft = saved
+            expanded = Object.keys(saved).some(key => key !== "title" && key !== "original_problem"
+                && (key !== "priority" || saved[key] !== "normal") && !!saved[key])
+            open()
+        }
+        Connections {
+            target: App
+            function onWorkspacePathChanged() {
+                quickCreate.close()
+                root.quickDraft = {priority: "normal"}
+            }
+        }
         modal: true
         anchors.centerIn: parent
         width: Math.min(parent.width - 60, 780)
-        height: Math.min(parent.height - 60, 650)
+        height: Math.min(parent.height - 60, expanded || App.quickDescriptionImages.length ? 650 : 465)
         onOpened: {
-            App.clearQuickDescriptionImages()
-            root.quickDraft = {priority: "normal"}
+            quickScroll.contentItem.contentY = 0
             quickForm.focusTitle()
         }
-        onClosed: App.clearQuickDescriptionImages()
+        onAboutToHide: App.flushDrafts()
 
         footer: DialogButtonBox {
-            Button { text: "取消"; onClicked: quickCreate.close() }
+            Button {
+                text: "放弃草稿"
+                onClicked: discardQuick.open()
+            }
+            QuietButton {
+                DialogButtonBox.buttonRole: DialogButtonBox.HelpRole
+                text: quickCreate.expanded ? "收起更多信息" : "更多信息…"
+                onClicked: quickCreate.expanded = !quickCreate.expanded
+            }
+            Button { text: "暂存关闭"; onClicked: if (App.flushDrafts()) quickCreate.close() }
             Button {
                 text: "先记下"
                 enabled: (root.quickDraft.title || "").trim().length > 0
@@ -509,12 +617,15 @@ ApplicationWindow {
                     Layout.fillWidth: true
                     controller: App
                     values: root.quickDraft
+                    showMetadata: quickCreate.expanded
                     compact: true
+                    onSubmitQuick: startNow => root.createIssue(startNow)
                     enableDescriptionImages: true
                     onFieldEdited: function(fieldId, value) {
                         const updated = Object.assign({}, root.quickDraft)
                         updated[fieldId] = value
                         root.quickDraft = updated
+                        App.queueQuickDraft(updated)
                     }
                     onDescriptionImagePasteRequested:
                         App.addQuickDescriptionClipboardImage()
@@ -569,13 +680,22 @@ ApplicationWindow {
                         onClicked: quickDescriptionImageDialog.open()
                     }
                     Label {
-                        text: "也可以把图片拖放到事件描述中"
+                        text: "可拖放图片 · 本地自动暂存"
                         color: palette.mid
                     }
                     Item { Layout.fillWidth: true }
                 }
             }
         }
+    }
+
+    Dialog {
+        id: discardQuick
+        title: "放弃快速记录及图片？"
+        modal: true
+        anchors.centerIn: parent
+        standardButtons: Dialog.Yes | Dialog.No
+        onAccepted: if (App.discardQuickDraft()) quickCreate.close()
     }
 
     FileDialog {
@@ -649,6 +769,37 @@ ApplicationWindow {
         }
         onOpened: customReminderValue.forceActiveFocus()
     }
+    Dialog {
+        id: timerChoice
+        property var others: []
+        title: "已有 " + others.length + " 个事件正在计时"
+        anchors.centerIn: parent
+        width: 440
+        modal: true
+        contentItem: ColumnLayout {
+            spacing: 12
+            Label {
+                Layout.fillWidth: true
+                textFormat: Text.PlainText
+                text: timerChoice.others.slice(0, 3).join("、") + (timerChoice.others.length > 3 ? "…" : "")
+                wrapMode: Text.Wrap
+                maximumLineCount: 3
+                elide: Text.ElideRight
+            }
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: "切换会暂停其他事件。并行计时会将重叠时间分别计入每个事件。"
+            }
+            RowLayout {
+                Layout.alignment: Qt.AlignRight
+                Button { text: "取消"; onClicked: timerChoice.close() }
+                Button { text: "并行计时"; onClicked: if (App.startSelectedIssueTimer(false)) timerChoice.close() }
+                Button { text: "切换计时"; highlighted: true; onClicked: if (App.startSelectedIssueTimer(true)) timerChoice.close() }
+            }
+        }
+    }
+
     Dialog {
         id: deleteIssueConfirm
         objectName: "deleteIssueConfirmDialog"
@@ -763,8 +914,56 @@ ApplicationWindow {
             }
         }
     }
+    FileDialog {
+        id: relayArchiveDialog
+        property int sourcePage: -1
+        property string sourceIssue: ""
+        title: "导入 Relay 事件材料"
+        nameFilters: ["Relay 材料包 (*.zip)"]
+        onAccepted: {
+            sourcePage = root.currentPage
+            sourceIssue = App.selectedIssue.id || ""
+            App.importRelayArchive(selectedFile)
+        }
+    }
+    Connections {
+        target: App
+        function onRelayImportFinished(issueId) {
+            if (!teamInbox.visible && !relayReturn.visible && root.currentPage === relayArchiveDialog.sourcePage &&
+                (App.selectedIssue.id || "") === relayArchiveDialog.sourceIssue &&
+                !issueDetails.visible && !quickCreate.visible && !trashDialog.visible)
+                root.selectIssue(issueId)
+        }
+    }
+    RelayInboxDialog {
+        id: teamInbox
+        returnActive: relayReturn.visible
+        client: TeamSession
+        controller: App
+        onOpenLocal: id => root.selectIssue(id)
+    }
     Menu {
         id: toolsMenu
+        MenuItem {
+            text: "Relay 收件箱…"
+            enabled: !App.materialJobActive
+            onTriggered: teamInbox.open()
+        }
+        MenuItem {
+            visible: !!TeamSession.sessionLabel
+            text: "断开团队连接 · " + TeamSession.sessionLabel
+            onTriggered: TeamSession.logout()
+        }
+        MenuItem {
+            text: "导入 Relay 事件…"
+            enabled: !App.materialJobActive
+            onTriggered: relayArchiveDialog.open()
+        }
+        MenuItem {
+            text: "回传到 Relay…"
+            enabled: !!App.selectedIssue.relaySource && !App.materialJobActive
+            onTriggered: relayReturn.begin()
+        }
         MenuItem { text: "回收站…"; onTriggered: trashDialog.open() }
         MenuSeparator {}
         MenuItem { text: "验证工作区"; onTriggered: App.verifyWorkspace() }
@@ -775,6 +974,18 @@ ApplicationWindow {
         MenuItem { text: "导出事件列表 XLSX…"; onTriggered: xlsxExportDialog.open() }
         MenuItem { text: "从新版压缩包升级…"; onTriggered: updateArchiveDialog.open() }
     }
+    Menu {
+        id: eventMenu
+        MenuItem { text: "计时明细…"; onTriggered: detailSessions.open() }
+        MenuItem { text: "归档材料…"; onTriggered: materialArchive.begin() }
+        MenuItem { text: "导出事件…"; onTriggered: App.defaultExportPath.length > 0
+            ? App.exportMarkdownToDefault() : exportDialog.open() }
+        MenuItem { text: "导出设置…"; onTriggered: exportMenu.popup() }
+        MenuSeparator {}
+        MenuItem { text: "删除事件…"; onTriggered: root.requestIssueDeletion(
+            App.selectedIssue.id, App.selectedIssue.title) }
+    }
+    TimeSessionsDialog { id: detailSessions; objectName: "recordTimeSessions"; controller: App }
     Menu {
         id: exportMenu
         MenuItem {
@@ -834,6 +1045,13 @@ ApplicationWindow {
         id: exportDialog
         title: "选择事件 Markdown 导出位置"
         onAccepted: App.exportMarkdown(selectedFolder)
+    }
+    RelayReturnDialog {
+        id: relayReturn
+        onAboutToShow: teamInbox.stopPoll()
+        controller: App
+        client: TeamSession
+        onUpdateRequested: event => teamInbox.openLinked(event)
     }
     MaterialArchiveDialog {
         id: materialArchive

@@ -2,6 +2,7 @@
 #include "workflow.hpp"
 
 #include <utility>
+#include <limits>
 
 namespace issuetrace::relay {
 namespace {
@@ -35,12 +36,27 @@ const Offer* Workflow::activeOffer(Timestamp now) const {
     return &*offer_;
 }
 
-Followups Workflow::followups(Timestamp now, Timestamp queueLimit) const {
+Followups Deadlines::at(Timestamp now) const {
+    return {queue && now >= *queue, checkpoint && now >= *checkpoint, handoff && now >= *handoff};
+}
+
+std::optional<Timestamp> Deadlines::earliest() const {
+    auto first = queue;
+    for (auto value : {checkpoint, handoff})
+        if (value && (!first || *value < *first)) first = value;
+    return first;
+}
+
+Deadlines Workflow::deadlines(Timestamp queueLimit) const {
     if (queueLimit <= 0) throw std::invalid_argument("Queue limit must be positive");
-    const auto current = status();
-    return {current == Status::queued && now >= queuedAt_ && now - queuedAt_ >= queueLimit,
-            current == Status::inProgress && now >= stages_.back().checkpointAt,
-            activeOffer(now) && now >= offer_->dueAt};
+    Deadlines due;
+    if (status() == Status::queued && queuedAt_ <= std::numeric_limits<Timestamp>::max() - queueLimit)
+        due.queue = queuedAt_ + queueLimit;
+    if (status() == Status::inProgress) {
+        due.checkpoint = stages_.back().checkpointAt;
+        if (offer_) due.handoff = offer_->dueAt;
+    }
+    return due;
 }
 
 void Workflow::check(Revision expected, Timestamp now) const {

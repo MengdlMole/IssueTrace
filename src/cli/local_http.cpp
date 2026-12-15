@@ -6,9 +6,12 @@
 #include <QCryptographicHash>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QUuid>
 
 #include <algorithm>
 #include <cstdio>
+#include <chrono>
+#include <deque>
 #include <limits>
 #include <stdexcept>
 
@@ -77,6 +80,64 @@ int pageValue(const Parameters& params, const QString& key, int fallback, int mi
     return number;
 }
 
+// The local server has one worker. Pin only membership/order, never deleted event bodies.
+struct Listing {
+    QString key;
+    Parameters filters;
+    std::vector<std::string> ids;
+    std::chrono::steady_clock::time_point expires;
+};
+
+void listPage(const issuetrace::IssueStore& store, std::deque<Listing>& listings,
+              Parameters params, httplib::Response& response) {
+    const auto limit = pageValue(params, "limit", 100, 1, 500);
+    const auto cursor = params.take("cursor");
+    params.remove("limit");
+    const auto now = std::chrono::steady_clock::now();
+    while (!listings.empty() && listings.front().expires <= now) listings.pop_front();
+    const auto asOf = QDateTime::currentMSecsSinceEpoch();
+    QJsonArray page;
+    QString key;
+    std::size_t index = 0, total = 0;
+    if (cursor.isEmpty()) {
+        index = pageValue(params, "offset", 0, 0, std::numeric_limits<int>::max());
+        params.remove("offset");
+        auto events = select(store, params);
+        total = events.size();
+        while (index < total && page.size() < limit) page.append(issueFields(events[index++], asOf));
+        if (index < total) {
+            key = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            Listing listing{key, params, {}, now + std::chrono::minutes(10)};
+            listing.ids.reserve(total);
+            for (auto& event : events) listing.ids.push_back(std::move(event.id));
+            if (listings.size() >= 8) listings.pop_front();
+            listings.push_back(std::move(listing));
+        }
+    } else {
+        const auto parts = cursor.split(':');
+        bool ok = false;
+        index = parts.last().toUInt(&ok);
+        if (parts.size() != 2 || !ok || !index || params.contains("offset"))
+            throw std::invalid_argument("Invalid cursor or conflicting offset");
+        key = parts.first();
+        const auto listing = std::ranges::find(listings, key, &Listing::key);
+        if (listing == listings.end()) {
+            send(response, {{"ok", false}, {"error", "Cursor expired. Restart from the first page."}}, 410);
+            return;
+        }
+        total = listing->ids.size();
+        if (index >= total || listing->filters != params)
+            throw std::invalid_argument("Cursor does not match query");
+        while (index < total && page.size() < limit) {
+            if (const auto event = store.findIssue(listing->ids[index++]))
+                page.append(issueFields(*event, asOf));
+        }
+    }
+    send(response, {{"ok", true}, {"events", page}, {"total", static_cast<qint64>(total)},
+        {"nextCursor", index < total ? QJsonValue(key + ":" + QString::number(static_cast<qulonglong>(index))) : QJsonValue()},
+        {"nextOffset", index < total ? QJsonValue(static_cast<qint64>(index)) : QJsonValue()}});
+}
+
 bool matchesToken(const httplib::Request& request, const QByteArray& token) {
     const auto header = request.get_header_value("Authorization");
     const auto input = std::string_view(header);
@@ -94,6 +155,7 @@ int serve(issuetrace::IssueStore& store, int port, bool allowCreate, bool allowR
     if (token.size() < 32 || token.size() > 256 ||
         !std::ranges::all_of(token, [](unsigned char value) { return value > 32 && value < 127; }))
         throw std::invalid_argument("Set ISSUETRACE_DESK_TOKEN to a high-entropy token of 32–256 ASCII characters");
+    std::deque<Listing> listings;
     httplib::Server server;
     server.new_task_queue = [] { return new httplib::ThreadPool(1, 1, 16); };
     server.set_default_headers({{"Cache-Control", "no-store"}, {"X-Content-Type-Options", "nosniff"}});
@@ -123,24 +185,17 @@ int serve(issuetrace::IssueStore& store, int port, bool allowCreate, bool allowR
             {"identity", QJsonObject{{"role", "local"}}},
             {"permissions", QJsonObject{{"createEvent", allowCreate}, {"appendRecord", allowRecord}}},
             {"writeIdempotency", true},
+            {"createFields", QJsonArray{"title", "reporter", "description", "group", "tags",
+                                        "owner", "version", "service", "ticket", "priority"}},
             {"filters", QJsonArray{"q", "owner", "status", "group", "tag", "dateField", "from", "until"}},
             {"statuses", QJsonArray{"pending", "investigating", "waiting", "completed"}},
             {"groupFilter", "pathWithDescendants"},
-            {"page", QJsonObject{{"parameter", "offset"}, {"responseField", "nextOffset"}}},
+            {"page", QJsonObject{{"parameter", "cursor"}, {"responseField", "nextCursor"}}},
             {"timeUnits", QJsonObject{{"rangeQuery", "unixSeconds"}, {"event", "unixMilliseconds"}}}
         });
     });
     server.Get("/api/v1/events", [&](const auto& request, auto& response) {
-        const auto params = queryParameters(request);
-        const auto limit = pageValue(params, "limit", 100, 1, 500);
-        const auto offset = pageValue(params, "offset", 0, 0, std::numeric_limits<int>::max());
-        const auto events = select(store, params);
-        const auto end = std::min(static_cast<std::size_t>(offset) + limit, events.size());
-        QJsonArray page;
-        for (auto index = static_cast<std::size_t>(offset); index < end; ++index)
-            page.append(issueFields(events[index]));
-        send(response, {{"ok", true}, {"events", page}, {"total", static_cast<qint64>(events.size())},
-            {"nextOffset", end < events.size() ? QJsonValue(static_cast<qint64>(end)) : QJsonValue()}});
+        listPage(store, listings, queryParameters(request), response);
     });
     server.Get("/api/v1/events/report", [&](const auto& request, auto& response) {
         const auto params = queryParameters(request);
@@ -148,7 +203,8 @@ int serve(issuetrace::IssueStore& store, int port, bool allowCreate, bool allowR
     });
     server.Get("/api/v1/events/export", [&](const auto& request, auto& response) {
         QJsonArray events;
-        for (const auto& event : select(store, queryParameters(request))) events.append(issueFields(event));
+        const auto asOf = QDateTime::currentMSecsSinceEpoch();
+        for (const auto& event : select(store, queryParameters(request))) events.append(issueFields(event, asOf));
         send(response, {{"ok", true}, {"total", static_cast<qint64>(events.size())}, {"events", events}});
     });
     server.Post("/api/v1/events", [&](const auto& request, auto& response) {

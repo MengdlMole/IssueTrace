@@ -1,4 +1,9 @@
+#include "team_tasks.hpp"
+#include "time_dashboard.hpp"
+#include "issue_groups.hpp"
+#include "worklists.hpp"
 #include "app_controller.hpp"
+#include "event_service.hpp"
 #include "form_template.hpp"
 #include "issue_export_service.hpp"
 #include "local_materials.hpp"
@@ -20,6 +25,7 @@
 #include <QJsonObject>
 #include <QMimeDatabase>
 #include <QProcess>
+#include <QRegularExpression>
 #include <QSet>
 #include <QSettings>
 #include <QStandardPaths>
@@ -31,7 +37,6 @@
 #include <filesystem>
 #include <algorithm>
 #include <functional>
-#include <limits>
 #include <stdexcept>
 
 namespace {
@@ -57,6 +62,18 @@ std::string issueValue(const QVariantMap& values, const char* snakeCase,
     const auto key = QString::fromLatin1(snakeCase);
     if (values.contains(key)) return values.value(key).toString().toUtf8().toStdString();
     return legacyCamelCase ? toUtf8(values, legacyCamelCase) : std::string{};
+}
+
+// Only editable metadata participates. Timeline and timer changes can coexist with a draft.
+QString formToken(const issuetrace::StoredIssue& issue) {
+    const QJsonArray fields{fromUtf8(issue.id), fromUtf8(issue.title), fromUtf8(issue.originalProblem),
+        fromUtf8(issue.reporter), fromUtf8(issue.assignee), fromUtf8(issue.service),
+        fromUtf8(issue.version), fromUtf8(issue.ticket), fromUtf8(issue.status),
+        fromUtf8(issue.priority), fromUtf8(issue.groupName), fromUtf8(issue.tags),
+        fromUtf8(issue.conclusion), static_cast<qint64>(issue.createdAt),
+        static_cast<qint64>(issue.resolvedAt.value_or(0))};
+    return QString::fromLatin1(QCryptographicHash::hash(
+        QJsonDocument(fields).toJson(QJsonDocument::Compact), QCryptographicHash::Sha256).toHex());
 }
 
 QString portablePackageRoot() {
@@ -87,28 +104,8 @@ QString statusDisplayName(const QString& status) {
     return status;
 }
 
-std::string normalizedTags(QString value) {
-    value.replace(QChar(0xff0c), QChar(','));
-    QStringList result;
-    QSet<QString> seen;
-    for (const auto& part : value.split(',', Qt::SkipEmptyParts)) {
-        const auto tag = part.trimmed();
-        if (!tag.isEmpty() && !seen.contains(tag)) {
-            result.push_back(tag);
-            seen.insert(tag);
-        }
-    }
-    return result.join(QStringLiteral(",")).toUtf8().toStdString();
-}
-
-std::string normalizedGroup(const QString& value) {
-    QStringList result;
-    for (const auto& part : value.split('/', Qt::SkipEmptyParts)) {
-        const auto level = part.trimmed();
-        if (!level.isEmpty()) result.push_back(level);
-    }
-    return result.join(QStringLiteral("/")).toUtf8().toStdString();
-}
+using event_service::normalizedGroup;
+using event_service::normalizedTags;
 
 bool localPathIsWithin(QString candidate, QString parent) {
     // QDir::cleanPath() always uses '/' separators, including on Windows.
@@ -149,6 +146,7 @@ qint64 parseLocalTimestamp(const QString& value, const char* fieldName) {
 }  // namespace
 
 AppController::AppController(QObject* parent) : QObject(parent) {
+    connect(&drafts_.timer, &QTimer::timeout, this, &AppController::flushDrafts);
     activeQuery_.sort = "updated_desc";
     loadDefaultFormTemplate();
     defaultExportPath_ = QSettings{}
@@ -181,55 +179,28 @@ bool AppController::createQuickIssue(const QString& title,
                                      const QString& priority,
                                      const QString& originalProblem,
                                      const QString& ticket) {
-    std::string createdIssueId;
-    bool creationFinalized = false;
     try {
         if (!store_) throw std::runtime_error("工作区尚未打开");
-        auto issue = store_->createIssue(
-            title.trimmed().toUtf8().toStdString(),
-            reporter.trimmed().toUtf8().toStdString());
-        createdIssueId = issue.id;
-        issue.assignee = assignee.trimmed().toUtf8().toStdString();
-        issue.groupName = normalizedGroup(group);
-        issue.tags = normalizedTags(tags);
-        issue.version = version.trimmed().toUtf8().toStdString();
-        issue.service = service.trimmed().toUtf8().toStdString();
-        issue.originalProblem = originalProblem.trimmed().toUtf8().toStdString();
-        issue.ticket = ticket.trimmed().toUtf8().toStdString();
-        const auto normalizedPriority = priority.trimmed();
-        issue.priority = normalizedPriority.isEmpty()
-            ? "normal" : normalizedPriority.toUtf8().toStdString();
-        store_->updateIssue(issue);
+        std::vector<event_service::DescriptionImage> images;
         for (const auto& value : quickDescriptionImages_) {
             const auto image = value.toMap();
-            const auto bytes = image.value(QStringLiteral("bytes")).toByteArray();
-            if (bytes.isEmpty()) continue;
-            const auto entry = store_->createTimelineEntry(
-                issue.id, "_description_attachment", "事件描述图片");
-            const auto hash = QCryptographicHash::hash(
-                bytes, QCryptographicHash::Sha256).toHex().toStdString();
-            static_cast<void>(store_->addAttachment(
-                entry.id,
-                image.value(QStringLiteral("name")).toString().toUtf8().toStdString(),
-                image.value(QStringLiteral("mime")).toString().toUtf8().toStdString(),
-                hash,
-                {reinterpret_cast<const unsigned char*>(bytes.constData()),
-                 static_cast<std::size_t>(bytes.size())}));
+            images.push_back({image.value(QStringLiteral("name")).toString(),
+                              image.value(QStringLiteral("mime")).toString(),
+                              image.value(QStringLiteral("bytes")).toByteArray()});
         }
-        const auto saved = store_->findIssue(issue.id);
-        if (!saved) throw std::runtime_error("事件创建后无法重新读取");
-        creationFinalized = true;
+        const auto saved = event_service::create(*store_, {
+            .title = title, .reporter = reporter, .description = originalProblem.trimmed(),
+            .group = group, .tags = tags, .owner = assignee, .version = version,
+            .service = service, .ticket = ticket, .priority = priority}, images, true);
+        drafts_.forget("quick_form");
         clearQuickDescriptionImages();
         refreshIssues();
         refreshFieldOptions();
-        setSelected(*saved);
+        setSelected(saved);
         refreshTimeline();
         setStatus(QStringLiteral("事件已创建，可以继续补充详情"));
         return true;
     } catch (const std::exception& error) {
-        if (store_ && !createdIssueId.empty() && !creationFinalized) {
-            try { store_->permanentlyDeleteIssue(createdIssueId); } catch (...) {}
-        }
         setStatus(QStringLiteral("创建失败：") + QString::fromUtf8(error.what()));
         return false;
     }
@@ -245,6 +216,49 @@ void AppController::selectIssue(const QString& id) {
     } catch (const std::exception& error) {
         setStatus(QStringLiteral("打开失败：") + QString::fromUtf8(error.what()));
     }
+}
+
+QVariantMap AppController::detailsDraft(const QString& id) {
+    if (!store_ || id.isEmpty()) return {};
+    const auto key = "details." + id;
+    try {
+        const auto bytes = drafts_.read(*store_, key).toUtf8();
+        if (bytes.isEmpty()) return {};
+        const auto object = QJsonDocument::fromJson(bytes).object();
+        if (object.value("id").toString() != id || object.value("formToken").toString().isEmpty())
+            throw std::runtime_error("详情草稿格式异常");
+        return object.toVariantMap();
+    } catch (const std::exception& error) {
+        setStatus(QStringLiteral("详情草稿读取失败：") + QString::fromUtf8(error.what()));
+        return {{"loadFailed", true}};
+    }
+}
+
+void AppController::queueDetailsDraft(const QString& id, const QVariantMap& draft) {
+    if (!store_ || id.isEmpty() || id != selectedIssue_.value("id").toString() ||
+        draft.value("id").toString() != id || draft.value("formToken").toString().isEmpty()) return;
+    drafts_.queueForm("details." + id, draft);
+}
+
+bool AppController::discardDetailsDraft(const QString& id) {
+    if (!store_ || id.isEmpty()) return false;
+    const auto key = "details." + id;
+    try {
+        store_->setWorkspaceValue(key.toStdString(), "");
+        drafts_.forget(key);
+        return true;
+    } catch (const std::exception& error) {
+        setStatus(QStringLiteral("未能清除详情草稿：") + QString::fromUtf8(error.what()));
+        return false;
+    }
+}
+
+int AppController::returnTextBytes(const QString& text) const {
+    return text.toUtf8().size();
+}
+
+int AppController::returnTextLimit() const {
+    return local_materials::returnTextLimit;
 }
 
 bool AppController::saveIssue(const QVariantMap& values) {
@@ -264,6 +278,9 @@ bool AppController::saveIssue(const QVariantMap& values) {
         const auto id = toUtf8(values, "id");
         auto issue = store_->findIssue(id);
         if (!issue) throw std::runtime_error("事件不存在或已删除");
+        if (values.value(QStringLiteral("formToken")).toString() != formToken(*issue))
+            throw std::runtime_error("事件信息已变化，草稿未覆盖新数据，请复制修改内容并重新打开核对");
+        const auto expected = *issue;
         issue->title = toUtf8(values, "title");
         issue->originalProblem = issueValue(values, "original_problem", "originalProblem");
         issue->reporter = toUtf8(values, "reporter");
@@ -278,7 +295,10 @@ bool AppController::saveIssue(const QVariantMap& values) {
         issue->tags = normalizedTags(values.value(QStringLiteral("tags")).toString());
         issue->conclusion = toUtf8(values, "conclusion");
         const auto createdText = values.value(QStringLiteral("created_at")).toString().trimmed();
-        if (!createdText.isEmpty()) {
+        const auto minuteText = [](std::int64_t ms) {
+            return QDateTime::fromMSecsSinceEpoch(ms).toString(QStringLiteral("yyyy-MM-dd HH:mm"));
+        };
+        if (!createdText.isEmpty() && createdText != minuteText(issue->createdAt)) {
             const auto created = QDateTime::fromString(
                 createdText, QStringLiteral("yyyy-MM-dd HH:mm"));
             if (!created.isValid()) {
@@ -290,7 +310,9 @@ bool AppController::saveIssue(const QVariantMap& values) {
             issue->createdAt = created.toMSecsSinceEpoch();
         }
         const auto resolvedText = values.value(QStringLiteral("resolved_at")).toString().trimmed();
-        if (!resolvedText.isEmpty()) {
+        if (resolvedText.isEmpty()) {
+            issue->resolvedAt.reset();
+        } else if (!issue->resolvedAt || resolvedText != minuteText(*issue->resolvedAt)) {
             const auto resolved = QDateTime::fromString(
                 resolvedText, QStringLiteral("yyyy-MM-dd HH:mm"));
             if (!resolved.isValid()) {
@@ -300,8 +322,6 @@ bool AppController::saveIssue(const QVariantMap& values) {
                 throw std::runtime_error("解决时间不能晚于当前时间");
             }
             issue->resolvedAt = resolved.toMSecsSinceEpoch();
-        } else {
-            issue->resolvedAt.reset();
         }
         const auto isResolved = issue->status == "completed";
         const auto wasResolved = oldStatus == "completed";
@@ -316,7 +336,8 @@ bool AppController::saveIssue(const QVariantMap& values) {
             issue->resolvedAt.reset();
         }
         if (isResolved) issue->remindAt.reset();
-        store_->updateIssue(*issue);
+        store_->updateIssue(*issue, &expected, true);
+        drafts_.forget("details." + fromUtf8(id));
         refreshIssues();
         refreshFieldOptions();
         if (const auto saved = store_->findIssue(id)) setSelected(*saved);
@@ -337,7 +358,7 @@ bool AppController::deleteIssue(const QString& id) {
         store_->softDeleteIssue(issueId);
         if (toUtf8(selectedIssue_, "id") == issueId) {
             selectedIssue_.clear();
-            timeline_.clear();
+            timelineView_ = {};
             selectedTimeSessions_.clear();
             descriptionAttachments_.clear();
             emit selectedIssueChanged();
@@ -378,11 +399,13 @@ bool AppController::permanentlyDeleteIssue(const QString& id) {
         if (!store_ || id.trimmed().isEmpty()) {
             throw std::runtime_error("请选择要永久删除的事件");
         }
-        store_->permanentlyDeleteIssue(id.toUtf8().toStdString());
+        if (!flushDrafts()) return false;
+        const bool clean = store_->permanentlyDeleteIssue(id.toUtf8().toStdString());
         refreshIssues();
         refreshTrash();
         refreshFieldOptions();
-        setStatus(QStringLiteral("事件及其记录和附件已永久删除"));
+        setStatus(clean ? QStringLiteral("事件及其记录和附件已永久删除") :
+                  QStringLiteral("已删除，仍有附件待清理，下次打开工作区将重试"));
         return true;
     } catch (const std::exception& error) {
         refreshTrash();
@@ -459,17 +482,16 @@ bool AppController::moveIssueGroup(const QString& sourcePath,
                 }
             }
         }
-        if (destination != source) {
-            store_->renameIssueGroupPrefix(source.toUtf8().toStdString(),
-                                           destination.toUtf8().toStdString());
-        }
         for (const auto& path : movingSubtree) {
             order.insert(insertionIndex++, path);
         }
         QJsonArray serialized;
         for (const auto& path : order) serialized.push_back(path);
-        store_->setWorkspaceValue("group_order.v1",
-            QJsonDocument(serialized).toJson(QJsonDocument::Compact).toStdString());
+        const auto groupOrder = QJsonDocument(serialized).toJson(QJsonDocument::Compact).toStdString();
+        if (destination != source)
+            store_->renameIssueGroupPrefix(source.toStdString(), destination.toStdString(), groupOrder);
+        else
+            store_->setWorkspaceValue("group_order.v1", groupOrder);
         if (activeQuery_.groupPath == source.toUtf8().toStdString() ||
             QString::fromUtf8(activeQuery_.groupPath).startsWith(source + '/')) {
             const auto current = QString::fromUtf8(activeQuery_.groupPath);
@@ -524,12 +546,9 @@ bool AppController::addTimelineEntry(const QString& type, const QString& content
         if (!store_ || selectedIssue_.isEmpty()) {
             throw std::runtime_error("请先选择一个事件");
         }
-        static_cast<void>(store_->createTimelineEntry(
-            toUtf8(selectedIssue_, "id"), type.toUtf8().toStdString(),
-            content.trimmed().toUtf8().toStdString()));
-        refreshTimeline();
-        refreshIssues();
-        refreshSelectedIssue();
+        static_cast<void>(local_materials::importRecord(*store_,
+            selectedIssue_.value(QStringLiteral("id")).toString(), type, content));
+        refreshAfterTimelineChange();
         setStatus(QStringLiteral("跟踪记录已添加"));
         return true;
     } catch (const std::exception& error) {
@@ -557,11 +576,14 @@ bool AppController::captureMaterialScreenshot() {
 void AppController::clearMaterialScreenshot() { materialScreenshot_.clear(); }
 
 AppController::~AppController() {
+    flushDrafts();
     if (materialJob_) materialJob_->wait();
+    if (searchJob_) searchJob_->wait();
 }
 
 void AppController::startMaterialJob(
-    bool importing, std::function<QString(issuetrace::IssueStore&)> operation) {
+    bool importing, std::function<QString(issuetrace::IssueStore&)> operation,
+    std::shared_ptr<QString> relayIssue, std::shared_ptr<QByteArray> onlineReturn) {
     if (materialJob_) throw std::runtime_error("另一项材料操作正在进行");
     struct Result {
         QString message;
@@ -579,7 +601,7 @@ void AppController::startMaterialJob(
     });
     thread->setParent(this);
     materialJob_ = thread;
-    connect(thread, &QThread::finished, this, [this, thread, result, importing] {
+    connect(thread, &QThread::finished, this, [this, thread, result, importing, relayIssue, onlineReturn] {
         thread->wait();
         materialJob_ = nullptr;
         thread->deleteLater();
@@ -588,10 +610,64 @@ void AppController::startMaterialJob(
             setStatus(result->message);
         }
         emit materialJobActiveChanged();
-        emit materialJobFinished(importing, result->error);
+        if (onlineReturn && result->error.isEmpty()) emit relayReturnReady(*onlineReturn);
+        else if (!relayIssue) emit materialJobFinished(importing, result->error);
+        else if (result->error.isEmpty()) emit relayImportFinished(*relayIssue);
+        else {
+            setStatus(QStringLiteral("Relay 导入失败：") + result->error);
+            emit relayImportFailed(result->error);
+        }
     });
     emit materialJobActiveChanged();
     thread->start();
+}
+
+QVariantList AppController::resolveTeamRows(const QString& instance, const QVariantList& items,
+                                            const QString& view) {
+    if (!store_) return {};
+    try {
+        return team_tasks::resolve(*store_, drafts_, instance, items, view);
+    } catch (const std::exception& error) {
+        setStatus(QStringLiteral("读取本地关联失败：") + QString::fromUtf8(error.what()));
+        return {};
+    }
+}
+
+QVariantMap AppController::teamTasks(const QVariantList& rows, qint64 nowSeconds) const {
+    return team_tasks::summarize(rows, nowSeconds);
+}
+
+void AppController::importRelayBytes(const QByteArray& bytes, const QString& instance, const QString& actor,
+                                     qint64 id, qint64 revision) {
+    runRelayImport([=](issuetrace::IssueStore& store) {
+        const issuetrace::RelayLink expected{instance.toStdString(), id, revision};
+        return local_materials::importRelayBytes(store, bytes, &expected, actor);
+    });
+}
+
+void AppController::importRelayArchive(const QUrl& archive) {
+    if (!archive.isLocalFile()) return setStatus(QStringLiteral("请选择本地 Relay ZIP"));
+    runRelayImport([path = archive.toLocalFile()](issuetrace::IssueStore& store) {
+        return local_materials::importRelayArchive(store, path);
+    });
+}
+
+void AppController::runRelayImport(std::function<issuetrace::RelayImportResult(issuetrace::IssueStore&)> operation) {
+    try {
+        if (!store_) throw std::runtime_error("请先打开工作区");
+        auto issueId = std::make_shared<QString>();
+        startMaterialJob(true, [issueId, operation](issuetrace::IssueStore& store) {
+            const auto result = operation(store);
+            *issueId = QString::fromStdString(result.issueId);
+            if (result.created) return QStringLiteral("已创建本地事件并导入 Relay 材料");
+            if (result.appended) return QStringLiteral("已追加 Relay 材料，保留个人记录");
+            return QStringLiteral("当前已导入 r%1，已跳过相同或更早版本").arg(result.revision);
+        }, issueId);
+        setStatus(QStringLiteral("正在导入 Relay 材料…"));
+    } catch (const std::exception& error) {
+        emit relayImportFailed(QString::fromUtf8(error.what()));
+        setStatus(QString::fromUtf8(error.what()));
+    }
 }
 
 QString AppController::importMaterials(const QString& issueId, const QString& type,
@@ -616,6 +692,29 @@ QString AppController::importMaterials(const QString& issueId, const QString& ty
             static_cast<void>(local_materials::importRecord(store, issueId, type, content,
                                                             paths, screenshot));
             return QStringLiteral("材料已导入时间线");
+        });
+        return {};
+    } catch (const std::exception& error) {
+        return QString::fromUtf8(error.what());
+    }
+}
+
+QString AppController::prepareRelayReturn(const QString& id, const QUrl& destination, const QString& progress,
+        const QString& minutes, const QStringList& ids, qint64 revision) {
+    try {
+        if (!store_ || (!destination.isEmpty() && !destination.isLocalFile()) || id != selectedIssue_.value("id").toString())
+            throw std::runtime_error("请选择当前事件和本地文件");
+        if (destination.isEmpty()) {
+            auto payload = std::make_shared<QByteArray>();
+            startMaterialJob(false, [=](issuetrace::IssueStore& store) {
+                *payload = local_materials::returnPayload(store, id, progress, minutes, ids, revision);
+                return QStringLiteral("已准备回传预览，尚未提交");
+            }, {}, payload);
+            return {};
+        }
+        startMaterialJob(false, [=](issuetrace::IssueStore& store) {
+            local_materials::prepareReturn(store, id, destination.toLocalFile(), progress, minutes, ids, revision);
+            return QStringLiteral("回传文件已生成，请到 Relay 事件详情预览并确认提交");
         });
         return {};
     } catch (const std::exception& error) {
@@ -658,7 +757,7 @@ void AppController::refreshExternalChanges() {
 
 bool AppController::saveTimelineEntry(const QString& id, const QString& type,
                                       const QString& content,
-                                      const QString& occurredAt) {
+                                      const QString& occurredAt, qint64 expectedUpdatedAt) {
     try {
         if (!store_) throw std::runtime_error("工作区尚未打开");
         const auto timeText = occurredAt.trimmed();
@@ -671,7 +770,7 @@ bool AppController::saveTimelineEntry(const QString& id, const QString& type,
             throw std::runtime_error("记录时间不能晚于当前时间");
         }
         auto occurredAtMs = occurred.toMSecsSinceEpoch();
-        for (const auto& value : timeline_) {
+        for (const auto& value : timelineView_.loaded()) {
             const auto entry = value.toMap();
             if (entry.value(QStringLiteral("id")).toString() == id &&
                 entry.value(QStringLiteral("occurredAt")).toString() == timeText) {
@@ -682,10 +781,9 @@ bool AppController::saveTimelineEntry(const QString& id, const QString& type,
         store_->updateTimelineEntry(id.toUtf8().toStdString(),
                                     type.toUtf8().toStdString(),
                                     content.trimmed().toUtf8().toStdString(),
-                                    occurredAtMs);
-        refreshTimeline();
-        refreshIssues();
-        refreshSelectedIssue();
+                                    occurredAtMs, expectedUpdatedAt);
+        drafts_.forget("entry_edit." + id);
+        refreshAfterTimelineChange();
         setStatus(QStringLiteral("跟踪记录已更新"));
         return true;
     } catch (const std::exception& error) {
@@ -698,9 +796,7 @@ void AppController::deleteTimelineEntry(const QString& id) {
     try {
         if (!store_) throw std::runtime_error("工作区尚未打开");
         store_->softDeleteTimelineEntry(id.toUtf8().toStdString());
-        refreshTimeline();
-        refreshIssues();
-        refreshSelectedIssue();
+        refreshAfterTimelineChange();
         refreshTrash();
         setStatus(QStringLiteral("跟踪记录已删除"));
     } catch (const std::exception& error) {
@@ -731,12 +827,14 @@ bool AppController::permanentlyDeleteTimelineEntry(const QString& id) {
         if (!store_ || id.trimmed().isEmpty()) {
             throw std::runtime_error("请选择要永久删除的记录");
         }
-        store_->permanentlyDeleteTimelineEntry(id.toUtf8().toStdString());
+        if (!flushDrafts()) return false;
+        const bool clean = store_->permanentlyDeleteTimelineEntry(id.toUtf8().toStdString());
         refreshIssues();
         refreshTrash();
         refreshTimeline();
         refreshSelectedIssue();
-        setStatus(QStringLiteral("事件记录及其附件已永久删除"));
+        setStatus(clean ? QStringLiteral("事件记录及其附件已永久删除") :
+                  QStringLiteral("已删除，仍有附件待清理，下次打开工作区将重试"));
         return true;
     } catch (const std::exception& error) {
         refreshTrash();
@@ -765,9 +863,7 @@ void AppController::pasteScreenshot(const QString& timelineEntryId) {
             "image/png", hash,
             {reinterpret_cast<const unsigned char*>(bytes.constData()),
              static_cast<std::size_t>(bytes.size())}));
-        refreshTimeline();
-        refreshIssues();
-        refreshSelectedIssue();
+        refreshAfterTimelineChange();
         setStatus(QStringLiteral("截图已保存到工作区"));
     } catch (const std::exception& error) {
         setStatus(QStringLiteral("粘贴失败：") + QString::fromUtf8(error.what()));
@@ -794,9 +890,7 @@ void AppController::attachFile(const QString& timelineEntryId,
             info.fileName().toUtf8().toStdString(), mime.toUtf8().toStdString(), hash,
             {reinterpret_cast<const unsigned char*>(bytes.constData()),
              static_cast<std::size_t>(bytes.size())}));
-        refreshTimeline();
-        refreshIssues();
-        refreshSelectedIssue();
+        refreshAfterTimelineChange();
         setStatus(QStringLiteral("附件已复制到工作区"));
     } catch (const std::exception& error) {
         setStatus(QStringLiteral("添加附件失败：") + QString::fromUtf8(error.what()));
@@ -827,9 +921,7 @@ bool AppController::attachText(const QString& timelineEntryId,
             "text/plain; charset=utf-8", hash,
             {reinterpret_cast<const unsigned char*>(bytes.constData()),
              static_cast<std::size_t>(bytes.size())}));
-        refreshTimeline();
-        refreshIssues();
-        refreshSelectedIssue();
+        refreshAfterTimelineChange();
         setStatus(QStringLiteral("文本已保存为附件：") + name);
         return true;
     } catch (const std::exception& error) {
@@ -847,10 +939,7 @@ bool AppController::renameAttachment(const QString& id,
         if (name.isEmpty()) throw std::runtime_error("附件显示名称不能为空");
         store_->renameAttachment(id.toUtf8().toStdString(),
                                  name.toUtf8().toStdString());
-        refreshTimeline();
-        refreshDescriptionAttachments();
-        refreshIssues();
-        refreshSelectedIssue();
+        refreshAfterTimelineChange();
         setStatus(QStringLiteral("附件显示名称已更新"));
         return true;
     } catch (const std::exception& error) {
@@ -870,7 +959,7 @@ bool AppController::copyAttachmentAbsolutePath(const QString& id) {
         }
         return QUrl{};
     };
-    for (const auto& value : timeline_) {
+    for (const auto& value : timelineView_.loaded()) {
         file = findUrl(value.toMap().value(QStringLiteral("attachments")).toList());
         if (!file.isEmpty()) break;
     }
@@ -911,9 +1000,7 @@ void AppController::deleteAttachment(const QString& id) {
     try {
         if (!store_) throw std::runtime_error("工作区尚未打开");
         store_->softDeleteAttachment(id.toUtf8().toStdString());
-        refreshTimeline();
-        refreshDescriptionAttachments();
-        refreshIssues();
+        refreshAfterTimelineChange();
         setStatus(QStringLiteral("附件已从事件中隐藏，原文件仍保留"));
     } catch (const std::exception& error) {
         setStatus(QStringLiteral("删除附件失败：") + QString::fromUtf8(error.what()));
@@ -921,7 +1008,6 @@ void AppController::deleteAttachment(const QString& id) {
 }
 
 bool AppController::addDescriptionClipboardImage() {
-    std::string entryId;
     try {
         if (!store_ || selectedIssue_.isEmpty()) throw std::runtime_error("请先选择一个事件");
         const auto image = QGuiApplication::clipboard()->image();
@@ -930,30 +1016,21 @@ bool AppController::addDescriptionClipboardImage() {
         QBuffer buffer(&bytes);
         if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer, "PNG"))
             throw std::runtime_error("无法编码剪贴板图片");
-        const auto entry = store_->createTimelineEntry(toUtf8(selectedIssue_, "id"),
-            "_description_attachment", "事件描述图片");
-        entryId = entry.id;
         const auto name = QStringLiteral("事件描述-%1.png").arg(
             QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss")));
-        const auto hash = QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex();
-        static_cast<void>(store_->addAttachment(entry.id, name.toUtf8().toStdString(),
-            "image/png", hash.toStdString(),
-            {reinterpret_cast<const unsigned char*>(bytes.constData()), static_cast<std::size_t>(bytes.size())}));
+        event_service::addDescriptionImage(*store_, toUtf8(selectedIssue_, "id"),
+                                           {name, QStringLiteral("image/png"), bytes});
         refreshDescriptionAttachments();
         refreshIssues();
         setStatus(QStringLiteral("图片已加入事件描述"));
         return true;
     } catch (const std::exception& error) {
-        if (store_ && !entryId.empty()) {
-            try { store_->softDeleteTimelineEntry(entryId); } catch (...) {}
-        }
         setStatus(QStringLiteral("添加描述图片失败：") + QString::fromUtf8(error.what()));
         return false;
     }
 }
 
 bool AppController::addDescriptionImage(const QUrl& sourceFile) {
-    std::string entryId;
     try {
         if (!store_ || selectedIssue_.isEmpty() || !sourceFile.isLocalFile())
             throw std::runtime_error("请选择本地图片");
@@ -961,24 +1038,72 @@ bool AppController::addDescriptionImage(const QUrl& sourceFile) {
         if (!file.open(QIODevice::ReadOnly) || file.size() > 100LL * 1024 * 1024)
             throw std::runtime_error("无法读取图片或图片超过 100 MB");
         const auto mime = QMimeDatabase{}.mimeTypeForFile(file.fileName()).name();
-        if (!mime.startsWith(QStringLiteral("image/"))) throw std::runtime_error("文件不是图片");
-        const auto bytes = file.readAll();
-        const auto entry = store_->createTimelineEntry(toUtf8(selectedIssue_, "id"),
-            "_description_attachment", "事件描述图片");
-        entryId = entry.id;
-        const auto hash = QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex();
-        static_cast<void>(store_->addAttachment(entry.id, QFileInfo(file).fileName().toUtf8().toStdString(),
-            mime.toUtf8().toStdString(), hash.toStdString(),
-            {reinterpret_cast<const unsigned char*>(bytes.constData()), static_cast<std::size_t>(bytes.size())}));
+        event_service::addDescriptionImage(*store_, toUtf8(selectedIssue_, "id"),
+                                           {QFileInfo(file).fileName(), mime, file.readAll()});
         refreshDescriptionAttachments();
         refreshIssues();
         setStatus(QStringLiteral("图片已加入事件描述"));
         return true;
     } catch (const std::exception& error) {
-        if (store_ && !entryId.empty()) {
-            try { store_->softDeleteTimelineEntry(entryId); } catch (...) {}
-        }
         setStatus(QStringLiteral("添加描述图片失败：") + QString::fromUtf8(error.what()));
+        return false;
+    }
+}
+
+static QVariantMap quickImageRow(QString id, QString name, QString mime, const QByteArray& bytes) {
+    QImage image = QImage::fromData(bytes);
+    QByteArray preview;
+    QBuffer buffer(&preview);
+    QString url;
+    if (!image.isNull() && buffer.open(QIODevice::WriteOnly) &&
+        image.scaled(280, 180, Qt::KeepAspectRatio, Qt::SmoothTransformation).save(&buffer, "PNG"))
+        url = QStringLiteral("data:image/png;base64,") + QString::fromLatin1(preview.toBase64());
+    return {{"id", id}, {"name", name}, {"mime", mime}, {"bytes", bytes}, {"url", url}};
+}
+
+void AppController::stageQuickImage(const QString& name, const QString& mime, const QByteArray& bytes) {
+    if (!store_) throw std::runtime_error("工作区尚未打开");
+    const auto id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const auto row = quickImageRow(id, name, mime, bytes);
+    store_->addQuickImage({id.toStdString(), name.toStdString(), mime.toStdString(), bytes.toStdString()});
+    quickDescriptionImages_.append(row);
+    emit quickDescriptionImagesChanged();
+}
+
+QVariantMap AppController::loadQuickDraft() {
+    if (!store_ || !flushDrafts()) return {};
+    try {
+        const auto json = store_->workspaceValue("quick_form");
+        auto values = json ? QJsonDocument::fromJson(QByteArray::fromStdString(*json)).object().toVariantMap()
+                           : QVariantMap{};
+        if (!values.contains("priority")) values.insert("priority", "normal");
+        QVariantList images;
+        for (const auto& file : store_->quickImages())
+            images.append(quickImageRow(fromUtf8(file.id), fromUtf8(file.name), fromUtf8(file.mime),
+                                        QByteArray::fromStdString(file.bytes)));
+        quickDescriptionImages_ = std::move(images);
+        emit quickDescriptionImagesChanged();
+        return values;
+    } catch (const std::exception& e) {
+        setStatus(QStringLiteral("恢复快速记录失败：") + QString::fromUtf8(e.what()));
+        return {};
+    }
+}
+
+void AppController::queueQuickDraft(const QVariantMap& values) {
+    if (!store_) return;
+    drafts_.queueForm("quick_form", values);
+}
+
+bool AppController::discardQuickDraft() {
+    if (!store_) return false;
+    try {
+        store_->discardQuickDraft();
+        drafts_.forget("quick_form");
+        clearQuickDescriptionImages();
+        return true;
+    } catch (const std::exception& e) {
+        setStatus(QStringLiteral("放弃草稿失败：") + QString::fromUtf8(e.what()));
         return false;
     }
 }
@@ -992,17 +1117,9 @@ bool AppController::addQuickDescriptionClipboardImage() {
         if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer, "PNG")) {
             throw std::runtime_error("无法编码剪贴板图片");
         }
-        const auto id = QUuid::createUuid().toString(QUuid::WithoutBraces);
         const auto name = QStringLiteral("事件描述-%1.png").arg(
             QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss")));
-        quickDescriptionImages_.push_back(QVariantMap{
-            {QStringLiteral("id"), id},
-            {QStringLiteral("name"), name},
-            {QStringLiteral("mime"), QStringLiteral("image/png")},
-            {QStringLiteral("bytes"), bytes},
-            {QStringLiteral("url"), QStringLiteral("data:image/png;base64,") +
-                QString::fromLatin1(bytes.toBase64())}});
-        emit quickDescriptionImagesChanged();
+        stageQuickImage(name, QStringLiteral("image/png"), bytes);
         setStatus(QStringLiteral("图片已加入快速记录草稿"));
         return true;
     } catch (const std::exception& error) {
@@ -1023,13 +1140,7 @@ bool AppController::addQuickDescriptionImage(const QUrl& sourceFile) {
             throw std::runtime_error("文件不是图片");
         }
         const auto bytes = file.readAll();
-        quickDescriptionImages_.push_back(QVariantMap{
-            {QStringLiteral("id"), QUuid::createUuid().toString(QUuid::WithoutBraces)},
-            {QStringLiteral("name"), QFileInfo(file).fileName()},
-            {QStringLiteral("mime"), mime},
-            {QStringLiteral("bytes"), bytes},
-            {QStringLiteral("url"), sourceFile}});
-        emit quickDescriptionImagesChanged();
+        stageQuickImage(QFileInfo(file).fileName(), mime, bytes);
         setStatus(QStringLiteral("图片已加入快速记录草稿"));
         return true;
     } catch (const std::exception& error) {
@@ -1041,6 +1152,13 @@ bool AppController::addQuickDescriptionImage(const QUrl& sourceFile) {
 void AppController::removeQuickDescriptionImage(const QString& id) {
     for (qsizetype index = quickDescriptionImages_.size() - 1; index >= 0; --index) {
         if (quickDescriptionImages_.at(index).toMap().value(QStringLiteral("id")).toString() == id) {
+            try {
+                if (!store_) return;
+                store_->removeQuickImage(id.toStdString());
+            } catch (const std::exception& e) {
+                setStatus(QStringLiteral("移除图片失败：") + QString::fromUtf8(e.what()));
+                return;
+            }
             quickDescriptionImages_.removeAt(index);
             emit quickDescriptionImagesChanged();
             break;
@@ -1058,17 +1176,57 @@ void AppController::chooseWorkspace(const QUrl& folder) {
     if (folder.isLocalFile()) openWorkspace(folder.toLocalFile());
 }
 
+issuetrace::IssueQuery AppController::managementQuery() const {
+    auto query = activeQuery_;
+    if (managementDays_ > 0) {
+        const auto today = QDate::currentDate();
+        query.since = today.addDays(1 - managementDays_).startOfDay().toMSecsSinceEpoch();
+        query.until = today.addDays(1).startOfDay().toMSecsSinceEpoch();
+    }
+    // Ignore UI selections that don't constrain the result set.
+    if (query.service.empty() && query.assignee.empty() && query.version.empty())
+        query.exactFields = false;
+    if (query.terms.empty() && query.text.empty()) query.scope.clear();
+    if (!managementDays_) query.createdRange = false;
+    return query;
+}
+
+QVariantList AppController::issueRows(const std::vector<issuetrace::StoredIssue>& issues) const {
+    QVariantList rows;
+    rows.reserve(issues.size());
+    for (const auto& issue : issues) rows.push_back(toVariantMap(issue));
+    return rows;
+}
+
+void AppController::refreshManagementList() {
+    publishManagement(issueRows(store_->searchIssues(managementQuery())));
+}
+
+void AppController::publishManagement(QVariantList rows) {
+    if (managementModel_.rows() == rows) return;
+    emit issuesAboutToChange();
+    managementModel_.replace(std::move(rows));
+    emit issuesChanged();
+}
+
 void AppController::refreshIssues() {
     if (!store_) return;
+    ++searchGeneration_;
+    searchPending_ = false;
     try {
-        QVariantList refreshed;
-        for (const auto& issue : store_->searchIssues(activeQuery_)) {
-            refreshed.push_back(toVariantMap(issue));
-        }
-        issues_ = std::move(refreshed);
-        emit issuesChanged();
+        listProgress_ = store_->currentProgressByIssue();
+        const auto query = managementQuery();
+        const issuetrace::IssueQuery unfiltered;
+        const auto all = store_->searchIssues(unfiltered);
+        auto management = query == unfiltered ? issueRows(all) : issueRows(store_->searchIssues(query));
+        // QVariantList shares storage until modified. The two views keep independent filters.
+        if (query == editorQuery_) publishEditor(management);
+        else if (editorQuery_ == unfiltered) publishEditor(issueRows(all));
+        else refreshEditorIssues();
+        publishManagement(std::move(management));
         QVariantList calendar;
-        for (const auto& issue : store_->listIssues()) {
+        calendar.reserve(all.size());
+        for (const auto& issue : all) {
             calendar.push_back(QVariantMap{
                 {QStringLiteral("id"), fromUtf8(issue.id)},
                 {QStringLiteral("title"), fromUtf8(issue.title)},
@@ -1088,11 +1246,11 @@ void AppController::refreshIssues() {
                      ? QVariant::fromValue(static_cast<qlonglong>(*issue.resolvedAt))
                      : QVariant{}}});
         }
-        calendarIssues_ = std::move(calendar);
-        emit calendarIssuesChanged();
-        refreshEditorIssues();
-        refreshIssueGroups();
-        refreshAttention();
+        if (calendarIssues_ != calendar) {
+            calendarIssues_ = std::move(calendar);
+            emit calendarIssuesChanged();
+        }
+        refreshIssueGroups(all);
     } catch (const std::exception& error) {
         setStatus(QStringLiteral("读取失败：") + QString::fromUtf8(error.what()));
     }
@@ -1137,115 +1295,29 @@ void AppController::refreshTrash() {
 }
 
 void AppController::refreshEditorIssues() {
-    if (!store_) return;
-    QVariantList refreshed;
-    for (const auto& issue : store_->searchIssues(editorQuery_)) {
-        refreshed.push_back(toVariantMap(issue));
-    }
-    editorIssues_ = std::move(refreshed);
-    emit editorIssuesChanged();
+    if (store_) publishEditor(issueRows(store_->searchIssues(editorQuery_)));
 }
 
-void AppController::refreshIssueGroups() {
-    if (!store_) return;
-    const auto all = store_->listIssues();
-    QSet<QString> paths;
-    int defaultCount = 0;
-    for (const auto& issue : all) {
-        const auto fullPath = fromUtf8(issue.groupName);
-        if (fullPath.isEmpty()) {
-            ++defaultCount;
-            continue;
-        }
-        QString current;
-        for (const auto& level : fullPath.split('/', Qt::SkipEmptyParts)) {
-            current = current.isEmpty() ? level : current + QStringLiteral("/") + level;
-            paths.insert(current);
-        }
+void AppController::publishEditor(QVariantList rows) {
+    if (editorIssues_ != rows) {
+        editorIssues_ = std::move(rows);
+        emit editorIssuesChanged();
     }
-    QStringList savedOrder;
-    if (const auto saved = store_->workspaceValue("group_order.v1")) {
-        const auto document = QJsonDocument::fromJson(QByteArray::fromStdString(*saved));
-        if (document.isArray()) {
-            for (const auto& value : document.array()) savedOrder.push_back(value.toString());
-        }
-    }
-    auto rank = [&savedOrder](const QString& path) {
-        const auto index = savedOrder.indexOf(path);
-        return index < 0 ? std::numeric_limits<int>::max() : index;
-    };
-    QStringList ordered;
-    std::function<void(const QString&)> appendChildren = [&](const QString& parent) {
-        QStringList children;
-        for (const auto& candidate : paths) {
-            const auto separator = candidate.lastIndexOf('/');
-            const auto candidateParent = separator < 0 ? QString{} : candidate.left(separator);
-            if (candidateParent == parent) children.push_back(candidate);
-        }
-        std::sort(children.begin(), children.end(), [&](const QString& left,
-                                                        const QString& right) {
-            const auto leftRank = rank(left);
-            const auto rightRank = rank(right);
-            if (leftRank != rightRank) return leftRank < rightRank;
-            return QString::localeAwareCompare(left, right) < 0;
-        });
-        for (const auto& child : children) {
-            ordered.push_back(child);
-            appendChildren(child);
-        }
-    };
-    appendChildren({});
-    QVariantList groups;
-    groups.push_back(QVariantMap{{QStringLiteral("path"), QString{}},
-        {QStringLiteral("label"), QStringLiteral("全部事件")},
-        {QStringLiteral("depth"), 0},
-        {QStringLiteral("count"), static_cast<qlonglong>(all.size())},
-        {QStringLiteral("hasChildren"), false},
-        {QStringLiteral("draggable"), false}});
-    groups.push_back(QVariantMap{{QStringLiteral("path"), QStringLiteral("__default__")},
-        {QStringLiteral("label"), QStringLiteral("默认分组")},
-        {QStringLiteral("depth"), 0}, {QStringLiteral("count"), defaultCount},
-        {QStringLiteral("hasChildren"), false},
-        {QStringLiteral("draggable"), false}});
-    for (const auto& path : ordered) {
-        const auto prefix = path + QStringLiteral("/");
-        int count = 0;
-        bool hasChildren = false;
-        for (const auto& issue : all) {
-            const auto issuePath = fromUtf8(issue.groupName);
-            if (issuePath == path || issuePath.startsWith(prefix)) ++count;
-        }
-        for (const auto& candidate : ordered) {
-            if (candidate.startsWith(prefix)) {
-                hasChildren = true;
-                break;
-            }
-        }
-        groups.push_back(QVariantMap{{QStringLiteral("path"), path},
-            {QStringLiteral("label"), path.section('/', -1)},
-            {QStringLiteral("depth"), path.count('/')},
-            {QStringLiteral("count"), count},
-            {QStringLiteral("hasChildren"), hasChildren},
-            {QStringLiteral("draggable"), true}});
-    }
+    refreshWorklists();
+}
+
+void AppController::refreshIssueGroups(const std::vector<issuetrace::StoredIssue>& all) {
+    auto groups = buildIssueGroups(all, store_->workspaceValue("group_order.v1"));
+    if (issueGroups_ == groups) return;
     issueGroups_ = std::move(groups);
     emit issueGroupsChanged();
 }
 
-void AppController::refreshAttention() {
-    if (!store_) return;
-    QVariantList attention;
-    const auto now = QDateTime::currentMSecsSinceEpoch();
-    const auto all = store_->listIssues();
-    for (const auto& issue : all) {
-        const auto needsAttention = issue.status != "completed" &&
-            ((issue.remindAt && *issue.remindAt <= now) ||
-             (issue.status == "pending" && now - issue.createdAt >= 30LL * 60000) ||
-             (issue.status == "investigating" && now - issue.updatedAt >= 60LL * 60000));
-        if (needsAttention) attention.push_back(toVariantMap(issue));
-    }
-    attentionIssues_ = std::move(attention);
-    emit attentionChanged();
+void AppController::refreshWorklists() {
+    auto next = buildWorklists(editorIssues_, QDateTime::currentDateTime());
+    if (worklists_ == next) return;
+    worklists_ = std::move(next);
+    emit worklistsChanged();
 }
 
 bool AppController::setSelectedIssueStatus(const QString& status) {
@@ -1265,25 +1337,17 @@ bool AppController::setSelectedIssueStatus(const QString& status) {
         if (!issue) throw std::runtime_error("事件不存在或已删除");
         const auto nextStatus = status.toUtf8().toStdString();
         if (issue->status != nextStatus) {
+            const auto expected = *issue;
             const auto transitionAt = QDateTime::currentMSecsSinceEpoch();
             issue->status = nextStatus;
             issue->statusChangedAt = transitionAt;
             if (issue->status == "completed") {
                 issue->resolvedAt = transitionAt;
                 issue->remindAt.reset();
-                if (issue->timerStartedAt) {
-                    store_->pauseIssueTimer(id);
-                    issue = store_->findIssue(id);
-                    if (!issue) throw std::runtime_error("事件不存在");
-                    issue->status = nextStatus;
-                    issue->statusChangedAt = transitionAt;
-                    issue->resolvedAt = transitionAt;
-                    issue->remindAt.reset();
-                }
             } else {
                 issue->resolvedAt.reset();
             }
-            store_->updateIssue(*issue);
+            store_->updateIssue(*issue, &expected);
         }
 
         const auto saved = store_->findIssue(id);
@@ -1313,7 +1377,7 @@ bool AppController::remindSelectedIssueIn(const int minutes) {
         const auto remindAt = QDateTime::currentMSecsSinceEpoch() +
                               static_cast<qint64>(minutes) * 60000;
         store_->setIssueReminder(id, remindAt);
-        notifiedReminders_.clear();
+        notifiedReminders_.remove(fromUtf8(id));
         const auto saved = store_->findIssue(id);
         if (!saved) throw std::runtime_error("提醒保存后无法重新读取事件");
         setSelected(*saved);
@@ -1350,7 +1414,7 @@ bool AppController::remindSelectedIssueAt(const QString& localDateTime) {
         const auto id = toUtf8(selectedIssue_, "id");
         if (!store_->findIssue(id)) throw std::runtime_error("事件不存在");
         store_->setIssueReminder(id, remindAt);
-        notifiedReminders_.clear();
+        notifiedReminders_.remove(fromUtf8(id));
         const auto saved = store_->findIssue(id);
         if (!saved) throw std::runtime_error("提醒保存后无法重新读取事件");
         setSelected(*saved);
@@ -1370,7 +1434,7 @@ bool AppController::clearSelectedIssueReminder() {
         auto issue = store_->findIssue(id);
         if (!issue) throw std::runtime_error("事件不存在");
         store_->setIssueReminder(id, std::nullopt);
-        notifiedReminders_.clear();
+        notifiedReminders_.remove(fromUtf8(id));
         const auto saved = store_->findIssue(id);
         if (!saved) throw std::runtime_error("提醒取消后无法重新读取事件");
         setSelected(*saved);
@@ -1383,11 +1447,26 @@ bool AppController::clearSelectedIssueReminder() {
     }
 }
 
-bool AppController::startSelectedIssueTimer() {
+QStringList AppController::otherRunningTimers() {
+    QStringList titles;
+    if (!store_) return titles;
+    try {
+        issuetrace::IssueQuery query;
+        query.quickView = "running";
+        for (const auto& issue : store_->searchIssues(query))
+            if (issue.id != toUtf8(selectedIssue_, "id")) titles.append(fromUtf8(issue.title));
+    } catch (const std::exception& e) {
+        setStatus(QStringLiteral("读取计时失败：") + QString::fromUtf8(e.what()));
+        return {QStringLiteral("无法确认其他事件的计时状态")};
+    }
+    return titles;
+}
+
+bool AppController::startSelectedIssueTimer(bool pauseOthers) {
     try {
         if (!store_ || selectedIssue_.isEmpty()) throw std::runtime_error("请先选择一个事件");
         const auto id = toUtf8(selectedIssue_, "id");
-        store_->startIssueTimer(id);
+        store_->startIssueTimer(id, pauseOthers);
         if (const auto issue = store_->findIssue(id)) setSelected(*issue);
         refreshIssues();
         setStatus(QStringLiteral("事件计时已开始"));
@@ -1509,96 +1588,8 @@ QVariantMap AppController::timeDistribution(const QString& startDate,
                                             const QString& dimension) const {
     try {
         if (!store_) throw std::runtime_error("工作区尚未打开");
-        const auto start = QDate::fromString(startDate.trimmed(), Qt::ISODate);
-        const auto end = QDate::fromString(endDate.trimmed(), Qt::ISODate);
-        if (!start.isValid() || !end.isValid() || end < start) {
-            throw std::runtime_error("请选择有效的开始和结束日期");
-        }
-        static const QSet<QString> dimensions{
-            QStringLiteral("issue"), QStringLiteral("group"), QStringLiteral("tag")};
-        if (!dimensions.contains(dimension)) {
-            throw std::runtime_error("统计维度无效");
-        }
-        const QDateTime rangeStart(start, QTime(0, 0), QTimeZone::systemTimeZone());
-        const QDateTime rangeEnd(end.addDays(1), QTime(0, 0), QTimeZone::systemTimeZone());
-        if (!rangeStart.isValid() || !rangeEnd.isValid()) {
-            throw std::runtime_error("统计日期在本机时区中无效");
-        }
-
-        QHash<QString, issuetrace::StoredIssue> issues;
-        for (const auto& issue : store_->listIssues()) {
-            issues.insert(fromUtf8(issue.id), issue);
-        }
-        QHash<QString, qint64> totals;
-        QHash<QString, QString> labels;
-        int sessionCount = 0;
-        const auto now = QDateTime::currentMSecsSinceEpoch();
-        for (const auto& session : store_->listTimeSessions(
-                 rangeStart.toMSecsSinceEpoch(), rangeEnd.toMSecsSinceEpoch())) {
-            const auto issueId = fromUtf8(session.issueId);
-            const auto issueIt = issues.constFind(issueId);
-            if (issueIt == issues.cend()) continue;
-            const auto clippedStart = std::max<qint64>(
-                session.startedAt, rangeStart.toMSecsSinceEpoch());
-            const auto clippedEnd = std::min<qint64>(
-                session.endedAt.value_or(now), rangeEnd.toMSecsSinceEpoch());
-            const auto duration = std::max<qint64>(0, clippedEnd - clippedStart);
-            if (duration == 0) continue;
-            ++sessionCount;
-
-            if (dimension == QStringLiteral("issue")) {
-                const auto key = QStringLiteral("issue:") + issueId;
-                totals[key] += duration;
-                labels[key] = fromUtf8(issueIt->title);
-            } else if (dimension == QStringLiteral("group")) {
-                const auto label = issueIt->groupName.empty()
-                    ? QStringLiteral("默认分组") : fromUtf8(issueIt->groupName);
-                const auto key = QStringLiteral("group:") + label;
-                totals[key] += duration;
-                labels[key] = label;
-            } else {
-                auto tags = fromUtf8(issueIt->tags).split(',', Qt::SkipEmptyParts);
-                for (auto& tag : tags) tag = tag.trimmed();
-                tags.removeAll(QString{});
-                if (tags.isEmpty()) tags.push_back(QStringLiteral("未设置标签"));
-                const auto share = duration / tags.size();
-                auto remainder = duration % tags.size();
-                for (const auto& tag : tags) {
-                    const auto key = QStringLiteral("tag:") + tag;
-                    totals[key] += share + (remainder-- > 0 ? 1 : 0);
-                    labels[key] = tag;
-                }
-            }
-        }
-
-        QVariantList items;
-        qint64 total = 0;
-        for (auto it = totals.cbegin(); it != totals.cend(); ++it) total += it.value();
-        QStringList keys = totals.keys();
-        std::sort(keys.begin(), keys.end(), [&totals](const QString& left,
-                                                      const QString& right) {
-            if (totals.value(left) != totals.value(right)) {
-                return totals.value(left) > totals.value(right);
-            }
-            return left < right;
-        });
-        for (const auto& key : keys) {
-            const auto milliseconds = totals.value(key);
-            items.push_back(QVariantMap{
-                {QStringLiteral("key"), key},
-                {QStringLiteral("label"), labels.value(key)},
-                {QStringLiteral("milliseconds"), milliseconds},
-                {QStringLiteral("ratio"), total > 0
-                    ? static_cast<double>(milliseconds) / static_cast<double>(total) : 0.0}});
-        }
-        return QVariantMap{
-            {QStringLiteral("ok"), true},
-            {QStringLiteral("startDate"), start.toString(Qt::ISODate)},
-            {QStringLiteral("endDate"), end.toString(Qt::ISODate)},
-            {QStringLiteral("dimension"), dimension},
-            {QStringLiteral("totalMilliseconds"), total},
-            {QStringLiteral("sessionCount"), sessionCount},
-            {QStringLiteral("items"), items}};
+        return buildTimeDashboard(*store_, startDate, endDate, dimension,
+                                  QDateTime::currentMSecsSinceEpoch());
     } catch (const std::exception& error) {
         return QVariantMap{
             {QStringLiteral("ok"), false},
@@ -1610,17 +1601,17 @@ QVariantMap AppController::timeDistribution(const QString& startDate,
 void AppController::checkReminders() {
     if (!store_) return;
     const auto now = QDateTime::currentMSecsSinceEpoch();
-    for (const auto& issue : store_->listIssues()) {
+    const auto all = store_->listIssues();
+    for (const auto& issue : all) {
         if (!issue.remindAt || *issue.remindAt > now || issue.status == "completed") continue;
-        const auto key = fromUtf8(issue.id) + QStringLiteral(":") +
-                         QString::number(*issue.remindAt);
-        if (notifiedReminders_.contains(key)) continue;
-        notifiedReminders_.insert(key);
+        const auto key = fromUtf8(issue.id);
+        if (notifiedReminders_.value(key, -1) == *issue.remindAt) continue;
+        notifiedReminders_.insert(key, *issue.remindAt);
         emit reminderDue(fromUtf8(issue.id), fromUtf8(issue.title),
                          QStringLiteral("已到提醒时间，最近一次活动在 %1前")
                              .arg(elapsedText(issue.updatedAt, now)));
     }
-    refreshAttention();
+    refreshWorklists();
 }
 
 bool AppController::clipboardHasImage() const {
@@ -1631,68 +1622,171 @@ QString AppController::clipboardText() const {
     return QGuiApplication::clipboard()->text();
 }
 
-QString AppController::loadTimelineDraft(const QString& issueId) const {
-    if (!store_ || issueId.isEmpty()) return {};
-    const auto value = store_->workspaceValue(
-        "timeline_draft." + issueId.toUtf8().toStdString());
-    if (!value) return {};
-    const auto document = QJsonDocument::fromJson(QByteArray::fromStdString(*value));
-    return document.isObject()
-        ? document.object().value(QStringLiteral("content")).toString() : QString{};
+QVariantMap AppController::loadEntryDrafts() {
+    if (!store_) return {};
+    try {
+        return drafts_.entries(*store_);
+    } catch (const std::exception& e) {
+        setStatus(QStringLiteral("读取编辑草稿失败：") + QString::fromUtf8(e.what()));
+        return {};
+    }
 }
 
-QString AppController::loadTimelineDraftType(const QString& issueId) const {
-    if (!store_ || issueId.isEmpty()) return QStringLiteral("note");
-    const auto value = store_->workspaceValue(
-        "timeline_draft." + issueId.toUtf8().toStdString());
-    if (!value) return QStringLiteral("note");
-    const auto document = QJsonDocument::fromJson(QByteArray::fromStdString(*value));
-    const auto type = document.isObject()
-        ? document.object().value(QStringLiteral("type")).toString() : QString{};
-    return type.isEmpty() ? QStringLiteral("note") : type;
+void AppController::queueEntryDraft(const QString& id, const QVariantMap& draft) {
+    if (!store_ || id.isEmpty()) return;
+    const auto key = "entry_edit." + id;
+    if (draft.isEmpty()) {
+        drafts_.queue(key, {});
+        flushDrafts();
+    } else drafts_.queueForm(key, draft);
+}
+
+QString AppController::returnDraft(const QString& id, const QString& operation) {
+    const auto key = DraftBuffer::returnKey(id, operation);
+    if (!store_ || key.isEmpty()) return {};
+    try {
+        return drafts_.read(*store_, key);
+    } catch (const std::exception& e) {
+        setStatus(QStringLiteral("读取回传草稿失败：") + QString::fromUtf8(e.what()));
+        return {};
+    }
+}
+
+void AppController::queueReturnDraft(const QString& id, const QString& operation, const QString& text) {
+    const auto key = DraftBuffer::returnKey(id, operation);
+    if (!store_ || key.isEmpty()) return;
+    drafts_.queue(key, text);
+}
+
+bool AppController::flushDrafts() {
+    try {
+        drafts_.flush(store_.get());
+        return true;
+    } catch (const std::exception& e) {
+        setStatus(QStringLiteral("编辑草稿未保存，请检查工作区：") + QString::fromUtf8(e.what()));
+        return false;
+    }
+}
+
+QVariantMap AppController::loadTimelineDraft(const QString& issueId) {
+    if (!store_ || issueId.isEmpty()) return {};
+    try {
+        const auto value = drafts_.read(*store_, "timeline_draft." + issueId);
+        return QJsonDocument::fromJson(value.toUtf8()).object().toVariantMap();
+    } catch (const std::exception& error) {
+        setStatus(QStringLiteral("读取时间线草稿失败：") + QString::fromUtf8(error.what()));
+        return {};
+    }
 }
 
 void AppController::saveTimelineDraft(const QString& issueId,
                                       const QString& type,
                                       const QString& content) {
     if (!store_ || issueId.isEmpty()) return;
-    QJsonObject object{{QStringLiteral("type"), type},
-                       {QStringLiteral("content"), content},
-                       {QStringLiteral("updatedAt"),
-                        QDateTime::currentMSecsSinceEpoch()}};
-    store_->setWorkspaceValue(
-        "timeline_draft." + issueId.toUtf8().toStdString(),
-        QJsonDocument(object).toJson(QJsonDocument::Compact).toStdString());
+    drafts_.queueForm("timeline_draft." + issueId,
+        {{"type", type}, {"content", content}, {"updatedAt", QDateTime::currentMSecsSinceEpoch()}});
+    flushDrafts();
 }
 
-void AppController::filterIssues(const QString& text, const QString& status,
-                                 const QString& service,
-                                 const QString& assignee,
-                                 const QString& sort,
-                                 int staleDays, const QString& priority,
-                                 const QString& tag, const QString& progress,
-                                 int minimumTrackedMinutes,
-                                 int maximumTrackedMinutes,
-                                 const QString& groupPath,
-                                 const QString& version,
-                                 const QString& ticket) {
-    activeQuery_.text = text.trimmed().toUtf8().toStdString();
-    activeQuery_.titleText.clear();
-    activeQuery_.status = status.toUtf8().toStdString();
-    activeQuery_.service = service.trimmed().toUtf8().toStdString();
-    activeQuery_.assignee = assignee.trimmed().toUtf8().toStdString();
-    activeQuery_.sort = sort.isEmpty() ? "updated_desc" : sort.toUtf8().toStdString();
-    activeQuery_.staleDays = staleDays;
-    activeQuery_.priority = priority.toUtf8().toStdString();
-    activeQuery_.tag = tag.trimmed().toUtf8().toStdString();
-    activeQuery_.progress = progress.trimmed().toUtf8().toStdString();
-    activeQuery_.minimumTrackedMinutes = std::max(0, minimumTrackedMinutes);
-    activeQuery_.maximumTrackedMinutes = std::max(0, maximumTrackedMinutes);
-    activeQuery_.groupPath = groupPath.toUtf8().toStdString();
-    activeQuery_.version = version.trimmed().toUtf8().toStdString();
-    activeQuery_.ticket = ticket.trimmed().toUtf8().toStdString();
-    refreshIssues();
-    setStatus(QStringLiteral("已找到 %1 个事件").arg(issues_.size()));
+QVariantList AppController::previewTimeline(const QString& issueId, bool progressOnly) {
+    QVariantList result;
+    if (!store_) return result;
+    try {
+        for (const auto& row : store_->previewTimeline(issueId.toStdString(), progressOnly)) {
+            result.append(QVariantMap{{"type", fromUtf8(row.type)}, {"content", fromUtf8(row.contentMarkdown)},
+                {"time", QDateTime::fromMSecsSinceEpoch(row.occurredAt).toString("yyyy-MM-dd HH:mm")}});
+        }
+    } catch (const std::exception& error) {
+        setStatus(QStringLiteral("读取事件预览失败：") + QString::fromUtf8(error.what()));
+    }
+    return result;
+}
+
+void AppController::filterIssues(const QVariantMap& filters) {
+    if (!store_) return;
+    issuetrace::IssueQuery query;
+    auto field = [&](const char* name) { return filters.value(name).toString().trimmed().toStdString(); };
+    query.status = field("status");
+    query.service = field("service");
+    query.version = field("version");
+    query.ticket = field("ticket");
+    query.priority = field("priority");
+    query.assignee = field("assignee");
+    query.reporter = field("reporter");
+    query.groupPath = field("group");
+    query.tag = field("tags");
+    query.scope = field("scope");
+    query.sort = field("sort");
+    query.quickView = field("view");
+    query.staleDays = query.quickView == "stale" ? 7 : 0;
+    query.exactFields = filters.value("exactFields").toBool();
+    query.minimumTrackedMinutes = std::max(0, filters.value("minimum").toInt());
+    query.maximumTrackedMinutes = std::max(0, filters.value("maximum").toInt());
+    query.createdRange = filters.value("dateField").toString() == "created";
+    managementDays_ = filters.value("days").toInt();
+    const auto text = filters.value("text").toString().trimmed();
+    static const QRegularExpression pattern(R"rx("([^"]+)"|(\S+))rx");
+    auto matches = pattern.globalMatch(text);
+    while (matches.hasNext()) {
+        const auto match = matches.next();
+        if (query.terms.size() == 15) {
+            query.terms.push_back(text.mid(match.capturedStart()).toStdString());
+            break;
+        }
+        query.terms.push_back(match.captured(match.capturedLength(1) > 0 ? 1 : 2).toStdString());
+    }
+    try {
+        activeQuery_ = std::move(query);
+        ++searchGeneration_;
+        searchPending_ = false;
+        if (calendarIssues_.size() >= 250) {
+            if (searchJob_) searchPending_ = true;
+            else startSearch();
+            return;
+        }
+        refreshManagementList();
+        setStatus(QStringLiteral("已找到 %1 个事件").arg(managementModel_.rowCount()));
+    } catch (const std::exception& error) {
+        setStatus(QStringLiteral("检索失败：") + QString::fromUtf8(error.what()));
+    }
+}
+
+void AppController::startSearch() {
+    struct Result {
+        std::vector<issuetrace::StoredIssue> rows;
+        QString error;
+    };
+    const auto result = std::make_shared<Result>();
+    const auto generation = searchGeneration_;
+    auto* thread = QThread::create([result, path = store_->workspaceRoot(), query = managementQuery()] {
+        try {
+            result->rows = issuetrace::IssueStore::searchReadOnly(path, query);
+        } catch (const std::exception& e) {
+            result->error = QString::fromUtf8(e.what());
+        }
+    });
+    thread->setParent(this);
+    searchJob_ = thread;
+    connect(thread, &QThread::finished, this, [this, thread, generation, result] {
+        thread->wait();
+        thread->deleteLater();
+        searchJob_ = nullptr;
+        // Only one reader at a time. Skip obsolete intermediate keystrokes.
+        if (searchPending_ && store_) {
+            searchPending_ = false;
+            startSearch();
+            return;
+        }
+        if (generation == searchGeneration_ && store_) {
+            if (result->error.isEmpty()) {
+                publishManagement(issueRows(result->rows));
+                setStatus(QStringLiteral("已找到 %1 个事件").arg(managementModel_.rowCount()));
+            } else setStatus(QStringLiteral("检索失败：") + result->error);
+        }
+        emit searchingChanged();
+    });
+    thread->start();
+    emit searchingChanged();
 }
 
 void AppController::filterEditorIssues(const QString& priority,
@@ -1779,7 +1873,7 @@ void AppController::exportXlsx(const QUrl& destination) {
             throw std::runtime_error("请选择 XLSX 保存位置");
         }
         const auto result = IssueExportService::exportXlsx(
-            *store_, activeQuery_, activeTemplate_, nativePath(destination.toLocalFile()));
+            *store_, managementQuery(), activeTemplate_, nativePath(destination.toLocalFile()));
 #ifdef _WIN32
         const auto display = QString::fromStdWString(result.path.wstring());
 #else
@@ -1815,6 +1909,7 @@ void AppController::backupWorkspace(const QUrl& destination) {
         if (!store_ || !destination.isLocalFile()) {
             throw std::runtime_error("请选择备份保存位置");
         }
+        if (!flushDrafts()) return;
         const auto path = store_->createBackup(nativePath(destination.toLocalFile()));
 #ifdef _WIN32
         const auto display = QString::fromStdWString(path.wstring());
@@ -1835,9 +1930,11 @@ void AppController::restoreWorkspace(const QUrl& backupFolder) {
         if (!store_ || !backupFolder.isLocalFile()) {
             throw std::runtime_error("请选择 IssueTrace 备份目录");
         }
+        if (!flushDrafts()) return;
         const auto backup = nativePath(backupFolder.toLocalFile());
         const auto workspace = nativePath(workspacePath_);
         store_.reset();
+        if (searchJob_) searchJob_->wait();
         const auto safetyBackup = issuetrace::IssueStore::restoreBackup(backup, workspace, true);
         openWorkspace(originalPath);
         if (!safetyBackup) {
@@ -1906,6 +2003,7 @@ void AppController::applyUpdate(const QUrl& archiveFile) {
             QFileDevice::WriteOwner | QFileDevice::ExeOwner |
             QFileDevice::ReadGroup | QFileDevice::ExeGroup |
             QFileDevice::ReadOther | QFileDevice::ExeOther);
+        if (!flushDrafts()) return;
         const auto safetyBackup = store_->createBackup(
             nativePath(workspacePath_) / "backups");
         store_.reset();
@@ -1944,22 +2042,29 @@ void AppController::openWorkspace(const QString& path) {
         if (!packageRoot.isEmpty() && localPathIsWithin(path, packageRoot)) {
             throw std::runtime_error("工作区不能位于 IssueTrace 便携程序目录中");
         }
+        if (!flushDrafts()) return;
         auto replacement = std::make_unique<issuetrace::IssueStore>(nativePath(path));
         workspaceDataVersion_ = replacement->dataVersion();
         store_ = std::move(replacement);
+        clearQuickDescriptionImages();
+        listProgress_.clear();
         activateFormTemplate(defaultTemplate_);
         workspacePath_ = QDir::toNativeSeparators(path);
         if (!qEnvironmentVariableIsSet("ISSUETRACE_WORKSPACE")) {
             QSettings{}.setValue(QStringLiteral("workspace/path"), workspacePath_);
         }
         selectedIssue_.clear();
-        timeline_.clear();
+        timelineView_ = {};
+        selectedTimeSessions_.clear();
         descriptionAttachments_.clear();
         editorIssues_.clear();
+        editorQuery_ = {};
+        notifiedReminders_.clear();
         issueGroups_.clear();
         trashIssues_.clear();
         trashTimelineEntries_.clear();
         emit workspacePathChanged();
+        emit selectedTimeSessionsChanged();
         emit selectedIssueChanged();
         emit timelineChanged();
         emit descriptionAttachmentsChanged();
@@ -1983,9 +2088,24 @@ void AppController::setStatus(QString value) {
 
 void AppController::setSelected(const issuetrace::StoredIssue& issue) {
     selectedIssue_ = toVariantMap(issue);
+    if (const auto link = store_->relayLink(issue.id)) {
+        selectedIssue_.insert("relayInstance", fromUtf8(link->instanceId));
+        selectedIssue_.insert("relayEventId", QString::number(link->eventId));
+        selectedIssue_.insert("relayRevision", qint64(link->revision));
+        selectedIssue_.insert(QStringLiteral("relaySource"),
+            QStringLiteral("Relay #%1 · r%2").arg(link->eventId).arg(link->revision));
+    }
+    selectedIssue_.insert(QStringLiteral("progress"), fromUtf8(store_->currentProgress(issue.id)));
+    selectedIssue_.insert(QStringLiteral("formToken"), formToken(issue));
     emit selectedIssueChanged();
     refreshDescriptionAttachments();
     refreshSelectedTimeSessions();
+}
+
+void AppController::refreshAfterTimelineChange() {
+    refreshTimeline();
+    refreshIssues();
+    refreshSelectedIssue();
 }
 
 void AppController::refreshSelectedIssue() {
@@ -2006,9 +2126,11 @@ void AppController::refreshDescriptionAttachments() {
 #endif
             values.push_back(QVariantMap{{QStringLiteral("id"), fromUtf8(attachment.id)},
                 {QStringLiteral("name"), fromUtf8(attachment.originalName)},
+                {QStringLiteral("size"), qint64(attachment.byteSize)},
                 {QStringLiteral("url"), QUrl::fromLocalFile(localPath)}});
         }
     }
+    if (descriptionAttachments_ == values) return;
     descriptionAttachments_ = std::move(values);
     emit descriptionAttachmentsChanged();
 }
@@ -2039,55 +2161,53 @@ void AppController::refreshSelectedTimeSessions() {
                 {QStringLiteral("running"), !session.endedAt.has_value()}});
         }
     }
+    if (selectedTimeSessions_ == sessions) return;
     selectedTimeSessions_ = std::move(sessions);
     emit selectedTimeSessionsChanged();
 }
 
-void AppController::refreshTimeline() {
-    QVariantList refreshed;
-    if (store_ && !selectedIssue_.isEmpty()) {
-        for (const auto& entry :
-             store_->listTimelineEntries(toUtf8(selectedIssue_, "id"))) {
-            QVariantMap value;
-            value.insert(QStringLiteral("id"), fromUtf8(entry.id));
-            value.insert(QStringLiteral("type"), fromUtf8(entry.type));
-            value.insert(QStringLiteral("content"), fromUtf8(entry.contentMarkdown));
-            value.insert(QStringLiteral("occurredAt"),
-                         QDateTime::fromMSecsSinceEpoch(entry.occurredAt).toString(
-                             QStringLiteral("yyyy-MM-dd HH:mm:ss")));
-            value.insert(QStringLiteral("occurredAtMs"),
-                         static_cast<qlonglong>(entry.occurredAt));
-            QVariantList attachments;
-            for (const auto& attachment : store_->listAttachments(entry.id)) {
-                QVariantMap item;
-                item.insert(QStringLiteral("id"), fromUtf8(attachment.id));
-                item.insert(QStringLiteral("name"), fromUtf8(attachment.originalName));
-                item.insert(QStringLiteral("mimeType"), fromUtf8(attachment.mimeType));
-                item.insert(QStringLiteral("size"),
-                            static_cast<qlonglong>(attachment.byteSize));
-                item.insert(QStringLiteral("sha256"), fromUtf8(attachment.sha256));
-                const auto absolute = nativePath(workspacePath_) /
-                                      std::filesystem::path(attachment.relativePath);
-#ifdef _WIN32
-                const auto localPath = QString::fromStdWString(absolute.wstring());
-#else
-                const auto localPath = QString::fromUtf8(absolute.string());
-#endif
-                item.insert(QStringLiteral("url"), QUrl::fromLocalFile(localPath));
-                attachments.push_back(std::move(item));
-            }
-            value.insert(QStringLiteral("attachments"), attachments);
-            refreshed.push_back(std::move(value));
-        }
+QVariantList AppController::timeline() {
+    if (!store_ || timelineView_.issueId() != selectedIssue_.value("id").toString()) return {};
+    try {
+        return timelineView_.complete(*store_);
+    } catch (const std::exception& error) {
+        setStatus(QStringLiteral("读取完整时间线失败：") + QString::fromUtf8(error.what()));
+        return {};
     }
-    if (timeline_ == refreshed) return;
-    timeline_ = std::move(refreshed);
+}
+
+void AppController::filterTimeline(const QString& term, const QString& type) {
+    if (!store_ || timelineView_.issueId() != selectedIssue_.value("id").toString()) return;
+    try {
+        if (timelineView_.filter(*store_, term, type)) emit timelineChanged();
+    } catch (const std::exception& error) {
+        setStatus(QStringLiteral("筛选时间线失败：") + QString::fromUtf8(error.what()));
+    }
+}
+
+bool AppController::loadMoreTimeline() {
+    if (!store_ || timelineView_.page().size() >= timelineView_.matches()) return false;
+    try {
+        refreshTimeline(true);
+        return true;
+    } catch (const std::exception& error) {
+        setStatus(QStringLiteral("加载较早记录失败：") + QString::fromUtf8(error.what()));
+        return false;
+    }
+}
+
+void AppController::refreshTimeline(bool append) {
+    const auto id = selectedIssue_.value("id").toString();
+    if (store_ && !id.isEmpty()) timelineView_.refresh(*store_, id, append);
+    else timelineView_ = {};
     emit timelineChanged();
 }
 
 QVariantMap AppController::toVariantMap(const issuetrace::StoredIssue& issue) const {
     QVariantMap result;
     result.insert(QStringLiteral("id"), fromUtf8(issue.id));
+    if (!issue.searchExcerpt.empty()) result.insert("searchExcerpt", fromUtf8(issue.searchExcerpt));
+    if (issue.relayEventId) result.insert("relayEventId", QString::number(*issue.relayEventId));
     result.insert(QStringLiteral("title"), fromUtf8(issue.title));
     result.insert(QStringLiteral("originalProblem"), fromUtf8(issue.originalProblem));
     result.insert(QStringLiteral("original_problem"), fromUtf8(issue.originalProblem));
@@ -2103,8 +2223,9 @@ QVariantMap AppController::toVariantMap(const issuetrace::StoredIssue& issue) co
         ? QStringLiteral("默认分组") : fromUtf8(issue.groupName));
     result.insert(QStringLiteral("tags"), fromUtf8(issue.tags));
     result.insert(QStringLiteral("conclusion"), fromUtf8(issue.conclusion));
+    const auto progress = listProgress_.find(issue.id);
     result.insert(QStringLiteral("progress"),
-                  store_ ? fromUtf8(store_->currentProgress(issue.id)) : QString{});
+                  progress == listProgress_.end() ? QString{} : fromUtf8(progress->second));
     result.insert(QStringLiteral("resolved_at"),
                   issue.resolvedAt
                       ? QDateTime::fromMSecsSinceEpoch(*issue.resolvedAt).toString(
@@ -2133,6 +2254,7 @@ QVariantMap AppController::toVariantMap(const issuetrace::StoredIssue& issue) co
     result.insert(QStringLiteral("remindAt"), issue.remindAt
         ? QDateTime::fromMSecsSinceEpoch(*issue.remindAt).toString(
               QStringLiteral("yyyy-MM-dd HH:mm")) : QString{});
+    if (issue.remindAt) result.insert(QStringLiteral("remindAtMs"), qlonglong(*issue.remindAt));
     result.insert(QStringLiteral("reminderDue"), issue.remindAt && *issue.remindAt <= now);
     result.insert(QStringLiteral("trackedMilliseconds"),
                   static_cast<qlonglong>(issue.trackedMilliseconds));
@@ -2140,9 +2262,7 @@ QVariantMap AppController::toVariantMap(const issuetrace::StoredIssue& issue) co
     result.insert(QStringLiteral("timerStartedAtMs"),
                   static_cast<qlonglong>(issue.timerStartedAt.value_or(0)));
     result.insert(QStringLiteral("trackedTotalMilliseconds"),
-        static_cast<qlonglong>(issue.trackedMilliseconds +
-            (issue.timerStartedAt
-                ? std::max<std::int64_t>(0, now - *issue.timerStartedAt) : 0)));
+        static_cast<qlonglong>(issue.trackedAt(now)));
     result.insert(QStringLiteral("deletedAt"), issue.deletedAt
         ? QDateTime::fromMSecsSinceEpoch(*issue.deletedAt).toString(
               QStringLiteral("yyyy-MM-dd HH:mm:ss")) : QString{});

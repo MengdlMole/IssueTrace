@@ -2,8 +2,12 @@
 
 #include "issuetrace/issue_store.hpp"
 #include "form_template.hpp"
+#include "draft_buffer.hpp"
+#include "issue_list_model.hpp"
+#include "timeline_view.hpp"
 
 #include <QObject>
+#include <QTimer>
 #include <QString>
 #include <QUrl>
 #include <QVariantList>
@@ -17,8 +21,10 @@ class QThread;
 
 class AppController final : public QObject {
     Q_OBJECT
+    Q_PROPERTY(QAbstractItemModel* managementModel READ managementModel CONSTANT)
+    Q_PROPERTY(bool searching READ searching NOTIFY searchingChanged)
     Q_PROPERTY(QVariantList issues READ issues NOTIFY issuesChanged)
-    Q_PROPERTY(QVariantList attentionIssues READ attentionIssues NOTIFY attentionChanged)
+    Q_PROPERTY(QVariantMap worklists READ worklists NOTIFY worklistsChanged)
     Q_PROPERTY(QVariantList editorIssues READ editorIssues NOTIFY editorIssuesChanged)
     Q_PROPERTY(QVariantList calendarIssues READ calendarIssues NOTIFY calendarIssuesChanged)
     Q_PROPERTY(QVariantList trashIssues READ trashIssues NOTIFY trashChanged)
@@ -27,6 +33,10 @@ class AppController final : public QObject {
     Q_PROPERTY(QVariantMap selectedIssue READ selectedIssue NOTIFY selectedIssueChanged)
     Q_PROPERTY(QString selectedIssueStatus READ selectedIssueStatus NOTIFY selectedIssueChanged)
     Q_PROPERTY(QVariantList timeline READ timeline NOTIFY timelineChanged)
+    Q_PROPERTY(QVariantList timelinePage READ timelinePage NOTIFY timelineChanged)
+    Q_PROPERTY(int timelineMatches READ timelineMatches NOTIFY timelineChanged)
+    Q_PROPERTY(int timelineTotal READ timelineTotal NOTIFY timelineChanged)
+    Q_PROPERTY(QVariantMap timelineDayCounts READ timelineDayCounts NOTIFY timelineChanged)
     Q_PROPERTY(QVariantList selectedTimeSessions READ selectedTimeSessions NOTIFY selectedTimeSessionsChanged)
     Q_PROPERTY(QVariantList descriptionAttachments READ descriptionAttachments NOTIFY descriptionAttachmentsChanged)
     Q_PROPERTY(QVariantList quickDescriptionImages READ quickDescriptionImages NOTIFY quickDescriptionImagesChanged)
@@ -47,8 +57,10 @@ public:
     ~AppController() override;
     [[nodiscard]] bool materialJobActive() const { return materialJob_ != nullptr; }
 
-    [[nodiscard]] QVariantList issues() const { return issues_; }
-    [[nodiscard]] QVariantList attentionIssues() const { return attentionIssues_; }
+    [[nodiscard]] QVariantList issues() const { return managementModel_.rows(); }
+    QAbstractItemModel* managementModel() { return &managementModel_; }
+    bool searching() const { return searchJob_ != nullptr; }
+    [[nodiscard]] QVariantMap worklists() const { return worklists_; }
     [[nodiscard]] QVariantList editorIssues() const { return editorIssues_; }
     [[nodiscard]] QVariantList calendarIssues() const { return calendarIssues_; }
     [[nodiscard]] QVariantList trashIssues() const { return trashIssues_; }
@@ -58,7 +70,13 @@ public:
     [[nodiscard]] QString selectedIssueStatus() const {
         return selectedIssue_.value(QStringLiteral("status")).toString();
     }
-    [[nodiscard]] QVariantList timeline() const { return timeline_; }
+    [[nodiscard]] QVariantList timeline();
+    [[nodiscard]] QVariantList timelinePage() const { return timelineView_.page(); }
+    [[nodiscard]] int timelineTotal() const { return timelineView_.total(); }
+    [[nodiscard]] int timelineMatches() const { return timelineView_.matches(); }
+    Q_INVOKABLE void filterTimeline(const QString& term, const QString& type);
+    Q_INVOKABLE bool loadMoreTimeline();
+    [[nodiscard]] QVariantMap timelineDayCounts() const { return timelineView_.counts(); }
     [[nodiscard]] QVariantList selectedTimeSessions() const { return selectedTimeSessions_; }
     [[nodiscard]] QVariantList descriptionAttachments() const { return descriptionAttachments_; }
     [[nodiscard]] QVariantList quickDescriptionImages() const { return quickDescriptionImages_; }
@@ -84,6 +102,11 @@ public:
                                       const QString& originalProblem = {},
                                       const QString& ticket = {});
     Q_INVOKABLE void selectIssue(const QString& id);
+    Q_INVOKABLE QVariantMap detailsDraft(const QString& id);
+    Q_INVOKABLE void queueDetailsDraft(const QString& id, const QVariantMap& draft);
+    Q_INVOKABLE bool discardDetailsDraft(const QString& id);
+    Q_INVOKABLE int returnTextBytes(const QString& text) const;
+    Q_INVOKABLE int returnTextLimit() const;
     Q_INVOKABLE bool saveIssue(const QVariantMap& values);
     Q_INVOKABLE bool deleteIssue(const QString& id);
     Q_INVOKABLE bool restoreIssue(const QString& id);
@@ -95,15 +118,22 @@ public:
     Q_INVOKABLE QVariantMap materialFile(const QUrl& url) const;
     Q_INVOKABLE bool captureMaterialScreenshot();
     Q_INVOKABLE void clearMaterialScreenshot();
+    Q_INVOKABLE QVariantList resolveTeamRows(const QString& instance, const QVariantList& items, const QString& view);
+    Q_INVOKABLE QVariantMap teamTasks(const QVariantList& rows, qint64 nowSeconds) const;
+    void importRelayBytes(const QByteArray& bytes, const QString& instance, const QString& actor,
+                          qint64 id, qint64 revision);
+    Q_INVOKABLE void importRelayArchive(const QUrl& archive);
     Q_INVOKABLE QString importMaterials(const QString& issueId, const QString& type,
                                         const QString& content, const QVariantList& files,
                                         bool includeScreenshot);
+    Q_INVOKABLE QString prepareRelayReturn(const QString& id, const QUrl& destination, const QString& progress,
+        const QString& minutes, const QStringList& ids, qint64 revision);
     Q_INVOKABLE QString archiveLocalIssue(const QString& issueId, const QUrl& destination,
                                           const QStringList& entryIds);
     void refreshExternalChanges();
     Q_INVOKABLE bool saveTimelineEntry(const QString& id, const QString& type,
                                        const QString& content,
-                                       const QString& occurredAt);
+                                       const QString& occurredAt, qint64 expectedUpdatedAt);
     Q_INVOKABLE void deleteTimelineEntry(const QString& id);
     Q_INVOKABLE bool restoreTimelineEntry(const QString& id);
     Q_INVOKABLE bool permanentlyDeleteTimelineEntry(const QString& id);
@@ -123,7 +153,11 @@ public:
     Q_INVOKABLE bool addQuickDescriptionClipboardImage();
     Q_INVOKABLE bool addQuickDescriptionImage(const QUrl& sourceFile);
     Q_INVOKABLE void removeQuickDescriptionImage(const QString& id);
-    Q_INVOKABLE void clearQuickDescriptionImages();
+    Q_INVOKABLE QVariantMap loadQuickDraft();
+    Q_INVOKABLE void queueQuickDraft(const QVariantMap& values);
+    Q_INVOKABLE bool discardQuickDraft();
+    Q_INVOKABLE QString returnDraft(const QString& id, const QString& operation);
+    Q_INVOKABLE void queueReturnDraft(const QString& id, const QString& operation, const QString& text);
     Q_INVOKABLE void chooseWorkspace(const QUrl& folder);
     Q_INVOKABLE void refreshIssues();
     Q_INVOKABLE void refreshTrash();
@@ -131,7 +165,8 @@ public:
     Q_INVOKABLE bool remindSelectedIssueIn(int minutes);
     Q_INVOKABLE bool remindSelectedIssueAt(const QString& localDateTime);
     Q_INVOKABLE bool clearSelectedIssueReminder();
-    Q_INVOKABLE bool startSelectedIssueTimer();
+    Q_INVOKABLE bool startSelectedIssueTimer(bool pauseOthers = false);
+    Q_INVOKABLE QStringList otherRunningTimers();
     Q_INVOKABLE bool pauseSelectedIssueTimer();
     Q_INVOKABLE bool setSelectedIssueTrackedDuration(int hours, int minutes);
     Q_INVOKABLE bool addSelectedIssueTimeSession(const QString& startedAt,
@@ -146,24 +181,15 @@ public:
     Q_INVOKABLE void checkReminders();
     Q_INVOKABLE bool clipboardHasImage() const;
     Q_INVOKABLE QString clipboardText() const;
-    Q_INVOKABLE QString loadTimelineDraft(const QString& issueId) const;
-    Q_INVOKABLE QString loadTimelineDraftType(const QString& issueId) const;
+    Q_INVOKABLE QVariantMap loadTimelineDraft(const QString& issueId);
+    Q_INVOKABLE QVariantMap loadEntryDrafts();
+    Q_INVOKABLE void queueEntryDraft(const QString& id, const QVariantMap& draft);
+    Q_INVOKABLE bool flushDrafts();
     Q_INVOKABLE void saveTimelineDraft(const QString& issueId,
                                        const QString& type,
                                        const QString& content);
-    Q_INVOKABLE void filterIssues(const QString& text, const QString& status,
-                                  const QString& service,
-                                  const QString& assignee,
-                                  const QString& sort = QStringLiteral("updated_desc"),
-                                  int staleDays = 0,
-                                  const QString& priority = {},
-                                  const QString& tag = {},
-                                  const QString& progress = {},
-                                  int minimumTrackedMinutes = 0,
-                                  int maximumTrackedMinutes = 0,
-                                  const QString& groupPath = {},
-                                  const QString& version = {},
-                                  const QString& ticket = {});
+    Q_INVOKABLE QVariantList previewTimeline(const QString& issueId, bool progressOnly);
+    Q_INVOKABLE void filterIssues(const QVariantMap& filters);
     Q_INVOKABLE void filterEditorIssues(const QString& priority,
                                         const QString& sort,
                                         const QString& text = {});
@@ -178,8 +204,10 @@ public:
     Q_INVOKABLE void applyUpdate(const QUrl& archiveFile);
 
 signals:
+    void searchingChanged();
+    void issuesAboutToChange();
     void issuesChanged();
-    void attentionChanged();
+    void worklistsChanged();
     void editorIssuesChanged();
     void calendarIssuesChanged();
     void trashChanged();
@@ -197,12 +225,18 @@ signals:
     void statusChanged();
     void materialJobActiveChanged();
     void materialJobFinished(bool importing, const QString& error);
+    void relayReturnReady(const QByteArray& bytes);
+    void relayImportFailed(const QString& message);
+    void relayImportFinished(const QString& issueId);
     void reminderDue(const QString& issueId, const QString& title,
                      const QString& message);
 
 private:
+    void runRelayImport(std::function<issuetrace::RelayImportResult(issuetrace::IssueStore&)> operation);
     void startMaterialJob(bool importing,
-                          std::function<QString(issuetrace::IssueStore&)> operation);
+                          std::function<QString(issuetrace::IssueStore&)> operation,
+                          std::shared_ptr<QString> relayIssue = {},
+                          std::shared_ptr<QByteArray> onlineReturn = {});
     QThread* materialJob_{};
     void openWorkspace(const QString& path);
     void loadDefaultFormTemplate();
@@ -211,27 +245,41 @@ private:
     void setStatus(QString value);
     void setSelected(const issuetrace::StoredIssue& issue);
     void refreshSelectedIssue();
-    void refreshTimeline();
+    void refreshTimeline(bool append = false);
+    void refreshAfterTimelineChange();
     void refreshSelectedTimeSessions();
     void refreshDescriptionAttachments();
-    void refreshAttention();
+    void refreshWorklists();
+    issuetrace::IssueQuery managementQuery() const;
+    QVariantList issueRows(const std::vector<issuetrace::StoredIssue>& issues) const;
+    void refreshManagementList();
+    void publishManagement(QVariantList rows);
+    void publishEditor(QVariantList rows);
     void refreshEditorIssues();
-    void refreshIssueGroups();
+    void refreshIssueGroups(const std::vector<issuetrace::StoredIssue>& all);
     void refreshFieldOptions();
     QVariantMap toVariantMap(const issuetrace::StoredIssue& issue) const;
 
+    void clearQuickDescriptionImages();
+    void stageQuickImage(const QString& name, const QString& mime, const QByteArray& bytes);
+    DraftBuffer drafts_;
     std::unique_ptr<issuetrace::IssueStore> store_;
+    std::unordered_map<std::string, std::string> listProgress_;
     std::int64_t workspaceDataVersion_{};
     QByteArray materialScreenshot_;
-    QVariantList issues_;
-    QVariantList attentionIssues_;
+    IssueListModel managementModel_;
+    QThread* searchJob_{};
+    quint64 searchGeneration_{};
+    bool searchPending_{};
+    void startSearch();
+    QVariantMap worklists_;
     QVariantList editorIssues_;
     QVariantList calendarIssues_;
     QVariantList trashIssues_;
     QVariantList trashTimelineEntries_;
     QVariantList issueGroups_;
     QVariantMap selectedIssue_;
-    QVariantList timeline_;
+    TimelineView timelineView_;
     QVariantList selectedTimeSessions_;
     QVariantList descriptionAttachments_;
     QVariantList quickDescriptionImages_;
@@ -244,9 +292,10 @@ private:
     FormTemplateDefinition defaultTemplate_;
     FormTemplateDefinition activeTemplate_;
     issuetrace::IssueQuery activeQuery_;
+    int managementDays_{};
     issuetrace::IssueQuery editorQuery_;
     QString workspacePath_;
     QString defaultExportPath_;
     QString status_{QStringLiteral("正在打开工作区…")};
-    QSet<QString> notifiedReminders_;
+    QMap<QString, qint64> notifiedReminders_;
 };

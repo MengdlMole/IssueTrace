@@ -15,6 +15,8 @@ issuetrace-relay-cli --url http://192.168.1.50:8400 --allow-http export --group 
 
 ## 查询和跟催
 
+事件摘要和详情中的 `progress` 保留最近一次进展正文。优先读取 `latestProgress` 的 `actor`、`at`、`stage` 和 `text`，阶段编号从 1 开始。处理中的事件用 `stageStartedAt` 表示本次接手时间。若 `currentStageProgress` 为 null，当前阶段尚无进展或已经结束。不要把上一阶段的内容算作当前处理人的进展，即使两次接手者相同。
+
 - 显式填写团队分组 ID。列表通过 `nextCursor` 续页，并保持筛选与排序不变。
 - `dateField` 默认 `created`，也可使用 `updated` 或 `completed`。区间包含起点，排除终点。API 时间使用 Unix 秒，CLI 也接受 UTC 日期。
 - `by` 支持 `group`、`tag`、`status`、`day` 和 `month`。同一事件可计入多个标签桶，`total` 为唯一事件数。

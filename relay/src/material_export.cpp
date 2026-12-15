@@ -221,6 +221,8 @@ std::string materialArchive(EventMaterial material, std::string_view group,
     }
     const Json manifest{
         {"schema", "issuetrace.relay-material"}, {"version", 1},
+        {"instanceId", event.at("instanceId")}, {"description", description}, {"progress", latest},
+        {"conclusion", conclusion}, {"groupLabel", group}, {"handlerLabel", owner}, {"reporterLabel", reporter},
         {"eventId", event.at("id")}, {"revision", event.at("revision")}, {"title", event.at("title")},
         {"group", event.at("group")}, {"status", event.at("status")}, {"tags", event.at("tags")},
         {"handler", handler}, {"reporter", event.at("reporter")},

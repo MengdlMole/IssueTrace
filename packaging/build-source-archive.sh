@@ -28,6 +28,8 @@ cmake -E copy "$repo_dir/skills/issuetrace-desk/SKILL.md" "$stage_dir/skills/iss
 if test -f "$repo_dir/.github/workflows/portable-release.yml"; then
   cmake -E make_directory "$stage_dir/.github/workflows"
   cmake -E copy "$repo_dir/.github/workflows/portable-release.yml" "$stage_dir/.github/workflows/"
+  cmake -E copy "$repo_dir/.github/ensure-release-tag.sh" "$stage_dir/.github/"
+  cmake -E copy "$repo_dir/.github/draft-release.sh" "$stage_dir/.github/"
 fi
 
 # Source packages must not recursively contain previous artifacts or generated

@@ -65,7 +65,7 @@ int main() try {
     const auto earlierTimeline = store.createTimelineEntry(
         issue.id, "progress", "先确认问题复现时间。");
     store.updateTimelineEntry(earlierTimeline.id, earlierTimeline.type,
-        earlierTimeline.contentMarkdown, timeline.occurredAt - 3'600'000);
+        earlierTimeline.contentMarkdown, timeline.occurredAt - 3'600'000, earlierTimeline.updatedAt);
     const std::array<unsigned char, 8> pngHeader{
         0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a};
     const auto attachment = store.addAttachment(
@@ -130,10 +130,24 @@ int main() try {
         outputFile << "该文件不应被重复导出删除";
         std::ofstream imageFile(repeatedImage, std::ios::binary | std::ios::trunc);
         imageFile << "旧图片";
+        std::ofstream(markdownFolder / u8"事件总结.md") << "Obsidian 手写总结";
     }
     const auto repeatedFolder = IssueExportService::exportMarkdown(
         store, *store.findIssue(issue.id), form, summaryTemplate, output);
     assert(repeatedFolder == markdownFolder);
+    assert(readText(markdownFolder / u8"事件总结.md") == "Obsidian 手写总结");
+    auto other = *store.findIssue(issue.id);
+    other.id = "12345678-aaaa-bbbb-cccc-123456789abc";
+    const auto second = IssueExportService::exportMarkdown(store, other, form, summaryTemplate, output);
+    assert(second != markdownFolder);
+    assert(IssueExportService::exportMarkdown(store, other, form, summaryTemplate, output) == second);
+    assert(readText(markdownFolder / u8"事件记录.md") == record);
+    const auto legacy = testRoot / "legacy";
+    std::filesystem::create_directories(legacy / markdownFolder.filename());
+    std::ofstream(legacy / markdownFolder.filename() / u8"事件记录.md") << "旧版记录";
+    assert(IssueExportService::exportMarkdown(store, *store.findIssue(issue.id), form,
+        summaryTemplate, legacy) != legacy / markdownFolder.filename());
+    assert(readText(legacy / markdownFolder.filename() / u8"事件记录.md") == "旧版记录");
     assert(readText(userFile) == "该文件不应被重复导出删除");
     assert(readText(repeatedImage) == originalImage);
     assert(std::filesystem::is_regular_file(markdownFolder / u8"事件记录.md"));

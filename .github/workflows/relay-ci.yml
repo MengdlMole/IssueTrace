@@ -2,12 +2,17 @@ name: Relay packages and release
 
 on:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      create_draft:
+        type: boolean
+        default: false
   push:
     branches: [main]
-    paths: ['relay/**', '.github/workflows/relay-ci.yml', 'packaging/generate-archive-checksum.cmake']
+    paths: ['relay/**', 'docs/user-manual.md', '.github/ensure-release-tag.sh', '.github/draft-release.sh', '.github/workflows/release.yml', '.github/workflows/relay-ci.yml', 'packaging/generate-archive-checksum.cmake', 'packaging/check-product.cmake']
     tags: ['relay-v*']
   pull_request:
-    paths: ['relay/**', '.github/workflows/relay-ci.yml', 'packaging/generate-archive-checksum.cmake']
+    paths: ['relay/**', 'docs/user-manual.md', '.github/ensure-release-tag.sh', '.github/draft-release.sh', '.github/workflows/release.yml', '.github/workflows/relay-ci.yml', 'packaging/generate-archive-checksum.cmake', 'packaging/check-product.cmake']
 
 permissions:
   contents: read
@@ -69,6 +74,14 @@ jobs:
             printf '::error title=Relay Windows CTest failure::%s\n' "$details"
           fi
           exit 1
+      - name: Preserve Relay test diagnostics
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ctest-relay-${{ matrix.platform }}-${{ matrix.architecture }}
+          path: build/relay/Testing/Temporary/Last*.log
+          if-no-files-found: ignore
+          retention-days: 7
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: relay-${{ matrix.platform }}-${{ matrix.architecture }}
@@ -76,12 +89,15 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.create_draft)
     needs: relay
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: relay-*
@@ -93,8 +109,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          version=$(sed -nE 's/^project\(IssueTraceRelay VERSION ([0-9]+\.[0-9]+\.[0-9]+) LANGUAGES .*/\1/p' relay/CMakeLists.txt)
+          test -n "$version"
+          tag="relay-v$version"
           cd release-assets
-          version="${GITHUB_REF_NAME#relay-v}"
           archives=(
             "IssueTrace-Relay-$version-linux-x86_64.tar.gz"
             "IssueTrace-Relay-$version-linux-arm64.tar.gz"
@@ -109,15 +127,17 @@ jobs:
             printf '%s  %s\n' "$digest" "$archive" > "$archive.sha256"
           done
           test "$(find . -mindepth 1 -maxdepth 1 | wc -l)" -eq 10
-          tag_object=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" \
-            --jq '.object | select(.type == "tag").sha')
-          notes=()
-          if [[ -n "$tag_object" ]]; then
-            notes+=(--notes "$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag_object" --jq .message)")
+          create_tag=false
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            test "$GITHUB_REF" = "refs/tags/$tag"
+          elif [[ "${{ inputs.create_draft }}" == true ]]; then
+            create_tag=true
           fi
-          gh release create "$GITHUB_REF_NAME" ./* --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --draft --prerelease --title "IssueTrace Relay $version" "${notes[@]}"
-          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --json isDraft,isPrerelease,assets,url |
-            jq -er 'select(.isDraft and .isPrerelease and (.assets | length == 10)) | "[IssueTrace Relay 草稿](\(.url))"' |
-            tee -a "$GITHUB_STEP_SUMMARY"
+          bash ../.github/ensure-release-tag.sh "$tag" "$GITHUB_SHA" "$create_tag"
+          tag_object=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" \
+            --jq '.object | select(.type == "tag").sha')
+          notes=(--generate-notes)
+          if [[ -n "$tag_object" ]]; then
+            notes=(--notes "$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag_object" --jq .message)")
+          fi
+          bash ../.github/draft-release.sh "$tag" "IssueTrace Relay $version" "${notes[@]}"

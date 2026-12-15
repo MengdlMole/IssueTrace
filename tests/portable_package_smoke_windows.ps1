@@ -19,26 +19,6 @@ function Invoke-Checked {
     }
 }
 
-function Invoke-DeskCheck([string]$Executable, [string]$Check) {
-    $startInfo = [Diagnostics.ProcessStartInfo]::new()
-    $startInfo.FileName = $Executable
-    $startInfo.UseShellExecute = $false
-    $startInfo.ArgumentList.Add($Check)
-    $process = [Diagnostics.Process]::Start($startInfo)
-    try {
-        if (-not $process.WaitForExit(30000)) {
-            $process.Kill($true)
-            $process.WaitForExit()
-            throw "Packaged Desk check timed out: $Check"
-        }
-        if ($process.ExitCode -ne 0) {
-            throw "Packaged Desk check $Check failed with exit code $($process.ExitCode)."
-        }
-    } finally {
-        $process.Dispose()
-    }
-}
-
 function Remove-SmokeDirectory([string]$Path) {
     for ($attempt = 1; $attempt -le 10; $attempt++) {
         if (-not (Test-Path -LiteralPath $Path)) { return }
@@ -80,7 +60,9 @@ try {
     $oldExitAfterHealth = $env:ISSUETRACE_EXIT_AFTER_HEALTH
     $oldWorkspace = $env:ISSUETRACE_WORKSPACE
     $oldQpaPlatform = $env:QT_QPA_PLATFORM
-    $oldTestCli = $env:ISSUETRACE_TEST_CLI
+    $workspaceCheck = Join-Path $PSScriptRoot "portable_workspace.cmake"
+    $cli = Join-Path $installRoot "issuetrace-cli.exe"
+    Invoke-Checked cmake.exe "-DSTEP=seed" "-DTEST_ROOT=$TestRoot" "-DCLI=$cli" -P $workspaceCheck
     try {
         $env:ISSUETRACE_EXIT_AFTER_HEALTH = "1"
         $env:ISSUETRACE_WORKSPACE = Join-Path $TestRoot "workspace"
@@ -91,6 +73,7 @@ try {
             --executable "IssueTrace.exe" --wait-pid "4294967294"
         Remove-Item Env:ISSUETRACE_EXIT_AFTER_HEALTH
 
+        Invoke-Checked cmake.exe "-DROOT=$installRoot" "-DPRODUCT=Desk" -P (Join-Path $PSScriptRoot "..\packaging\check-product.cmake")
         $updatedManifest = [IO.File]::ReadAllText(
             (Join-Path $installRoot "release-manifest.json"))
         $previousManifest = [IO.File]::ReadAllText(
@@ -108,24 +91,12 @@ try {
         }
 
         $desk = Join-Path $installRoot "IssueTrace.exe"
-        $env:ISSUETRACE_WORKSPACE = Join-Path $TestRoot "scroll-workspace"
-        Invoke-DeskCheck $desk '--verify-scroll-layout'
-        $env:ISSUETRACE_WORKSPACE = Join-Path $TestRoot "status-workspace"
-        Invoke-DeskCheck $desk '--verify-status-refresh'
-        $env:ISSUETRACE_WORKSPACE = Join-Path $TestRoot "custom-reminder-workspace"
-        Invoke-DeskCheck $desk '--verify-custom-reminder'
-        $env:ISSUETRACE_WORKSPACE = Join-Path $TestRoot "metadata-save-workspace"
-        Invoke-DeskCheck $desk '--verify-explicit-metadata-save'
-        $env:ISSUETRACE_WORKSPACE = Join-Path $TestRoot "lifecycle-calendar-workspace"
-        Invoke-DeskCheck $desk '--verify-lifecycle-calendar'
-        $env:ISSUETRACE_WORKSPACE = Join-Path $TestRoot "material-import-workspace"
-        $env:ISSUETRACE_TEST_CLI = Join-Path $installRoot "issuetrace-cli.exe"
-        Invoke-DeskCheck $desk '--verify-material-import'
+        Invoke-Checked cmake.exe "-DSTEP=verify" "-DTEST_ROOT=$TestRoot" "-DCLI=$cli" `
+            "-DDESK=$desk" "-DVERSION=$Version" -P $workspaceCheck
     } finally {
         $env:ISSUETRACE_EXIT_AFTER_HEALTH = $oldExitAfterHealth
         $env:ISSUETRACE_WORKSPACE = $oldWorkspace
         $env:QT_QPA_PLATFORM = $oldQpaPlatform
-        $env:ISSUETRACE_TEST_CLI = $oldTestCli
     }
     $verified = $true
 } finally {

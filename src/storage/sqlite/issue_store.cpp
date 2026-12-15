@@ -11,6 +11,7 @@
 #include <random>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -222,6 +223,19 @@ StoredIssue readIssue(sqlite3_stmt* statement) {
     return issue;
 }
 
+Attachment readAttachment(sqlite3_stmt* row, int offset = 0) {
+    Attachment file;
+    file.id = columnText(row, offset);
+    file.timelineEntryId = columnText(row, offset + 1);
+    file.relativePath = columnText(row, offset + 2);
+    file.originalName = columnText(row, offset + 3);
+    file.mimeType = columnText(row, offset + 4);
+    file.byteSize = sqlite3_column_int64(row, offset + 5);
+    file.sha256 = columnText(row, offset + 6);
+    file.createdAt = sqlite3_column_int64(row, offset + 7);
+    return file;
+}
+
 TimelineEntry readTimelineEntry(sqlite3_stmt* statement) {
     TimelineEntry entry;
     entry.id = columnText(statement, 0);
@@ -304,6 +318,36 @@ void refreshTrackedMilliseconds(sqlite3* db, const std::string& issueId) {
     if (sqlite3_step(update.get()) != SQLITE_DONE || sqlite3_changes(db) != 1) {
         throw std::runtime_error("事件不存在或计时仍在运行");
     }
+}
+
+// Caller owns the write transaction so a failed completion also restores the timer.
+void closeTimer(sqlite3* db, const std::string& id, std::int64_t now) {
+    Statement open(db,
+        "SELECT id,started_at FROM issue_time_sessions "
+        "WHERE issue_id=? AND ended_at IS NULL");
+    bindText(open.get(), 1, id);
+    if (sqlite3_step(open.get()) != SQLITE_ROW) {
+        throw std::runtime_error("事件当前没有运行中的计时");
+    }
+    const auto sessionId = columnText(open.get(), 0);
+    const auto startedAt = sqlite3_column_int64(open.get(), 1);
+    Statement close(db,
+        "UPDATE issue_time_sessions SET ended_at=?,updated_at=? WHERE id=?");
+    sqlite3_bind_int64(close.get(), 1, now);
+    sqlite3_bind_int64(close.get(), 2, now);
+    bindText(close.get(), 3, sessionId);
+    if (sqlite3_step(close.get()) != SQLITE_DONE) {
+        throw std::runtime_error(sqlite3_errmsg(db));
+    }
+    Statement update(db,
+        "UPDATE issues SET tracked_milliseconds=tracked_milliseconds+MAX(0,?-timer_started_at),"
+        "timer_started_at=NULL WHERE id=? AND deleted_at IS NULL AND timer_started_at IS NOT NULL");
+    sqlite3_bind_int64(update.get(), 1, now);
+    bindText(update.get(), 2, id);
+    if (sqlite3_step(update.get()) != SQLITE_DONE || sqlite3_changes(db) != 1) {
+        throw std::runtime_error("暂停计时失败");
+    }
+    if (now < startedAt) throw std::runtime_error("计时开始时间无效");
 }
 
 void refreshSearchDocument(sqlite3* db, const std::string& issueId) {
@@ -445,6 +489,74 @@ bool pathIsWithin(const std::filesystem::path& candidate,
     return true;
 }
 
+// File deletion cannot roll back with SQLite. Commit the cleanup intent with
+// the rows, then delete only unreferenced, application-managed files.
+bool managedAttachment(const std::filesystem::path& root, const std::filesystem::path& path) {
+    namespace fs = std::filesystem;
+    return path.parent_path().parent_path() == "attachments" &&
+           safeStorageId(path.parent_path().filename().string()) &&
+           safeStorageId(path.stem().string()) && !fs::is_symlink(root / "attachments") &&
+           !fs::is_symlink(root / path.parent_path()) && !fs::is_symlink(root / path) &&
+           (!fs::exists(root / path) || fs::is_regular_file(root / path));
+}
+
+void queuePurge(sqlite3* db, const std::filesystem::path& root, const char* query,
+                const std::string& id) {
+    Statement paths(db, query);
+    bindText(paths.get(), 1, id);
+    int rc;
+    while ((rc = sqlite3_step(paths.get())) == SQLITE_ROW) {
+        const auto path = columnText(paths.get(), 0);
+        if (!managedAttachment(root, path))
+            throw std::runtime_error("附件路径异常，已停止永久删除");
+        Statement insert(db, "INSERT OR IGNORE INTO pending_attachment_deletes VALUES(?)");
+        bindText(insert.get(), 1, path);
+        if (sqlite3_step(insert.get()) != SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(db));
+    }
+    if (rc != SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(db));
+}
+
+bool finishPurges(sqlite3* db, const std::filesystem::path& root) noexcept try {
+    namespace fs = std::filesystem;
+    std::vector<std::string> pending;
+    {
+        Statement rows(db, "SELECT relative_path FROM pending_attachment_deletes");
+        int rc;
+        while ((rc = sqlite3_step(rows.get())) == SQLITE_ROW) pending.push_back(columnText(rows.get(), 0));
+        if (rc != SQLITE_DONE) return false;
+    }
+    if (pending.empty()) return true;
+    bool clean = true;
+    execute(db, "BEGIN IMMEDIATE");
+    try {
+        for (const auto& name : pending) {
+            Statement check(db, "SELECT 1 FROM pending_attachment_deletes WHERE relative_path=?1 "
+                                "AND NOT EXISTS (SELECT 1 FROM attachments WHERE relative_path=?1)");
+            bindText(check.get(), 1, name);
+            if (sqlite3_step(check.get()) != SQLITE_ROW) { clean = false; continue; }
+            try {
+                if (!managedAttachment(root, name)) { clean = false; continue; }
+                fs::remove(root / name); // Missing is also success after an interrupted cleanup.
+                std::error_code ignored;
+                fs::remove((root / name).parent_path(), ignored);
+            } catch (const fs::filesystem_error&) {
+                clean = false;
+                continue; // e.g. open file on Windows. Retry at next workspace open.
+            }
+            Statement done(db, "DELETE FROM pending_attachment_deletes WHERE relative_path=?");
+            bindText(done.get(), 1, name);
+            if (sqlite3_step(done.get()) != SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(db));
+        }
+        execute(db, "COMMIT");
+    } catch (...) {
+        sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+        throw;
+    }
+    return clean;
+} catch (const std::exception&) {
+    return false;
+}
+
 Attachment insertAttachment(sqlite3* db, const std::filesystem::path& root,
     const std::string& issueId, const std::string& entryId, const AttachmentInput& input,
     const std::int64_t now, std::vector<std::filesystem::path>& written) {
@@ -498,6 +610,20 @@ Attachment insertAttachment(sqlite3* db, const std::filesystem::path& root,
         throw std::runtime_error(sqlite3_errmsg(db));
     }
     return attachment;
+}
+
+void insertTimelineRow(sqlite3* db, const TimelineEntry& entry) {
+    Statement insert(db,
+        "INSERT INTO timeline_entries(id,issue_id,type,content_markdown,"
+        "occurred_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?)");
+    bindText(insert.get(), 1, entry.id);
+    bindText(insert.get(), 2, entry.issueId);
+    bindText(insert.get(), 3, entry.type);
+    bindText(insert.get(), 4, entry.contentMarkdown);
+    sqlite3_bind_int64(insert.get(), 5, entry.occurredAt);
+    sqlite3_bind_int64(insert.get(), 6, entry.createdAt);
+    sqlite3_bind_int64(insert.get(), 7, entry.updatedAt);
+    if (sqlite3_step(insert.get()) != SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(db));
 }
 
 void removeUncommittedFiles(const std::vector<std::filesystem::path>& written) noexcept {
@@ -702,6 +828,9 @@ public:
                     "CREATE TABLE IF NOT EXISTS metadata("
                     "key TEXT PRIMARY KEY,value TEXT NOT NULL);"
                     "INSERT OR IGNORE INTO metadata VALUES('schema_version','1');"
+                    "CREATE TABLE IF NOT EXISTS pending_attachment_deletes(relative_path TEXT PRIMARY KEY);"
+                    "CREATE TABLE IF NOT EXISTS quick_draft_images("
+                    "id TEXT PRIMARY KEY,name TEXT NOT NULL,mime TEXT NOT NULL,data BLOB NOT NULL);"
                     "CREATE TABLE IF NOT EXISTS api_write_receipts("
                     "key TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,event_id TEXT NOT NULL,"
                     "record_id TEXT NOT NULL,response TEXT NOT NULL);"
@@ -719,6 +848,10 @@ public:
                     "deleted_at INTEGER);"
                     "CREATE INDEX IF NOT EXISTS issues_active_updated "
                     "ON issues(deleted_at,updated_at DESC);"
+                    "CREATE TABLE IF NOT EXISTS relay_links("
+                    "instance_id TEXT NOT NULL,event_id INTEGER NOT NULL,revision INTEGER NOT NULL,"
+                    "issue_id TEXT NOT NULL UNIQUE REFERENCES issues(id) ON DELETE CASCADE,"
+                    "PRIMARY KEY(instance_id,event_id));"
                     "CREATE TABLE IF NOT EXISTS timeline_entries("
                     "id TEXT PRIMARY KEY,issue_id TEXT NOT NULL REFERENCES issues(id),"
                     "type TEXT NOT NULL,content_markdown TEXT NOT NULL,"
@@ -726,6 +859,8 @@ public:
                     "updated_at INTEGER NOT NULL,deleted_at INTEGER);"
                     "CREATE INDEX IF NOT EXISTS timeline_issue_occurred "
                     "ON timeline_entries(issue_id,deleted_at,occurred_at DESC);"
+                    "CREATE INDEX IF NOT EXISTS timeline_active_progress "
+                    "ON timeline_entries(issue_id,occurred_at) WHERE type='progress' AND deleted_at IS NULL;"
                     "CREATE TABLE IF NOT EXISTS issue_time_sessions("
                     "id TEXT PRIMARY KEY,issue_id TEXT NOT NULL REFERENCES issues(id),"
                     "started_at INTEGER NOT NULL,ended_at INTEGER,"
@@ -863,6 +998,8 @@ public:
             }
             throw;
         }
+        // Cleanup failures must not trigger migration rollback or prevent opening the workspace.
+        finishPurges(db_, root_);
     }
 
     ~Impl() {
@@ -925,10 +1062,59 @@ std::optional<std::string> IssueStore::replayableWrite(const std::string& key,
 }
 
 StoredIssue IssueStore::createIssue(std::string title, std::string reporter) {
-    return createIssue(IssueDraft{std::move(title), std::move(reporter), {}, {}, {}});
+    IssueDraft draft;
+    draft.title = std::move(title);
+    draft.reporter = std::move(reporter);
+    return createIssue(std::move(draft));
 }
 
-StoredIssue IssueStore::createIssue(IssueDraft draft) {
+void IssueStore::addQuickImage(const QuickDraftImage& image) {
+    if (image.bytes.empty() || image.bytes.size() > 100 * 1024 * 1024)
+        throw std::invalid_argument("图片为空或超过 100 MB");
+    Statement insert(impl_->db_, "INSERT INTO quick_draft_images(id,name,mime,data) VALUES(?,?,?,?)");
+    bindText(insert.get(), 1, image.id);
+    bindText(insert.get(), 2, image.name);
+    bindText(insert.get(), 3, image.mime);
+    if (sqlite3_bind_blob64(insert.get(), 4, image.bytes.data(), image.bytes.size(), SQLITE_STATIC) != SQLITE_OK ||
+        sqlite3_step(insert.get()) != SQLITE_DONE)
+        throw std::runtime_error(sqlite3_errmsg(impl_->db_));
+}
+
+std::vector<QuickDraftImage> IssueStore::quickImages() const {
+    Statement rows(impl_->db_, "SELECT id,name,mime,data FROM quick_draft_images ORDER BY rowid");
+    std::vector<QuickDraftImage> images;
+    int status;
+    while ((status = sqlite3_step(rows.get())) == SQLITE_ROW) {
+        const auto* data = static_cast<const char*>(sqlite3_column_blob(rows.get(), 3));
+        const auto size = sqlite3_column_bytes(rows.get(), 3);
+        if (!data || size <= 0) throw std::runtime_error("无法读取草稿图片");
+        images.push_back({columnText(rows.get(), 0), columnText(rows.get(), 1),
+                          columnText(rows.get(), 2), std::string(data, size)});
+    }
+    if (status != SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(impl_->db_));
+    return images;
+}
+
+void IssueStore::removeQuickImage(const std::string& id) {
+    Statement remove(impl_->db_, "DELETE FROM quick_draft_images WHERE id=?");
+    bindText(remove.get(), 1, id);
+    if (sqlite3_step(remove.get()) != SQLITE_DONE)
+        throw std::runtime_error(sqlite3_errmsg(impl_->db_));
+}
+
+void IssueStore::discardQuickDraft() {
+    execute(impl_->db_, "SAVEPOINT discard_quick");
+    try {
+        execute(impl_->db_, "DELETE FROM quick_draft_images;"
+                            "DELETE FROM metadata WHERE key='quick_form'; RELEASE discard_quick");
+    } catch (...) {
+        execute(impl_->db_, "ROLLBACK TO discard_quick; RELEASE discard_quick");
+        throw;
+    }
+}
+
+StoredIssue IssueStore::createIssue(IssueDraft draft, std::span<const AttachmentInput> descriptionImages,
+                                    bool consumeQuickDraft) {
     if (draft.title.find_first_not_of(" \t\r\n") == std::string::npos) {
         throw std::invalid_argument("事件内容不能为空");
     }
@@ -940,14 +1126,21 @@ StoredIssue IssueStore::createIssue(IssueDraft draft) {
     issue.originalProblem = std::move(draft.description);
     issue.groupName = std::move(draft.group);
     issue.tags = std::move(draft.tags);
+    issue.assignee = std::move(draft.assignee);
+    issue.service = std::move(draft.service);
+    issue.version = std::move(draft.version);
+    issue.ticket = std::move(draft.ticket);
+    issue.priority = std::move(draft.priority);
     issue.createdAt = now;
     issue.updatedAt = now;
     issue.statusChangedAt = now;
+    std::vector<std::filesystem::path> written;
     execute(impl_->db_, "SAVEPOINT create_issue");
     try {
         Statement statement(impl_->db_,
             "INSERT INTO issues(id,title,reporter,status,priority,created_at,"
-            "updated_at,status_changed_at,original_problem,group_name,tags) VALUES(?,?,?,?,?,?,?,?,?,?,?)");
+            "updated_at,status_changed_at,original_problem,group_name,tags,assignee,version,service,ticket) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
         bindText(statement.get(), 1, issue.id);
         bindText(statement.get(), 2, issue.title);
         bindText(statement.get(), 3, issue.reporter);
@@ -959,16 +1152,156 @@ StoredIssue IssueStore::createIssue(IssueDraft draft) {
         bindText(statement.get(), 9, issue.originalProblem);
         bindText(statement.get(), 10, issue.groupName);
         bindText(statement.get(), 11, issue.tags);
+        bindText(statement.get(), 12, issue.assignee);
+        bindText(statement.get(), 13, issue.version);
+        bindText(statement.get(), 14, issue.service);
+        bindText(statement.get(), 15, issue.ticket);
         if (sqlite3_step(statement.get()) != SQLITE_DONE) {
             throw std::runtime_error(sqlite3_errmsg(impl_->db_));
         }
+        for (const auto& image : descriptionImages) {
+            const auto entryId = createUuid();
+            insertTimelineRow(impl_->db_, {entryId, issue.id, "_description_attachment",
+                "事件描述图片", now, now, now, std::nullopt});
+            insertAttachment(impl_->db_, impl_->root_, issue.id, entryId, image, now, written);
+        }
         refreshSearchDocument(impl_->db_, issue.id);
+        if (consumeQuickDraft) discardQuickDraft();
         execute(impl_->db_, "RELEASE create_issue");
     } catch (...) {
+        removeUncommittedFiles(written);
         execute(impl_->db_, "ROLLBACK TO create_issue; RELEASE create_issue");
         throw;
     }
     return issue;
+}
+
+std::optional<LocalRelayIssue> IssueStore::localRelayIssue(
+    const std::string& instance, std::int64_t eventId) const {
+    Statement row(impl_->db_, "SELECT l.issue_id,l.revision,i.deleted_at IS NOT NULL FROM relay_links l JOIN issues i ON i.id=l.issue_id "
+                              "WHERE l.instance_id=? AND l.event_id=?");
+    bindText(row.get(), 1, instance);
+    sqlite3_bind_int64(row.get(), 2, eventId);
+    const auto step = sqlite3_step(row.get());
+    if (step == SQLITE_DONE) return std::nullopt;
+    if (step != SQLITE_ROW) throw std::runtime_error(sqlite3_errmsg(impl_->db_));
+    return LocalRelayIssue{columnText(row.get(), 0), sqlite3_column_int64(row.get(), 1),
+                           sqlite3_column_int(row.get(), 2) != 0};
+}
+
+std::unordered_map<std::int64_t, RelayInboxState> IssueStore::relayInboxStates(
+    const std::string& instance, std::span<const std::int64_t> ids) const {
+    std::unordered_map<std::int64_t, RelayInboxState> result;
+    // A normal Relay page contains 100 events. Bound bind counts for larger refreshes too.
+    while (!ids.empty()) {
+        const auto batch = ids.first(std::min<std::size_t>(ids.size(), 500));
+        ids = ids.subspan(batch.size());
+        std::string sql =
+            "SELECT l.event_id,l.issue_id,l.revision,i.deleted_at IS NOT NULL,"
+            "length(trim(p.value,?1))>0,"
+            "length(trim(h.value,?1))>0,"
+            "length(trim(c.value,?1))>0 "
+            "FROM relay_links l JOIN issues i ON i.id=l.issue_id "
+            "LEFT JOIN metadata p ON p.key='return.progress.'||l.issue_id "
+            "LEFT JOIN metadata h ON h.key='return.propose.'||l.issue_id "
+            "LEFT JOIN metadata c ON c.key='return.complete.'||l.issue_id "
+            "WHERE l.instance_id=? AND l.event_id IN (?";
+        for (std::size_t i = 1; i < batch.size(); ++i) sql += ",?";
+        sql += ")";
+        Statement query(impl_->db_, sql.c_str());
+        auto* row = query.get();
+        // Match QString::trimmed() for persisted drafts, including full-width spaces.
+        bindText(row, 1, "\t\n\v\f\r \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005"
+                         "\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000");
+        bindText(row, 2, instance);
+        int index = 3;
+        for (auto id : batch) sqlite3_bind_int64(row, index++, id);
+        int rc;
+        while ((rc = sqlite3_step(row)) == SQLITE_ROW) {
+            result.emplace(sqlite3_column_int64(row, 0), RelayInboxState{
+                {columnText(row, 1), sqlite3_column_int64(row, 2), sqlite3_column_int(row, 3) != 0},
+                sqlite3_column_int(row, 4) != 0, sqlite3_column_int(row, 5) != 0,
+                sqlite3_column_int(row, 6) != 0});
+        }
+        if (rc != SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(impl_->db_));
+    }
+    return result;
+}
+
+std::optional<RelayLink> IssueStore::relayLink(const std::string& issueId) const {
+    Statement row(impl_->db_, "SELECT instance_id,event_id,revision FROM relay_links WHERE issue_id=?");
+    bindText(row.get(), 1, issueId);
+    const auto step = sqlite3_step(row.get());
+    if (step == SQLITE_DONE) return std::nullopt;
+    if (step != SQLITE_ROW) throw std::runtime_error(sqlite3_errmsg(impl_->db_));
+    return RelayLink{columnText(row.get(), 0), sqlite3_column_int64(row.get(), 1),
+                     sqlite3_column_int64(row.get(), 2)};
+}
+
+RelayImportResult IssueStore::importRelay(const RelayLink& source, IssueDraft draft,
+    std::string note, std::span<const AttachmentInput> files) {
+    auto* db = impl_->db_;
+    std::vector<std::filesystem::path> written;
+    execute(db, "BEGIN IMMEDIATE");
+    try {
+        RelayImportResult result;
+        {
+            Statement lookup(db, "SELECT issue_id,revision FROM relay_links WHERE instance_id=? AND event_id=?");
+            bindText(lookup.get(), 1, source.instanceId);
+            sqlite3_bind_int64(lookup.get(), 2, source.eventId);
+            const auto step = sqlite3_step(lookup.get());
+            if (step == SQLITE_ROW) {
+                result.issueId = columnText(lookup.get(), 0);
+                result.revision = sqlite3_column_int64(lookup.get(), 1);
+                if (!findIssue(result.issueId))
+                    throw std::runtime_error("关联事件已在回收站，请先恢复后再导入");
+            } else if (step != SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(db));
+        }
+        if (result.issueId.empty()) {
+            result.issueId = createIssue(std::move(draft)).id;
+            result.created = true;
+        } else if (source.revision <= result.revision) {
+            execute(db, "COMMIT");
+            return result;
+        }
+        const auto now = nowMilliseconds();
+        const auto entry = createUuid();
+        insertTimelineRow(db, {entry, result.issueId, "note", std::move(note), now, now, now, std::nullopt});
+        for (const auto& file : files) {
+            if (!result.created) {
+                Statement duplicate(db, "SELECT 1 FROM attachments a JOIN timeline_entries t "
+                    "ON a.timeline_entry_id=t.id WHERE t.issue_id=? AND a.original_name=? AND a.sha256=? "
+                    "AND a.deleted_at IS NULL AND t.deleted_at IS NULL LIMIT 1");
+                bindText(duplicate.get(), 1, result.issueId);
+                bindText(duplicate.get(), 2, file.name);
+                bindText(duplicate.get(), 3, file.sha256);
+                const auto step = sqlite3_step(duplicate.get());
+                if (step == SQLITE_ROW) continue;
+                if (step != SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(db));
+            }
+            insertAttachment(db, impl_->root_, result.issueId, entry, file, now, written);
+        }
+        Statement link(db, "INSERT INTO relay_links(instance_id,event_id,revision,issue_id) VALUES(?,?,?,?) "
+                           "ON CONFLICT(instance_id,event_id) DO UPDATE SET revision=excluded.revision");
+        bindText(link.get(), 1, source.instanceId);
+        sqlite3_bind_int64(link.get(), 2, source.eventId);
+        sqlite3_bind_int64(link.get(), 3, source.revision);
+        bindText(link.get(), 4, result.issueId);
+        if (sqlite3_step(link.get()) != SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(db));
+        Statement touch(db, "UPDATE issues SET updated_at=? WHERE id=?");
+        sqlite3_bind_int64(touch.get(), 1, now);
+        bindText(touch.get(), 2, result.issueId);
+        if (sqlite3_step(touch.get()) != SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(db));
+        refreshSearchDocument(db, result.issueId);
+        execute(db, "COMMIT");
+        result.revision = source.revision;
+        result.appended = true;
+        return result;
+    } catch (...) {
+        removeUncommittedFiles(written);
+        execute(db, "ROLLBACK");
+        throw;
+    }
 }
 
 std::vector<StoredIssue> IssueStore::listIssues() const {
@@ -995,9 +1328,10 @@ std::vector<StoredIssue> IssueStore::listDeletedIssues() const {
     return result;
 }
 
-std::vector<StoredIssue> IssueStore::searchIssues(const IssueQuery& query) const {
+static std::vector<StoredIssue> queryIssues(sqlite3* database, const IssueQuery& query) {
     std::string orderBy = "i.updated_at DESC,i.id ASC";
-    if (query.sort == "created_desc") orderBy = "i.created_at DESC,i.id ASC";
+    if (query.sort == "updated_asc") orderBy = "i.updated_at ASC,i.id ASC";
+    else if (query.sort == "created_desc") orderBy = "i.created_at DESC,i.id ASC";
     else if (query.sort == "priority_desc") {
         orderBy = "CASE i.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 "
                   "WHEN 'normal' THEN 2 ELSE 3 END,i.updated_at DESC,i.id ASC";
@@ -1014,43 +1348,91 @@ std::vector<StoredIssue> IssueStore::searchIssues(const IssueQuery& query) const
         orderBy = "CASE WHEN trim(i.group_name)='' THEN 0 ELSE 1 END,"
                   "i.group_name COLLATE NOCASE,i.updated_at DESC,i.id ASC";
     }
-    const std::string sql = std::string("SELECT ") + issueColumns +
-        " FROM issues i WHERE i.deleted_at IS NULL "
-        "AND (?1='' OR (?6=1 AND i.id IN(SELECT issue_id FROM issue_search "
-        "WHERE issue_search MATCH ?2)) OR (?6=0 AND i.id IN(SELECT issue_id "
-        "FROM issue_search WHERE content LIKE '%'||?1||'%'))) "
+    std::string excerpt = "NULL";
+    if ((!query.text.empty() || !query.terms.empty()) &&
+        (query.scope == "timeline" || query.scope == "attachment")) {
+        // ?18 is the first literal term for both scopes. Limit text before it reaches QML.
+        const bool attachment = query.scope == "attachment";
+        const std::string field = attachment ? "a.original_name" : "t.content_markdown";
+        const auto position = "instr(lower(" + field + "),lower(?18))";
+        excerpt = "(SELECT substr(" + field + ",max(1," + position + "-16),116) FROM timeline_entries t ";
+        if (attachment)
+            excerpt += "JOIN attachments a ON a.timeline_entry_id=t.id AND a.deleted_at IS NULL ";
+        excerpt += "WHERE t.issue_id=i.id AND t.deleted_at IS NULL AND " + position +
+                   ">0 ORDER BY t.occurred_at DESC,t.rowid DESC LIMIT 1)";
+    }
+    std::string sql = std::string("SELECT ") + issueColumns + "," + excerpt +
+        ",(SELECT event_id FROM relay_links WHERE issue_id=i.id) FROM issues i WHERE i.deleted_at IS NULL "
         "AND (?3='' OR i.status=?3) "
-        "AND (?4='' OR i.service LIKE '%'||?4||'%') "
-        "AND (?5='' OR i.assignee LIKE '%'||?5||'%') "
+        "AND (?4='' OR CASE WHEN ?9 THEN i.service=?4 ELSE i.service LIKE '%'||?4||'%' END) "
+        "AND (?5='' OR CASE WHEN ?9 THEN i.assignee=?5 ELSE i.assignee LIKE '%'||?5||'%' END) "
+        "AND (?6='' OR i.reporter=?6) "
         "AND (?7=0 OR i.updated_at<=?7) "
         "AND (?8='' OR i.priority=?8) "
-        "AND (?9='' OR 1=1) "
         "AND (?10='' OR COALESCE((SELECT t.content_markdown FROM timeline_entries t "
         "WHERE t.issue_id=i.id AND t.deleted_at IS NULL AND t.type='progress' "
-        "ORDER BY t.occurred_at DESC LIMIT 1),'') LIKE '%'||?10||'%') "
+        "ORDER BY t.occurred_at DESC,t.rowid DESC LIMIT 1),'') LIKE '%'||?10||'%') "
         "AND (?11='' OR i.title LIKE '%'||?11||'%') "
         "AND (?12=0 OR i.tracked_milliseconds+CASE WHEN i.timer_started_at IS NULL "
         "THEN 0 ELSE MAX(0,?14-i.timer_started_at) END>=?12) "
         "AND (?13=0 OR i.tracked_milliseconds+CASE WHEN i.timer_started_at IS NULL "
         "THEN 0 ELSE MAX(0,?14-i.timer_started_at) END<=?13) "
         "AND (?15='' OR (?15='__default__' AND trim(i.group_name)='') OR "
-        "i.group_name=?15 OR i.group_name LIKE ?15||'/%') "
-        "AND (?16='' OR i.version LIKE '%'||?16||'%') "
-        "AND (?17='' OR i.ticket LIKE '%'||?17||'%') ORDER BY " + orderBy;
-    Statement statement(impl_->db_, sql.c_str());
-    bindText(statement.get(), 1, query.text);
-    bindText(statement.get(), 2, quoteFtsQuery(query.text));
+        "i.group_name=?15 OR instr(i.group_name,?15||'/')=1) "
+        "AND (?16='' OR CASE WHEN ?9 THEN i.version=?16 ELSE i.version LIKE '%'||?16||'%' END) "
+        "AND (?17='' OR instr(lower(i.ticket),lower(?17))>0) ";
+    const std::string date = query.createdRange ? "i.created_at" : "i.updated_at";
+    sql += "AND (?1=0 OR " + date + ">=?1) AND (?2=0 OR " + date + "<?2) ";
+    if (query.quickView == "open" || query.quickView == "unassigned" || query.quickView == "stale")
+        sql += "AND i.status<>'completed' ";
+    if (query.quickView == "unassigned") sql += "AND trim(i.assignee)='' ";
+    if (query.quickView == "running") sql += "AND i.timer_started_at IS NOT NULL ";
+    if (query.quickView == "relay") sql += "AND EXISTS(SELECT 1 FROM relay_links WHERE issue_id=i.id) ";
+
+    // Long terms use the trigram index. One- and two-character fragments
+    // need literal matching, including punctuation such as % and _.
+    std::vector<std::string> bindings;
+    auto addTerm = [&](const std::string& term) {
+        if (term.empty()) return;
+        const auto arg = "?" + std::to_string(18 + bindings.size());
+        bindings.push_back(term);
+        const auto contains = [&](const std::string& field) {
+            return "instr(lower(" + field + "),lower(" + arg + "))>0";
+        };
+        if (query.scope == "title") sql += "AND " + contains("i.title") + " ";
+        else if (query.scope == "timeline")
+            sql += "AND EXISTS(SELECT 1 FROM timeline_entries t WHERE t.issue_id=i.id "
+                   "AND t.deleted_at IS NULL AND " + contains("t.content_markdown") + ") ";
+        else if (query.scope == "attachment")
+            sql += "AND EXISTS(SELECT 1 FROM timeline_entries t JOIN attachments a ON a.timeline_entry_id=t.id "
+                   "WHERE t.issue_id=i.id AND t.deleted_at IS NULL AND a.deleted_at IS NULL AND " +
+                   contains("a.original_name") + ") ";
+        else if (query.scope == "id")
+            sql += "AND (" + contains("i.id") + " OR EXISTS(SELECT 1 FROM relay_links WHERE issue_id=i.id "
+                   "AND CAST(event_id AS TEXT)=ltrim(" + arg + ",'#'))) ";
+        else if (utf8CharacterCount(term) >= 3) {
+            bindings.back() = quoteFtsQuery(term);
+            sql += "AND i.id IN(SELECT issue_id FROM issue_search WHERE issue_search MATCH " + arg + ") ";
+        } else sql += "AND i.id IN(SELECT issue_id FROM issue_search WHERE " + contains("content") + ") ";
+    };
+    addTerm(query.text);
+    for (const auto& term : query.terms) addTerm(term);
+    sql += "ORDER BY " + orderBy;
+    Statement statement(database, sql.c_str());
+    for (std::size_t i = 0; i < bindings.size(); ++i)
+        bindText(statement.get(), 18 + static_cast<int>(i), bindings[i]);
+    sqlite3_bind_int64(statement.get(), 1, query.since);
+    sqlite3_bind_int64(statement.get(), 2, query.until);
     bindText(statement.get(), 3, query.status);
     bindText(statement.get(), 4, query.service);
     bindText(statement.get(), 5, query.assignee);
-    sqlite3_bind_int(statement.get(), 6,
-                     utf8CharacterCount(query.text) >= 3 ? 1 : 0);
+    bindText(statement.get(), 6, query.reporter);
     const auto staleBefore = query.staleDays > 0
         ? nowMilliseconds() - static_cast<std::int64_t>(query.staleDays) * 86400000
         : 0;
     sqlite3_bind_int64(statement.get(), 7, staleBefore);
     bindText(statement.get(), 8, query.priority);
-    bindText(statement.get(), 9, query.tag);
+    sqlite3_bind_int(statement.get(), 9, query.exactFields);
     bindText(statement.get(), 10, query.progress);
     bindText(statement.get(), 11, query.titleText);
     sqlite3_bind_int64(statement.get(), 12,
@@ -1061,12 +1443,12 @@ std::vector<StoredIssue> IssueStore::searchIssues(const IssueQuery& query) const
     bindText(statement.get(), 15, query.groupPath);
     bindText(statement.get(), 16, query.version);
     bindText(statement.get(), 17, query.ticket);
-    const auto selectedTags = [&query] {
-        std::vector<std::string> values;
+    const auto splitTags = [](std::string_view input) {
+        std::vector<std::string_view> values;
         std::size_t start = 0;
-        while (start <= query.tag.size()) {
-            const auto end = query.tag.find(',', start);
-            auto value = query.tag.substr(start, end == std::string::npos
+        while (start <= input.size()) {
+            const auto end = input.find(',', start);
+            auto value = input.substr(start, end == std::string::npos
                 ? std::string::npos : end - start);
             const auto first = value.find_first_not_of(" \t\r\n");
             const auto last = value.find_last_not_of(" \t\r\n");
@@ -1075,27 +1457,45 @@ std::vector<StoredIssue> IssueStore::searchIssues(const IssueQuery& query) const
             start = end + 1;
         }
         return values;
-    }();
+    };
+    const auto selectedTags = splitTags(query.tag);
     std::vector<StoredIssue> result;
     int step = SQLITE_ROW;
     while ((step = sqlite3_step(statement.get())) == SQLITE_ROW) {
         auto issue = readIssue(statement.get());
-        bool includesAllTags = true;
-        for (const auto& tag : selectedTags) {
-            const auto haystack = "," + issue.tags + ",";
-            if (haystack.find("," + tag + ",") == std::string::npos) {
-                includesAllTags = false;
-                break;
-            }
+        const int relayColumn = sqlite3_column_count(statement.get()) - 1;
+        issue.searchExcerpt = columnText(statement.get(), relayColumn - 1);
+        if (sqlite3_column_type(statement.get(), relayColumn) != SQLITE_NULL)
+            issue.relayEventId = sqlite3_column_int64(statement.get(), relayColumn);
+        if (!selectedTags.empty()) {
+            const auto tags = splitTags(issue.tags);
+            if (!std::ranges::all_of(selectedTags, [&](auto tag) {
+                return std::ranges::find(tags, tag) != tags.end();
+            })) continue;
         }
-        if (includesAllTags) result.push_back(std::move(issue));
+        result.push_back(std::move(issue));
     }
-    if (step != SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(impl_->db_));
+    if (step != SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(database));
     return result;
 }
 
+std::vector<StoredIssue> IssueStore::searchIssues(const IssueQuery& query) const {
+    return queryIssues(impl_->db_, query);
+}
+
+std::vector<StoredIssue> IssueStore::searchReadOnly(
+    const std::filesystem::path& workspace, const IssueQuery& query) {
+    WorkspaceLease lease(workspace, false);
+    requireNoInterruptedRestore(workspace);
+    std::unique_ptr<sqlite3, decltype(&sqlite3_close)> database(
+        openDatabase(workspace / "issuetrace.db", SQLITE_OPEN_READONLY), sqlite3_close);
+    sqlite3_busy_timeout(database.get(), 2000);
+    return queryIssues(database.get(), query);
+}
+
 void IssueStore::renameIssueGroupPrefix(const std::string& sourcePrefix,
-                                        const std::string& destinationPrefix) {
+                                        const std::string& destinationPrefix,
+                                        const std::optional<std::string>& groupOrder) {
     if (sourcePrefix.empty() || destinationPrefix.empty()) {
         throw std::invalid_argument("分组路径不能为空");
     }
@@ -1107,16 +1507,19 @@ void IssueStore::renameIssueGroupPrefix(const std::string& sourcePrefix,
     try {
         Statement ids(impl_->db_,
             "SELECT id FROM issues WHERE deleted_at IS NULL AND "
-            "(group_name=? OR group_name LIKE ?||'/%')");
+            "(group_name=? OR instr(group_name,?||'/')=1)");
         bindText(ids.get(), 1, sourcePrefix);
         bindText(ids.get(), 2, sourcePrefix);
         std::vector<std::string> affected;
-        while (sqlite3_step(ids.get()) == SQLITE_ROW) {
+        int step;
+        while ((step = sqlite3_step(ids.get())) == SQLITE_ROW) {
             affected.push_back(columnText(ids.get(), 0));
         }
+        if (step != SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(impl_->db_));
+        if (affected.empty()) throw std::runtime_error("待移动分组不存在");
         Statement rename(impl_->db_,
             "UPDATE issues SET group_name=?||substr(group_name,length(?)+1) "
-            "WHERE deleted_at IS NULL AND (group_name=? OR group_name LIKE ?||'/%')");
+            "WHERE deleted_at IS NULL AND (group_name=? OR instr(group_name,?||'/')=1)");
         bindText(rename.get(), 1, destinationPrefix);
         bindText(rename.get(), 2, sourcePrefix);
         bindText(rename.get(), 3, sourcePrefix);
@@ -1125,6 +1528,7 @@ void IssueStore::renameIssueGroupPrefix(const std::string& sourcePrefix,
             throw std::runtime_error(sqlite3_errmsg(impl_->db_));
         }
         for (const auto& id : affected) refreshSearchDocument(impl_->db_, id);
+        if (groupOrder) setWorkspaceValue("group_order.v1", *groupOrder);
         execute(impl_->db_, "COMMIT");
     } catch (...) {
         execute(impl_->db_, "ROLLBACK");
@@ -1143,7 +1547,8 @@ std::optional<StoredIssue> IssueStore::findIssue(const std::string& id) const {
     return std::nullopt;
 }
 
-void IssueStore::updateIssue(const StoredIssue& issue) {
+void IssueStore::updateIssue(const StoredIssue& issue, const StoredIssue* expected,
+                             bool clearDetailsDraft) {
     if (issue.title.find_first_not_of(" \t\r\n") == std::string::npos) {
         throw std::invalid_argument("事件内容不能为空");
     }
@@ -1155,6 +1560,21 @@ void IssueStore::updateIssue(const StoredIssue& issue) {
     }
     execute(impl_->db_, "BEGIN IMMEDIATE");
     try {
+    if (expected || issue.status == "completed") {
+        const auto current = findIssue(issue.id);
+        if (!current) throw std::runtime_error("事件不存在或已删除");
+        // Appending a record or changing the timer does not edit form fields.
+        if (expected) {
+            auto baseline = *expected;
+            baseline.updatedAt = current->updatedAt;
+            baseline.trackedMilliseconds = current->trackedMilliseconds;
+            baseline.timerStartedAt = current->timerStartedAt;
+            if (*current != baseline)
+                throw std::runtime_error("事件信息已在其他窗口修改，请重新打开核对后保存");
+        }
+        if (issue.status == "completed" && current->status != "completed" && current->timerStartedAt)
+            closeTimer(impl_->db_, issue.id, nowMilliseconds());
+    }
     Statement statement(impl_->db_,
         "UPDATE issues SET title=?,original_problem=?,reporter=?,assignee=?,service=?,"
         "version=?,ticket=?,status=?,priority=?,group_name=?,tags=?,conclusion=?,resolved_at=?,"
@@ -1179,6 +1599,11 @@ void IssueStore::updateIssue(const StoredIssue& issue) {
     }
     if (sqlite3_changes(impl_->db_) != 1) {
         throw std::runtime_error("Issue does not exist");
+    }
+    if (clearDetailsDraft) {
+        Statement clear(impl_->db_, "DELETE FROM metadata WHERE key='details.'||?");
+        bindText(clear.get(), 1, issue.id);
+        if (sqlite3_step(clear.get()) != SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(impl_->db_));
     }
     refreshSearchDocument(impl_->db_, issue.id);
     execute(impl_->db_, "COMMIT");
@@ -1327,10 +1752,21 @@ void IssueStore::setIssueTrackedMilliseconds(
     }
 }
 
-void IssueStore::startIssueTimer(const std::string& id) {
-    const auto startedAt = nowMilliseconds();
+void IssueStore::startIssueTimer(const std::string& id, bool pauseOthers) {
     execute(impl_->db_, "BEGIN IMMEDIATE");
     try {
+        const auto startedAt = nowMilliseconds();
+        if (pauseOthers) {
+            Statement running(impl_->db_, "SELECT id FROM issues WHERE deleted_at IS NULL "
+                "AND timer_started_at IS NOT NULL AND id<>?");
+            bindText(running.get(), 1, id);
+            std::vector<std::string> ids;
+            int status;
+            while ((status = sqlite3_step(running.get())) == SQLITE_ROW)
+                ids.push_back(columnText(running.get(), 0));
+            if (status != SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(impl_->db_));
+            for (const auto& other : ids) closeTimer(impl_->db_, other, startedAt);
+        }
         Statement update(impl_->db_,
             "UPDATE issues SET timer_started_at=? WHERE id=? AND deleted_at IS NULL "
             "AND timer_started_at IS NULL");
@@ -1359,35 +1795,9 @@ void IssueStore::startIssueTimer(const std::string& id) {
 }
 
 void IssueStore::pauseIssueTimer(const std::string& id) {
-    const auto now = nowMilliseconds();
     execute(impl_->db_, "BEGIN IMMEDIATE");
     try {
-        Statement open(impl_->db_,
-            "SELECT id,started_at FROM issue_time_sessions "
-            "WHERE issue_id=? AND ended_at IS NULL");
-        bindText(open.get(), 1, id);
-        if (sqlite3_step(open.get()) != SQLITE_ROW) {
-            throw std::runtime_error("事件当前没有运行中的计时");
-        }
-        const auto sessionId = columnText(open.get(), 0);
-        const auto startedAt = sqlite3_column_int64(open.get(), 1);
-        Statement close(impl_->db_,
-            "UPDATE issue_time_sessions SET ended_at=?,updated_at=? WHERE id=?");
-        sqlite3_bind_int64(close.get(), 1, now);
-        sqlite3_bind_int64(close.get(), 2, now);
-        bindText(close.get(), 3, sessionId);
-        if (sqlite3_step(close.get()) != SQLITE_DONE) {
-            throw std::runtime_error(sqlite3_errmsg(impl_->db_));
-        }
-        Statement update(impl_->db_,
-            "UPDATE issues SET tracked_milliseconds=tracked_milliseconds+MAX(0,?-timer_started_at),"
-            "timer_started_at=NULL WHERE id=? AND deleted_at IS NULL AND timer_started_at IS NOT NULL");
-        sqlite3_bind_int64(update.get(), 1, now);
-        bindText(update.get(), 2, id);
-        if (sqlite3_step(update.get()) != SQLITE_DONE || sqlite3_changes(impl_->db_) != 1) {
-            throw std::runtime_error("暂停计时失败");
-        }
-        if (now < startedAt) throw std::runtime_error("计时开始时间无效");
+        closeTimer(impl_->db_, id, nowMilliseconds());
         execute(impl_->db_, "COMMIT");
     } catch (...) {
         execute(impl_->db_, "ROLLBACK");
@@ -1646,57 +2056,17 @@ void IssueStore::restoreIssue(const std::string& id) {
     }
 }
 
-void IssueStore::permanentlyDeleteIssue(const std::string& id) {
-    Statement deleted(impl_->db_,
-        "SELECT 1 FROM issues WHERE id=? AND deleted_at IS NOT NULL");
-    bindText(deleted.get(), 1, id);
-    if (sqlite3_step(deleted.get()) != SQLITE_ROW) {
-        throw std::runtime_error("Deleted issue does not exist");
-    }
-
-    Statement attachmentPaths(impl_->db_,
-        "SELECT a.relative_path FROM attachments a JOIN timeline_entries t "
-        "ON t.id=a.timeline_entry_id WHERE t.issue_id=?");
-    bindText(attachmentPaths.get(), 1, id);
-    std::vector<std::filesystem::path> paths;
-    while (sqlite3_step(attachmentPaths.get()) == SQLITE_ROW) {
-        const std::filesystem::path relative{columnText(attachmentPaths.get(), 0)};
-        if (!safeAttachmentPath(relative)) {
-            throw std::runtime_error("附件路径不安全，已停止永久删除");
-        }
-        paths.push_back(impl_->root_ / relative);
-    }
-
-    const auto staging = impl_->root_ / "attachments" /
-        (".purge-" + createUuid());
-    std::vector<std::pair<std::filesystem::path, std::filesystem::path>> moved;
-    const auto restoreFiles = [&moved, &staging] {
-        std::error_code ignored;
-        for (auto item = moved.rbegin(); item != moved.rend(); ++item) {
-            std::filesystem::create_directories(item->first.parent_path(), ignored);
-            std::filesystem::rename(item->second, item->first, ignored);
-        }
-        std::filesystem::remove_all(staging, ignored);
-    };
-    try {
-        for (const auto& source : paths) {
-            if (!std::filesystem::exists(source)) continue;
-            if (!std::filesystem::is_regular_file(source) ||
-                std::filesystem::is_symlink(source)) {
-                throw std::runtime_error("附件不是安全的普通文件，已停止永久删除");
-            }
-            std::filesystem::create_directories(staging);
-            const auto destination = staging / createUuid();
-            std::filesystem::rename(source, destination);
-            moved.emplace_back(source, destination);
-        }
-    } catch (...) {
-        restoreFiles();
-        throw;
-    }
-
+bool IssueStore::permanentlyDeleteIssue(const std::string& id) {
     execute(impl_->db_, "BEGIN IMMEDIATE");
     try {
+        Statement deleted(impl_->db_,
+            "SELECT 1 FROM issues WHERE id=? AND deleted_at IS NOT NULL");
+        bindText(deleted.get(), 1, id);
+        if (sqlite3_step(deleted.get()) != SQLITE_ROW) {
+            throw std::runtime_error("Deleted issue does not exist");
+        }
+        queuePurge(impl_->db_, impl_->root_, "SELECT a.relative_path FROM attachments a JOIN timeline_entries t "
+            "ON t.id=a.timeline_entry_id WHERE t.issue_id=?", id);
         Statement removeSearch(impl_->db_, "DELETE FROM issue_search WHERE issue_id=?");
         bindText(removeSearch.get(), 1, id);
         if (sqlite3_step(removeSearch.get()) != SQLITE_DONE) {
@@ -1714,6 +2084,13 @@ void IssueStore::permanentlyDeleteIssue(const std::string& id) {
         if (sqlite3_step(removeAttachments.get()) != SQLITE_DONE) {
             throw std::runtime_error(sqlite3_errmsg(impl_->db_));
         }
+        Statement removeDrafts(impl_->db_,
+            "DELETE FROM metadata WHERE key='timeline_draft.'||?1 "
+            "OR key='details.'||?1 OR key IN ('return.progress.'||?1,'return.propose.'||?1,'return.complete.'||?1) OR key IN("
+            "SELECT 'entry_edit.'||id FROM timeline_entries WHERE issue_id=?1)");
+        bindText(removeDrafts.get(), 1, id);
+        if (sqlite3_step(removeDrafts.get()) != SQLITE_DONE)
+            throw std::runtime_error(sqlite3_errmsg(impl_->db_));
         Statement removeTimeline(impl_->db_,
             "DELETE FROM timeline_entries WHERE issue_id=?");
         bindText(removeTimeline.get(), 1, id);
@@ -1740,18 +2117,10 @@ void IssueStore::permanentlyDeleteIssue(const std::string& id) {
             throw std::runtime_error(sqlite3_errmsg(impl_->db_));
         execute(impl_->db_, "COMMIT");
     } catch (...) {
-        execute(impl_->db_, "ROLLBACK");
-        restoreFiles();
+        sqlite3_exec(impl_->db_, "ROLLBACK", nullptr, nullptr, nullptr);
         throw;
     }
-    std::error_code ignored;
-    std::filesystem::remove_all(staging, ignored);
-    for (const auto& path : paths) std::filesystem::remove(path.parent_path(), ignored);
-    const auto issueDirectory = impl_->root_ / "attachments" / id;
-    if (safeStorageId(id) &&
-        pathIsWithin(issueDirectory, impl_->root_ / "attachments")) {
-        std::filesystem::remove_all(issueDirectory, ignored);
-    }
+    return finishPurges(impl_->db_, impl_->root_);
 }
 
 std::int64_t IssueStore::dataVersion() const {
@@ -1776,19 +2145,7 @@ TimelineEntry IssueStore::createTimelineEntry(const std::string& issueId,
     std::vector<std::filesystem::path> written;
     execute(impl_->db_, "SAVEPOINT create_timeline_entry");
     try {
-        Statement insert(impl_->db_,
-            "INSERT INTO timeline_entries(id,issue_id,type,content_markdown,"
-            "occurred_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?)");
-        bindText(insert.get(), 1, entry.id);
-        bindText(insert.get(), 2, entry.issueId);
-        bindText(insert.get(), 3, entry.type);
-        bindText(insert.get(), 4, entry.contentMarkdown);
-        sqlite3_bind_int64(insert.get(), 5, now);
-        sqlite3_bind_int64(insert.get(), 6, now);
-        sqlite3_bind_int64(insert.get(), 7, now);
-        if (sqlite3_step(insert.get()) != SQLITE_DONE) {
-            throw std::runtime_error(sqlite3_errmsg(impl_->db_));
-        }
+        insertTimelineRow(impl_->db_, entry);
         Statement touch(impl_->db_,
                         "UPDATE issues SET updated_at=? WHERE id=? AND deleted_at IS NULL");
         sqlite3_bind_int64(touch.get(), 1, now);
@@ -1811,19 +2168,83 @@ TimelineEntry IssueStore::createTimelineEntry(const std::string& issueId,
     return entry;
 }
 
+int IssueStore::timelineCount(const std::string& issueId) const {
+    Statement query(impl_->db_, "SELECT count(*) FROM timeline_entries WHERE issue_id=? "
+                                "AND deleted_at IS NULL AND type<>'_description_attachment'");
+    bindText(query.get(), 1, issueId);
+    if (sqlite3_step(query.get()) != SQLITE_ROW) throw std::runtime_error(sqlite3_errmsg(impl_->db_));
+    return sqlite3_column_int(query.get(), 0);
+}
+
 std::vector<TimelineEntry> IssueStore::listTimelineEntries(
-    const std::string& issueId) const {
+    const std::string& issueId, int limit, int offset) const {
+    // Keep the attachment predicate on the join so an entry whose last file
+    // was removed still appears. One statement gives records and files the same snapshot.
     Statement statement(impl_->db_,
-        "SELECT id,issue_id,type,content_markdown,occurred_at,created_at,updated_at,"
-        "deleted_at "
-                            "FROM timeline_entries WHERE issue_id=? AND deleted_at IS NULL "
-                            "AND type<>'_description_attachment' "
-        "ORDER BY occurred_at DESC,rowid DESC");
+        "SELECT t.id,t.issue_id,t.type,t.content_markdown,t.occurred_at,t.created_at,t.updated_at,"
+        "t.deleted_at,a.id,a.timeline_entry_id,a.relative_path,a.original_name,a.mime_type,"
+        "a.byte_size,a.sha256,a.created_at FROM ("
+        // Page records before joining so a multi-file record cannot straddle two pages.
+        "SELECT rowid AS seq,* FROM timeline_entries WHERE issue_id=? AND deleted_at IS NULL "
+        "AND type<>'_description_attachment' ORDER BY occurred_at DESC,rowid DESC LIMIT ? OFFSET ?"
+        ") t LEFT JOIN attachments a ON a.timeline_entry_id=t.id AND a.deleted_at IS NULL "
+        "ORDER BY t.occurred_at DESC,t.seq DESC,a.created_at,a.id");
     bindText(statement.get(), 1, issueId);
+    sqlite3_bind_int(statement.get(), 2, limit);
+    sqlite3_bind_int(statement.get(), 3, offset);
     std::vector<TimelineEntry> result;
-    while (sqlite3_step(statement.get()) == SQLITE_ROW) {
-        result.push_back(readTimelineEntry(statement.get()));
+    int step;
+    while ((step = sqlite3_step(statement.get())) == SQLITE_ROW) {
+        if (result.empty() || result.back().id != columnText(statement.get(), 0))
+            result.push_back(readTimelineEntry(statement.get()));
+        if (sqlite3_column_type(statement.get(), 8) != SQLITE_NULL)
+            result.back().attachments.push_back(readAttachment(statement.get(), 8));
     }
+    if (step != SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(impl_->db_));
+    return result;
+}
+
+void IssueStore::visitTimeline(const std::string& issueId, const std::string& type,
+                               const std::function<void(const TimelineEntry&)>& visit) const {
+    // Stream one joined record at a time. The visitor sees all its attachments, even
+    // when only one filename matched. Do not materialize a full-history subquery.
+    Statement query(impl_->db_,
+        "SELECT t.id,t.issue_id,t.type,t.content_markdown,t.occurred_at,t.created_at,t.updated_at,"
+        "t.deleted_at,a.id,a.timeline_entry_id,a.relative_path,a.original_name,a.mime_type,"
+        "a.byte_size,a.sha256,a.created_at FROM timeline_entries t "
+        "LEFT JOIN attachments a ON a.timeline_entry_id=t.id AND a.deleted_at IS NULL "
+        "WHERE t.issue_id=?1 AND t.deleted_at IS NULL AND t.type<>'_description_attachment' "
+        "AND (?2='' OR t.type=?2) ORDER BY t.occurred_at DESC,t.rowid DESC,a.created_at,a.id");
+    auto* row = query.get();
+    bindText(row, 1, issueId);
+    bindText(row, 2, type);
+    std::optional<TimelineEntry> current;
+    int step;
+    while ((step = sqlite3_step(row)) == SQLITE_ROW) {
+        if (!current || current->id != columnText(row, 0)) {
+            if (current) visit(*current);
+            current = readTimelineEntry(row);
+        }
+        if (sqlite3_column_type(row, 8) != SQLITE_NULL)
+            current->attachments.push_back(readAttachment(row, 8));
+    }
+    if (step != SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(impl_->db_));
+    if (current) visit(*current);
+}
+
+std::vector<TimelineEntry> IssueStore::previewTimeline(const std::string& issueId, bool progressOnly) const {
+    Statement rows(impl_->db_,
+        "SELECT t.id,t.issue_id,t.type,substr(t.content_markdown,1,240),t.occurred_at,t.created_at,t.updated_at,"
+        "t.deleted_at FROM timeline_entries t JOIN issues i ON i.id=t.issue_id "
+        "WHERE t.issue_id=?1 AND i.deleted_at IS NULL AND t.deleted_at IS NULL "
+        "AND t.type<>'_description_attachment' AND (?2=0 OR t.type='progress') "
+        "ORDER BY t.occurred_at DESC,t.rowid DESC LIMIT 5");
+    bindText(rows.get(), 1, issueId);
+    sqlite3_bind_int(rows.get(), 2, progressOnly);
+    std::vector<TimelineEntry> result;
+    int step;
+    while ((step = sqlite3_step(rows.get())) == SQLITE_ROW) result.push_back(readTimelineEntry(rows.get()));
+    if (step != SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(impl_->db_));
     return result;
 }
 
@@ -1843,7 +2264,8 @@ std::vector<TimelineEntry> IssueStore::listDeletedTimelineEntries() const {
 
 void IssueStore::updateTimelineEntry(const std::string& id, std::string type,
                                      std::string contentMarkdown,
-                                     const std::int64_t occurredAt) {
+                                     const std::int64_t occurredAt,
+                                     const std::int64_t expectedUpdatedAt) {
     if (contentMarkdown.find_first_not_of(" \t\r\n") == std::string::npos) {
         throw std::invalid_argument("记录内容不能为空");
     }
@@ -1856,17 +2278,18 @@ void IssueStore::updateTimelineEntry(const std::string& id, std::string type,
     execute(impl_->db_, "BEGIN IMMEDIATE");
     try {
         Statement statement(impl_->db_,
-            "UPDATE timeline_entries SET type=?,content_markdown=?,occurred_at=?,updated_at=? "
-            "WHERE id=? AND deleted_at IS NULL");
+            "UPDATE timeline_entries SET type=?,content_markdown=?,occurred_at=?,updated_at=max(?,updated_at+1) "
+            "WHERE id=? AND deleted_at IS NULL AND updated_at=?");
         bindText(statement.get(), 1, type);
         bindText(statement.get(), 2, contentMarkdown);
         sqlite3_bind_int64(statement.get(), 3, occurredAt);
         sqlite3_bind_int64(statement.get(), 4, now);
         bindText(statement.get(), 5, id);
-        if (sqlite3_step(statement.get()) != SQLITE_DONE ||
-            sqlite3_changes(impl_->db_) != 1) {
-            throw std::runtime_error("Timeline entry does not exist");
-        }
+        sqlite3_bind_int64(statement.get(), 6, expectedUpdatedAt);
+        if (sqlite3_step(statement.get()) != SQLITE_DONE)
+            throw std::runtime_error(sqlite3_errmsg(impl_->db_));
+        if (sqlite3_changes(impl_->db_) != 1)
+            throw std::runtime_error("记录已变化或删除，草稿已保留。请复制修改内容并核对最新记录");
         Statement touch(impl_->db_,
             "UPDATE issues SET updated_at=? WHERE deleted_at IS NULL AND id=("
             "SELECT issue_id FROM timeline_entries WHERE id=?)");
@@ -1876,6 +2299,7 @@ void IssueStore::updateTimelineEntry(const std::string& id, std::string type,
             sqlite3_changes(impl_->db_) != 1) {
             throw std::runtime_error("Issue does not exist");
         }
+        saveEntryDraft(id, {});
         refreshSearchDocument(impl_->db_, issueId);
         execute(impl_->db_, "COMMIT");
     } catch (...) {
@@ -1890,7 +2314,7 @@ void IssueStore::softDeleteTimelineEntry(const std::string& id) {
     execute(impl_->db_, "BEGIN IMMEDIATE");
     try {
         Statement statement(impl_->db_,
-            "UPDATE timeline_entries SET deleted_at=?,updated_at=? "
+            "UPDATE timeline_entries SET deleted_at=?,updated_at=max(?,updated_at+1) "
             "WHERE id=? AND deleted_at IS NULL");
         sqlite3_bind_int64(statement.get(), 1, now);
         sqlite3_bind_int64(statement.get(), 2, now);
@@ -1922,7 +2346,7 @@ void IssueStore::restoreTimelineEntry(const std::string& id) {
     execute(impl_->db_, "BEGIN IMMEDIATE");
     try {
         Statement restore(impl_->db_,
-            "UPDATE timeline_entries SET deleted_at=NULL,updated_at=? "
+            "UPDATE timeline_entries SET deleted_at=NULL,updated_at=max(?,updated_at+1) "
             "WHERE id=? AND deleted_at IS NOT NULL AND issue_id IN("
             "SELECT id FROM issues WHERE deleted_at IS NULL)");
         sqlite3_bind_int64(restore.get(), 1, now);
@@ -1947,64 +2371,26 @@ void IssueStore::restoreTimelineEntry(const std::string& id) {
     }
 }
 
-void IssueStore::permanentlyDeleteTimelineEntry(const std::string& id) {
-    Statement owner(impl_->db_,
-        "SELECT t.issue_id FROM timeline_entries t JOIN issues i ON i.id=t.issue_id "
-        "WHERE t.id=? AND t.deleted_at IS NOT NULL AND i.deleted_at IS NULL");
-    bindText(owner.get(), 1, id);
-    if (sqlite3_step(owner.get()) != SQLITE_ROW) {
-        throw std::runtime_error("Deleted timeline entry does not exist");
-    }
-    const auto issueId = columnText(owner.get(), 0);
-
-    Statement attachmentPaths(impl_->db_,
-        "SELECT relative_path FROM attachments WHERE timeline_entry_id=?");
-    bindText(attachmentPaths.get(), 1, id);
-    std::vector<std::filesystem::path> paths;
-    while (sqlite3_step(attachmentPaths.get()) == SQLITE_ROW) {
-        const std::filesystem::path relative{columnText(attachmentPaths.get(), 0)};
-        if (!safeAttachmentPath(relative)) {
-            throw std::runtime_error("附件路径不安全，已停止永久删除");
-        }
-        paths.push_back(impl_->root_ / relative);
-    }
-    const auto staging = impl_->root_ / "attachments" /
-        (".purge-" + createUuid());
-    std::vector<std::pair<std::filesystem::path, std::filesystem::path>> moved;
-    const auto restoreFiles = [&moved, &staging] {
-        std::error_code ignored;
-        for (auto item = moved.rbegin(); item != moved.rend(); ++item) {
-            std::filesystem::create_directories(item->first.parent_path(), ignored);
-            std::filesystem::rename(item->second, item->first, ignored);
-        }
-        std::filesystem::remove_all(staging, ignored);
-    };
-    try {
-        for (const auto& source : paths) {
-            if (!std::filesystem::exists(source)) continue;
-            if (!std::filesystem::is_regular_file(source) ||
-                std::filesystem::is_symlink(source)) {
-                throw std::runtime_error("附件不是安全的普通文件，已停止永久删除");
-            }
-            std::filesystem::create_directories(staging);
-            const auto destination = staging / createUuid();
-            std::filesystem::rename(source, destination);
-            moved.emplace_back(source, destination);
-        }
-    } catch (...) {
-        restoreFiles();
-        throw;
-    }
-
-    const auto now = nowMilliseconds();
+bool IssueStore::permanentlyDeleteTimelineEntry(const std::string& id) {
     execute(impl_->db_, "BEGIN IMMEDIATE");
     try {
+        Statement owner(impl_->db_,
+            "SELECT t.issue_id FROM timeline_entries t JOIN issues i ON i.id=t.issue_id "
+            "WHERE t.id=? AND t.deleted_at IS NOT NULL AND i.deleted_at IS NULL");
+        bindText(owner.get(), 1, id);
+        if (sqlite3_step(owner.get()) != SQLITE_ROW) {
+            throw std::runtime_error("Deleted timeline entry does not exist");
+        }
+        const auto issueId = columnText(owner.get(), 0);
+        queuePurge(impl_->db_, impl_->root_, "SELECT relative_path FROM attachments WHERE timeline_entry_id=?", id);
+        const auto now = nowMilliseconds();
         Statement removeAttachments(impl_->db_,
             "DELETE FROM attachments WHERE timeline_entry_id=?");
         bindText(removeAttachments.get(), 1, id);
         if (sqlite3_step(removeAttachments.get()) != SQLITE_DONE) {
             throw std::runtime_error(sqlite3_errmsg(impl_->db_));
         }
+        saveEntryDraft(id, {});
         Statement removeEntry(impl_->db_,
             "DELETE FROM timeline_entries WHERE id=? AND deleted_at IS NOT NULL");
         bindText(removeEntry.get(), 1, id);
@@ -2028,13 +2414,24 @@ void IssueStore::permanentlyDeleteTimelineEntry(const std::string& id) {
         refreshSearchDocument(impl_->db_, issueId);
         execute(impl_->db_, "COMMIT");
     } catch (...) {
-        execute(impl_->db_, "ROLLBACK");
-        restoreFiles();
+        sqlite3_exec(impl_->db_, "ROLLBACK", nullptr, nullptr, nullptr);
         throw;
     }
-    std::error_code ignored;
-    std::filesystem::remove_all(staging, ignored);
-    for (const auto& path : paths) std::filesystem::remove(path.parent_path(), ignored);
+    return finishPurges(impl_->db_, impl_->root_);
+}
+
+std::unordered_map<std::string, std::string> IssueStore::currentProgressByIssue() const {
+    Statement rows(impl_->db_,
+        "SELECT i.id,t.content_markdown FROM issues i JOIN timeline_entries t ON t.rowid=("
+        "SELECT p.rowid FROM timeline_entries p WHERE p.issue_id=i.id "
+        "AND p.type='progress' AND p.deleted_at IS NULL "
+        "ORDER BY p.occurred_at DESC,p.rowid DESC LIMIT 1) WHERE i.deleted_at IS NULL");
+    std::unordered_map<std::string, std::string> progress;
+    int step;
+    while ((step = sqlite3_step(rows.get())) == SQLITE_ROW)
+        progress.emplace(columnText(rows.get(), 0), columnText(rows.get(), 1));
+    if (step != SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(impl_->db_));
+    return progress;
 }
 
 std::string IssueStore::currentProgress(const std::string& issueId) const {
@@ -2095,16 +2492,7 @@ std::vector<Attachment> IssueStore::listAttachments(
     bindText(statement.get(), 1, timelineEntryId);
     std::vector<Attachment> result;
     while (sqlite3_step(statement.get()) == SQLITE_ROW) {
-        Attachment attachment;
-        attachment.id = columnText(statement.get(), 0);
-        attachment.timelineEntryId = columnText(statement.get(), 1);
-        attachment.relativePath = columnText(statement.get(), 2);
-        attachment.originalName = columnText(statement.get(), 3);
-        attachment.mimeType = columnText(statement.get(), 4);
-        attachment.byteSize = sqlite3_column_int64(statement.get(), 5);
-        attachment.sha256 = columnText(statement.get(), 6);
-        attachment.createdAt = sqlite3_column_int64(statement.get(), 7);
-        result.push_back(std::move(attachment));
+        result.push_back(readAttachment(statement.get()));
     }
     return result;
 }
@@ -2119,16 +2507,7 @@ std::vector<Attachment> IssueStore::listDescriptionAttachments(
     bindText(statement.get(), 1, issueId);
     std::vector<Attachment> result;
     while (sqlite3_step(statement.get()) == SQLITE_ROW) {
-        Attachment value;
-        value.id = columnText(statement.get(), 0);
-        value.timelineEntryId = columnText(statement.get(), 1);
-        value.relativePath = columnText(statement.get(), 2);
-        value.originalName = columnText(statement.get(), 3);
-        value.mimeType = columnText(statement.get(), 4);
-        value.byteSize = sqlite3_column_int64(statement.get(), 5);
-        value.sha256 = columnText(statement.get(), 6);
-        value.createdAt = sqlite3_column_int64(statement.get(), 7);
-        result.push_back(std::move(value));
+        result.push_back(readAttachment(statement.get()));
     }
     return result;
 }
@@ -2214,6 +2593,27 @@ void IssueStore::softDeleteAttachment(const std::string& id) {
     }
 }
 
+std::unordered_map<std::string, std::string> IssueStore::entryDrafts() const {
+    std::unordered_map<std::string, std::string> result;
+    Statement query(impl_->db_, "SELECT substr(key,length('entry_edit.')+1),value FROM metadata WHERE key GLOB 'entry_edit.*'");
+    int status;
+    while ((status = sqlite3_step(query.get())) == SQLITE_ROW)
+        result.emplace(columnText(query.get(), 0), columnText(query.get(), 1));
+    if (status != SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(impl_->db_));
+    return result;
+}
+
+void IssueStore::saveEntryDraft(const std::string& entryId, const std::string& json) {
+    Statement write(impl_->db_, json.empty()
+        ? "DELETE FROM metadata WHERE key='entry_edit.'||?1"
+        : "INSERT OR REPLACE INTO metadata(key,value) SELECT 'entry_edit.'||id,?2 "
+          "FROM timeline_entries WHERE id=?1");
+    bindText(write.get(), 1, entryId);
+    if (!json.empty()) bindText(write.get(), 2, json);
+    if (sqlite3_step(write.get()) != SQLITE_DONE)
+        throw std::runtime_error(sqlite3_errmsg(impl_->db_));
+}
+
 std::optional<std::string> IssueStore::workspaceValue(
     const std::string& key) const {
     Statement statement(impl_->db_, "SELECT value FROM metadata WHERE key=?");
@@ -2222,6 +2622,22 @@ std::optional<std::string> IssueStore::workspaceValue(
         return columnText(statement.get(), 0);
     }
     return std::nullopt;
+}
+
+void IssueStore::saveDraftBatch(const std::unordered_map<std::string, std::string>& drafts) {
+    if (drafts.empty()) return;
+    execute(impl_->db_, "BEGIN IMMEDIATE");
+    try {
+        constexpr std::string_view entry = "entry_edit.";
+        for (const auto& [key, value] : drafts) {
+            if (key.starts_with(entry)) saveEntryDraft(key.substr(entry.size()), value);
+            else setWorkspaceValue(key, value);
+        }
+        execute(impl_->db_, "COMMIT");
+    } catch (...) {
+        sqlite3_exec(impl_->db_, "ROLLBACK", nullptr, nullptr, nullptr);
+        throw;
+    }
 }
 
 void IssueStore::setWorkspaceValue(const std::string& key,

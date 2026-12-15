@@ -71,6 +71,7 @@ cmake -E copy "$xlsxwriter_source/License.txt" \
 # runtime set, then resolve its complete non-system DLL closure below. This is
 # intentionally larger than the desired release bundle and must be minimized
 # and smoke-tested on native Windows before a stable release.
+cmake -E copy_directory "$qt_target/qml/QtCore" "$stage_dir/qml/QtCore"
 cmake -E copy_directory "$qt_target/qml/QtQuick" "$stage_dir/qml/QtQuick"
 cmake -E rm -rf "$stage_dir/qml/QtQuick/tooling"
 cmake -E copy_directory "$qt_target/qml/QtQml" "$stage_dir/qml/QtQml"

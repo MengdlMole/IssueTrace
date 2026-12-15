@@ -2,6 +2,28 @@ name: Desk portable packages and release
 
 on:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      create_draft:
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - 'docs/user-manual.md'
+      - '.github/ensure-release-tag.sh'
+      - '.github/draft-release.sh'
+      - '.github/workflows/release.yml'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'src/**'
+      - 'include/**'
+      - 'qml/**'
+      - 'resources/**'
+      - 'tests/**'
+      - 'packaging/**'
+      - 'integrations/**'
+      - 'skills/issuetrace-desk/**'
+      - '.github/workflows/portable-release.yml'
   push:
     branches: [main]
     tags: ['v*']
@@ -21,7 +43,7 @@ env:
 jobs:
   version:
     if: >-
-      github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' ||
+      github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' ||
       startsWith(github.event.head_commit.message, 'release: build Desk v') ||
       startsWith(github.event.head_commit.message, 'release: prepare Desk v') ||
       startsWith(github.event.head_commit.message, 'release: assemble Desk v')
@@ -60,7 +82,12 @@ jobs:
           source_ref="$GITHUB_SHA"
           create_tag=false
           reuse_run=''
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+          if [[ "${{ inputs.create_draft }}" == true ]]; then
+            test "$GITHUB_EVENT_NAME" = workflow_dispatch
+            test "$GITHUB_REF" = refs/heads/main
+            release_tag="v$version"
+            create_tag=true
+          elif [[ "$GITHUB_EVENT_NAME" == push ]]; then
             release_tag="v$version"
             subject="$(git log -1 --format=%s)"
             if [[ "$GITHUB_REF_TYPE" == tag ]]; then
@@ -250,7 +277,17 @@ jobs:
           archive="build/desk/artifacts/IssueTrace-$RELEASE_VERSION-$PACKAGE_PLATFORM-dev.$PACKAGE_EXTENSION"
           test -s "$archive" && test -s "$archive.sha256"
 
+      - name: Preserve Desk test diagnostics
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ctest-desk-${{ matrix.platform }}
+          path: build/*/Testing/Temporary/Last*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: Upload portable archive and checksum
+        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: desk-portable-${{ matrix.platform }}
@@ -262,7 +299,7 @@ jobs:
 
   source:
     name: Package corresponding source
-    if: needs.version.outputs.reuse_run == ''
+    if: github.event_name != 'pull_request' && needs.version.outputs.reuse_run == ''
     needs: version
     runs-on: ubuntu-24.04
     env:
@@ -285,7 +322,7 @@ jobs:
   release:
     name: Draft GitHub Release
     if: >-
-      !cancelled() && needs.version.result == 'success' && needs.version.outputs.release_tag != '' &&
+      (github.event_name == 'push' || inputs.create_draft) && !cancelled() && needs.version.result == 'success' && needs.version.outputs.release_tag != '' &&
       (needs.version.outputs.reuse_run != '' ||
         (needs.package.result == 'success' && needs.source.result == 'success'))
     needs: [version, package, source]
@@ -299,6 +336,10 @@ jobs:
       RELEASE_SOURCE_REF: ${{ needs.version.outputs.source_ref }}
       CREATE_TAG: ${{ needs.version.outputs.create_tag }}
     steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          sparse-checkout: .github
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: desk-portable-*
@@ -341,43 +382,6 @@ jobs:
           GIT_TERMINAL_PROMPT: '0'
         run: |
           set -euo pipefail
-          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "A release already exists for $RELEASE_TAG" >&2
-            exit 1
-          fi
-          tag_path="refs/tags/$RELEASE_TAG"
-          remote="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
-          refs=$(git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
-            ls-remote --tags "$remote" "$tag_path" "$tag_path^{}")
-          tagged_commit=$(printf '%s\n' "$refs" | awk -v ref="$tag_path" '
-            $2 == ref { tag = $1 } $2 == ref "^{}" { commit = $1 }
-            END { if (commit != "") print commit; else print tag }')
-          if [[ "$CREATE_TAG" == true ]]; then
-            if [[ -z "$tagged_commit" ]]; then
-              if ! output=$(gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
-                  -f "ref=$tag_path" -f "sha=$RELEASE_SOURCE_REF" 2>&1); then
-                printf '::error::Tag creation failed for %s. See GitHub CLI output.\n' "$RELEASE_TAG"
-                printf '%s\n' "$output" >&2
-                exit 1
-              fi
-              tagged_commit="$RELEASE_SOURCE_REF"
-            fi
-          fi
-          if [[ "$tagged_commit" != "$RELEASE_SOURCE_REF" ]]; then
-            echo "::error::$RELEASE_TAG does not point to the verified build commit"
-            exit 1
-          fi
-          if ! output=$(gh release create "$RELEASE_TAG" release-assets/* \
-              --repo "$GITHUB_REPOSITORY" --verify-tag --draft --prerelease \
-              --title "IssueTrace Desk $RELEASE_TAG" --generate-notes 2>&1); then
-            message=${output//$'\r'/}
-            message=${message//%/%25}
-            message=${message//$'\n'/%0A}
-            printf '::error::Draft creation failed for %s. %s\n' "$RELEASE_TAG" "$message"
-            exit 1
-          fi
-          printf '%s\n' "$output"
-          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
-            --json isDraft,isPrerelease,assets,url |
-            jq -er 'select(.isDraft and .isPrerelease and (.assets | length == 10)) | "[IssueTrace Desk 草稿](\(.url))"' |
-            tee -a "$GITHUB_STEP_SUMMARY"
+          bash .github/ensure-release-tag.sh "$RELEASE_TAG" "$RELEASE_SOURCE_REF" "$CREATE_TAG"
+          cd release-assets
+          bash ../.github/draft-release.sh "$RELEASE_TAG" "IssueTrace Desk $RELEASE_TAG" --generate-notes

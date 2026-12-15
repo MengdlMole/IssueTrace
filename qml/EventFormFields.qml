@@ -9,7 +9,15 @@ ColumnLayout {
     property var values: ({})
     property bool enableDescriptionImages: false
     property bool compact: false
+    property bool showMetadata: true
     readonly property int fieldLabelHeight: 22
+    signal submitQuick(bool startNow)
+    function quickKey(event, composing) {
+        if (!compact || composing || !(event.modifiers & Qt.ControlModifier) ||
+            (event.key !== Qt.Key_Return && event.key !== Qt.Key_Enter)) return
+        event.accepted = true
+        if (!event.isAutoRepeat && value("title").trim()) submitQuick(!!(event.modifiers & Qt.ShiftModifier))
+    }
     signal fieldEdited(string fieldId, var value)
     signal descriptionImagePasteRequested()
     signal descriptionImageDropped(url source)
@@ -39,6 +47,7 @@ ColumnLayout {
         text: root.value("title")
         wrapMode: TextEdit.Wrap
         placeholderText: "简明描述事件"
+        Keys.onPressed: event => root.quickKey(event, titleInput.inputMethodComposing)
         onTextChanged: if (activeFocus) root.fieldEdited("title", text)
     }
 
@@ -70,6 +79,7 @@ ColumnLayout {
             onTextChanged: if (activeFocus)
                 root.fieldEdited("original_problem", text)
             Keys.onPressed: function(event) {
+                root.quickKey(event, inputMethodComposing)
                 if (root.enableDescriptionImages &&
                         event.matches(StandardKey.Paste) &&
                         root.controller.clipboardHasImage()) {
@@ -89,6 +99,7 @@ ColumnLayout {
     }
 
     EventMetadataFields {
+        visible: root.showMetadata
         Layout.fillWidth: true
         Layout.minimumWidth: 0
         controller: root.controller

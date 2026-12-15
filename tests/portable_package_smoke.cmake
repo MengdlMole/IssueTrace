@@ -31,12 +31,8 @@ if(DEFINED PREVIOUS_ARCHIVE)
             message(FATAL_ERROR "The previous workspace needs a known event title")
         endif()
         file(COPY "${PREVIOUS_WORKSPACE}/" DESTINATION "${TEST_ROOT}/workspace")
-    else()
-        set(PREVIOUS_EVENT_TITLE "状态刷新验证")
-        execute_process(COMMAND "${CMAKE_COMMAND}" -E env
-            QT_QPA_PLATFORM=offscreen ISSUETRACE_WORKSPACE=${TEST_ROOT}/workspace
-            "${install_root}/${EXECUTABLE_RELATIVE}" --verify-status-refresh
-            COMMAND_ERROR_IS_FATAL ANY)
+    elseif(NOT EXISTS "${install_root}/bin/issuetrace-cli")
+        message(FATAL_ERROR "For pre-CLI archives supply PREVIOUS_WORKSPACE and PREVIOUS_EVENT_TITLE")
     endif()
 else()
     set(PREVIOUS_VERSION "0.1.0")
@@ -48,6 +44,11 @@ else()
     string(REPLACE "\"version\": \"${VERSION}\"" "\"version\": \"${PREVIOUS_VERSION}\""
            content "${content}")
     file(WRITE "${manifest}" "${content}")
+endif()
+if(NOT DEFINED PREVIOUS_WORKSPACE)
+    execute_process(COMMAND "${CMAKE_COMMAND}" -DSTEP=seed "-DTEST_ROOT=${TEST_ROOT}"
+        "-DCLI=${install_root}/bin/issuetrace-cli" -P "${CMAKE_CURRENT_LIST_DIR}/portable_workspace.cmake"
+        COMMAND_ERROR_IS_FATAL ANY)
 endif()
 file(COPY_FILE "${install_root}/${UPDATER_RELATIVE}"
      "${TEST_ROOT}/IssueTraceUpdater" ONLY_IF_DIFFERENT)
@@ -63,10 +64,12 @@ execute_process(COMMAND "${CMAKE_COMMAND}" -E env
     --install-root "${install_root}"
     --executable "${EXECUTABLE_RELATIVE}"
     --wait-pid 99999999
-    RESULT_VARIABLE update_result)
-if(NOT update_result EQUAL 0)
+    TIMEOUT 120 RESULT_VARIABLE update_result)
+if(NOT update_result STREQUAL "0")
     message(FATAL_ERROR "Portable package update smoke test returned ${update_result}")
 endif()
+execute_process(COMMAND "${CMAKE_COMMAND}" "-DROOT=${install_root}" -DPRODUCT=Desk
+    -P "${CMAKE_CURRENT_LIST_DIR}/../packaging/check-product.cmake" COMMAND_ERROR_IS_FATAL ANY)
 file(READ "${install_root}/release-manifest.json" updated_manifest)
 file(READ "${install_root}.previous/release-manifest.json" previous_manifest)
 if(NOT updated_manifest MATCHES "\\\"version\\\": \\\"${VERSION}\\\"")
@@ -82,7 +85,7 @@ execute_process(COMMAND "${install_root}/bin/issuetrace-cli" --version
 if(NOT cli_result EQUAL 0 OR NOT cli_version STREQUAL "issuetrace-cli ${VERSION}")
     message(FATAL_ERROR "Packaged CLI could not start with the expected version")
 endif()
-if(DEFINED PREVIOUS_ARCHIVE)
+if(DEFINED PREVIOUS_WORKSPACE)
     execute_process(COMMAND "${install_root}/bin/issuetrace-cli" local list
         --workspace "${TEST_ROOT}/workspace" OUTPUT_VARIABLE old_events
         COMMAND_ERROR_IS_FATAL ANY)
@@ -102,57 +105,8 @@ if(DEFINED PREVIOUS_ARCHIVE)
         message(FATAL_ERROR "The upgraded package could not read the previous workspace")
     endif()
 endif()
-execute_process(COMMAND "${CMAKE_COMMAND}" -E env
-    QT_QPA_PLATFORM=offscreen
-    ISSUETRACE_WORKSPACE=${TEST_ROOT}/scroll-workspace
-    "${install_root}/${EXECUTABLE_RELATIVE}"
-    --verify-scroll-layout
-    RESULT_VARIABLE scroll_result)
-if(NOT scroll_result EQUAL 0)
-    message(FATAL_ERROR "Packaged scroll layout check returned ${scroll_result}")
-endif()
-execute_process(COMMAND "${CMAKE_COMMAND}" -E env
-    QT_QPA_PLATFORM=offscreen
-    ISSUETRACE_WORKSPACE=${TEST_ROOT}/status-workspace
-    "${install_root}/${EXECUTABLE_RELATIVE}"
-    --verify-status-refresh
-    RESULT_VARIABLE status_result)
-if(NOT status_result EQUAL 0)
-    message(FATAL_ERROR "Packaged status refresh check returned ${status_result}")
-endif()
-execute_process(COMMAND "${CMAKE_COMMAND}" -E env
-    QT_QPA_PLATFORM=offscreen
-    ISSUETRACE_WORKSPACE=${TEST_ROOT}/custom-reminder-workspace
-    "${install_root}/${EXECUTABLE_RELATIVE}"
-    --verify-custom-reminder
-    RESULT_VARIABLE reminder_result)
-if(NOT reminder_result EQUAL 0)
-    message(FATAL_ERROR "Packaged custom reminder check returned ${reminder_result}")
-endif()
-execute_process(COMMAND "${CMAKE_COMMAND}" -E env
-    QT_QPA_PLATFORM=offscreen
-    ISSUETRACE_WORKSPACE=${TEST_ROOT}/metadata-save-workspace
-    "${install_root}/${EXECUTABLE_RELATIVE}"
-    --verify-explicit-metadata-save
-    RESULT_VARIABLE metadata_save_result)
-if(NOT metadata_save_result EQUAL 0)
-    message(FATAL_ERROR
-        "Packaged explicit metadata save check returned ${metadata_save_result}")
-endif()
-execute_process(COMMAND "${CMAKE_COMMAND}" -E env
-    QT_QPA_PLATFORM=offscreen
-    ISSUETRACE_WORKSPACE=${TEST_ROOT}/lifecycle-calendar-workspace
-    "${install_root}/${EXECUTABLE_RELATIVE}"
-    --verify-lifecycle-calendar
-    RESULT_VARIABLE lifecycle_calendar_result)
-if(NOT lifecycle_calendar_result EQUAL 0)
-    message(FATAL_ERROR
-        "Packaged lifecycle/calendar check returned ${lifecycle_calendar_result}")
-endif()
-execute_process(COMMAND "${CMAKE_COMMAND}" -E env
-    QT_QPA_PLATFORM=offscreen
-    ISSUETRACE_WORKSPACE=${TEST_ROOT}/material-import-workspace
-    ISSUETRACE_TEST_CLI=${install_root}/bin/issuetrace-cli
-    "${install_root}/${EXECUTABLE_RELATIVE}" --verify-material-import
+execute_process(COMMAND "${CMAKE_COMMAND}" -DSTEP=verify "-DTEST_ROOT=${TEST_ROOT}"
+    "-DCLI=${install_root}/bin/issuetrace-cli" "-DDESK=${install_root}/${EXECUTABLE_RELATIVE}"
+    "-DVERSION=${VERSION}" -P "${CMAKE_CURRENT_LIST_DIR}/portable_workspace.cmake"
     COMMAND_ERROR_IS_FATAL ANY)
 file(REMOVE_RECURSE "${TEST_ROOT}")

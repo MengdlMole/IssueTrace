@@ -1,0 +1,37 @@
+cmake_minimum_required(VERSION 3.24)
+# Both the Unix and Windows portable tests must exercise the installed binaries.
+function(local command)
+    execute_process(COMMAND "${CLI}" local "${command}" --workspace "${TEST_ROOT}/workspace" ${ARGN}
+        OUTPUT_VARIABLE json TIMEOUT 30 COMMAND_ERROR_IS_FATAL ANY)
+    set(result "${json}" PARENT_SCOPE)
+endfunction()
+
+if(STEP STREQUAL "seed")
+    local(init)
+    local(create --title "Portable upgrade check")
+    string(JSON id GET "${result}" event id)
+    local(record --event "${id}" --type progress --text "preserved-progress")
+    file(WRITE "${TEST_ROOT}/seed-id" "${id}")
+elseif(STEP STREQUAL "verify")
+    set(marker "${TEST_ROOT}/.issuetrace-health-portable")
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E env
+        "ISSUETRACE_WORKSPACE=${TEST_ROOT}/workspace" ISSUETRACE_EXIT_AFTER_HEALTH=1
+        QT_QPA_PLATFORM=offscreen "${DESK}" --update-health-marker "${marker}"
+        TIMEOUT 30 COMMAND_ERROR_IS_FATAL ANY)
+    file(READ "${marker}" started)
+    string(STRIP "${started}" started)
+    if(NOT started STREQUAL "IssueTrace ${VERSION} started")
+        message(FATAL_ERROR "Packaged Desk did not report the expected version")
+    endif()
+    if(EXISTS "${TEST_ROOT}/seed-id")
+        file(READ "${TEST_ROOT}/seed-id" id)
+        local(show --event "${id}" --include-content)
+        string(JSON title GET "${result}" event title)
+        string(JSON count LENGTH "${result}" records)
+        if(NOT title STREQUAL "Portable upgrade check" OR NOT count EQUAL 1 OR NOT result MATCHES "preserved-progress")
+            message(FATAL_ERROR "Upgraded Desk did not preserve the event and its progress")
+        endif()
+    endif()
+else()
+    message(FATAL_ERROR "Unknown portable test step")
+endif()

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(IssueTrace VERSION 2.1.5 LANGUAGES C CXX)
+project(IssueTrace VERSION 3.0.0 LANGUAGES C CXX)
 
 # Placeholder identity for development archives. A stable release must override
 # this with an identifier controlled by the publisher.
@@ -148,6 +148,7 @@ option(ISSUETRACE_BUILD_DESKTOP "Build the Qt desktop application" OFF)
 if(ISSUETRACE_BUILD_DESKTOP)
     find_package(Qt6 6.11 REQUIRED COMPONENTS
         Core
+        Network
         Gui
         Qml
         Quick
@@ -158,9 +159,10 @@ if(ISSUETRACE_BUILD_DESKTOP)
     qt_policy(SET QTP0001 NEW)
     qt_policy(SET QTP0004 NEW)
 
-    add_library(issuetrace_local src/app/local_materials.cpp)
+    add_library(issuetrace_local src/app/local_materials.cpp src/app/event_service.cpp
+        src/app/relay_material.cpp)
     target_include_directories(issuetrace_local PUBLIC src/app)
-    target_link_libraries(issuetrace_local PUBLIC issuetrace_core Qt6::Core)
+    target_link_libraries(issuetrace_local PUBLIC issuetrace_core Qt6::Core PRIVATE ZLIB::ZLIB)
     FetchContent_Declare(desk_http
         URL https://codeload.github.com/yhirose/cpp-httplib/tar.gz/refs/tags/v0.68.0
         URL_HASH SHA256=637eb1e976c613b035bfa36f158bb4710eb48127da6947c20cda24c19d43f4d8
@@ -181,15 +183,24 @@ if(ISSUETRACE_BUILD_DESKTOP)
             INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}")
     endif()
 
-    qt_add_executable(IssueTrace
+    qt_add_executable(IssueTrace src/app/main.cpp)
+    qt_add_library(issuetrace_desktop STATIC
+        src/app/relay_inbox.cpp
         src/app/app_controller.cpp
         src/app/app_controller.hpp
         src/app/form_template.cpp
         src/app/form_template.hpp
         src/app/issue_export_service.cpp
         src/app/issue_export_service.hpp
-        src/app/main.cpp
+        src/app/desk_application.cpp
+        src/app/time_dashboard.cpp
+        src/app/issue_groups.cpp
+        src/app/worklists.cpp
+        src/app/team_tasks.cpp
+        src/app/timeline_view.cpp
+        src/app/draft_buffer.cpp
     )
+    target_link_libraries(IssueTrace PRIVATE issuetrace_desktop)
     if(APPLE)
         set(issuetrace_macos_icon
             "${CMAKE_CURRENT_SOURCE_DIR}/resources/icons/IssueTrace.icns")
@@ -207,7 +218,7 @@ if(ISSUETRACE_BUILD_DESKTOP)
             resources/icons/IssueTrace.ico
         )
     endif()
-    target_compile_definitions(IssueTrace PRIVATE
+    target_compile_definitions(issuetrace_desktop PRIVATE
         ISSUETRACE_APP_VERSION="${PROJECT_VERSION}"
     )
     if(MINGW)
@@ -230,7 +241,7 @@ if(ISSUETRACE_BUILD_DESKTOP)
             }
         ]=] ISSUETRACE_MINGW_HAS_STACK_PROTECTOR_RUNTIME)
         if(NOT ISSUETRACE_MINGW_HAS_STACK_PROTECTOR_RUNTIME)
-            target_link_libraries(IssueTrace PRIVATE ssp)
+            target_link_libraries(issuetrace_desktop PUBLIC ssp)
         endif()
     endif()
     set_target_properties(IssueTrace PROPERTIES
@@ -242,7 +253,8 @@ if(ISSUETRACE_BUILD_DESKTOP)
         MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
         MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
     )
-    qt_add_qml_module(IssueTrace
+    qt_add_qml_module(issuetrace_desktop
+        NO_PLUGIN
         URI IssueTrace
         VERSION 1.0
         OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/qml/IssueTrace"
@@ -255,15 +267,20 @@ if(ISSUETRACE_BUILD_DESKTOP)
             qml/TimeDashboardDialog.qml
             qml/TimeSessionsDialog.qml
             qml/IssueDetailsDialog.qml
+            qml/ManagementFilters.qml
             qml/IssueInbox.qml
             qml/IssueEditorList.qml
             qml/TimelineComposer.qml
             qml/TimelineList.qml
             qml/MaterialImportDialog.qml
+            qml/RelayConnectionFields.qml
+            qml/RelayInboxDialog.qml
+            qml/RelayReturnDialog.qml
+            qml/ReturnEvidenceDialog.qml
             qml/MaterialArchiveDialog.qml
             qml/TrashDialog.qml
     )
-    qt_add_resources(IssueTrace issuetrace_resources
+    qt_add_resources(issuetrace_desktop issuetrace_resources
         PREFIX "/issuetrace"
         BASE "${CMAKE_CURRENT_SOURCE_DIR}"
         FILES
@@ -271,15 +288,37 @@ if(ISSUETRACE_BUILD_DESKTOP)
             resources/templates/forms/default-issue.json
             resources/templates/summaries/default-summary.md
     )
-    target_link_libraries(IssueTrace PRIVATE
+    target_link_libraries(issuetrace_desktop PUBLIC
         issuetrace_local
         Qt6::Core
         Qt6::Gui
         Qt6::Qml
         Qt6::Quick
+        Qt6::Network
         Qt6::QuickControls2
         Qt6::Widgets
     )
+    add_executable(issuetrace_issue_groups_tests tests/issue_groups_tests.cpp src/app/issue_groups.cpp)
+    target_link_libraries(issuetrace_issue_groups_tests PRIVATE issuetrace_local)
+    issuetrace_enable_test_assertions(issuetrace_issue_groups_tests)
+    add_test(NAME issuetrace_issue_groups_tests COMMAND issuetrace_issue_groups_tests)
+
+    add_executable(issuetrace_worklists_tests tests/worklists_tests.cpp src/app/worklists.cpp)
+    target_link_libraries(issuetrace_worklists_tests PRIVATE issuetrace_local)
+    issuetrace_enable_test_assertions(issuetrace_worklists_tests)
+    add_test(NAME issuetrace_worklists_tests COMMAND issuetrace_worklists_tests)
+
+    add_executable(issuetrace_team_tasks_tests tests/team_tasks_tests.cpp
+        src/app/team_tasks.cpp src/app/draft_buffer.cpp)
+    target_link_libraries(issuetrace_team_tasks_tests PRIVATE issuetrace_local)
+    issuetrace_enable_test_assertions(issuetrace_team_tasks_tests)
+    add_test(NAME issuetrace_team_tasks_tests COMMAND issuetrace_team_tasks_tests)
+
+    add_executable(issuetrace_dashboard_tests tests/dashboard_tests.cpp src/app/time_dashboard.cpp)
+    target_link_libraries(issuetrace_dashboard_tests PRIVATE issuetrace_local)
+    issuetrace_enable_test_assertions(issuetrace_dashboard_tests)
+    add_test(NAME issuetrace_dashboard_tests COMMAND issuetrace_dashboard_tests)
+
     add_executable(issuetrace_form_template_tests
         tests/form_template_tests.cpp
         src/app/form_template.cpp
@@ -315,80 +354,48 @@ if(ISSUETRACE_BUILD_DESKTOP)
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/local_cli_integration.cmake")
         find_package(Python3 QUIET COMPONENTS Interpreter)
         if(Python3_Interpreter_FOUND)
+            add_test(NAME issuetrace_desktop_startup COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/desktop_startup.py" $<TARGET_FILE:IssueTrace> "${PROJECT_VERSION}")
             add_test(NAME issuetrace_local_ai_integration COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/local_ai_integration.py" $<TARGET_FILE:issuetrace-cli>)
             set_tests_properties(issuetrace_local_ai_integration PROPERTIES TIMEOUT 30)
+            add_executable(issuetrace_inbox_probe tests/inbox_probe.cpp src/app/relay_inbox.cpp)
+            target_link_libraries(issuetrace_inbox_probe PRIVATE issuetrace_local Qt6::Network)
+            add_test(NAME issuetrace_relay_inbox COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/relay_inbox.py" $<TARGET_FILE:issuetrace_inbox_probe>
+                $<TARGET_FILE:issuetrace_ui_smoke>)
+            add_test(NAME issuetrace_workspace_recovery COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/workspace_recovery.py" $<TARGET_FILE:issuetrace-cli>)
+            set_tests_properties(issuetrace_workspace_recovery PROPERTIES TIMEOUT 90)
+            add_test(NAME issuetrace_desk_load COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/desk_load.py" $<TARGET_FILE:issuetrace_ui_smoke>)
+            set_tests_properties(issuetrace_desk_load PROPERTIES TIMEOUT 90)
+            add_test(NAME issuetrace_relay_material_import COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/relay_material_import.py" $<TARGET_FILE:issuetrace-cli>)
         endif()
-        add_test(NAME issuetrace_material_import_smoke
-            COMMAND "${CMAKE_COMMAND}" -E env
-                QT_QPA_PLATFORM=offscreen
-                ISSUETRACE_WORKSPACE=${CMAKE_CURRENT_BINARY_DIR}/material-import-workspace
-                ISSUETRACE_TEST_CLI=$<TARGET_FILE:issuetrace-cli>
-                $<TARGET_FILE:IssueTrace> --verify-material-import)
-        set_tests_properties(issuetrace_material_import_smoke PROPERTIES TIMEOUT 15)
-        add_test(NAME issuetrace_ui_scroll_smoke
-            COMMAND "${CMAKE_COMMAND}" -E env
-                QT_QPA_PLATFORM=offscreen
-                ISSUETRACE_WORKSPACE=${CMAKE_CURRENT_BINARY_DIR}/ui-scroll-workspace
-                $<TARGET_FILE:IssueTrace> --verify-scroll-layout
-        )
-        set_tests_properties(issuetrace_ui_scroll_smoke PROPERTIES TIMEOUT 15)
-        add_test(NAME issuetrace_ui_status_refresh_smoke
-            COMMAND "${CMAKE_COMMAND}" -E env
-                QT_QPA_PLATFORM=offscreen
-                ISSUETRACE_WORKSPACE=${CMAKE_CURRENT_BINARY_DIR}/ui-status-workspace
-                $<TARGET_FILE:IssueTrace> --verify-status-refresh
-        )
-        set_tests_properties(issuetrace_ui_status_refresh_smoke PROPERTIES TIMEOUT 15)
-        add_test(NAME issuetrace_custom_reminder_smoke
-            COMMAND "${CMAKE_COMMAND}" -E env
-                QT_QPA_PLATFORM=offscreen
-                ISSUETRACE_WORKSPACE=${CMAKE_CURRENT_BINARY_DIR}/custom-reminder-workspace
-                $<TARGET_FILE:IssueTrace> --verify-custom-reminder
-        )
-        set_tests_properties(issuetrace_custom_reminder_smoke PROPERTIES TIMEOUT 15)
-        add_test(NAME issuetrace_description_image_smoke
-            COMMAND "${CMAKE_COMMAND}" -E env
-                QT_QPA_PLATFORM=offscreen
-                ISSUETRACE_WORKSPACE=${CMAKE_CURRENT_BINARY_DIR}/description-image-workspace
-                $<TARGET_FILE:IssueTrace> --verify-description-image
-        )
-        set_tests_properties(issuetrace_description_image_smoke PROPERTIES TIMEOUT 15)
-        add_test(NAME issuetrace_timeline_edit_smoke
-            COMMAND "${CMAKE_COMMAND}" -E env
-                QT_QPA_PLATFORM=offscreen
-                ISSUETRACE_WORKSPACE=${CMAKE_CURRENT_BINARY_DIR}/timeline-edit-workspace
-                $<TARGET_FILE:IssueTrace> --verify-timeline-edit
-        )
-        set_tests_properties(issuetrace_timeline_edit_smoke PROPERTIES TIMEOUT 15)
-        add_test(NAME issuetrace_tracked_duration_edit_smoke
-            COMMAND "${CMAKE_COMMAND}" -E env
-                QT_QPA_PLATFORM=offscreen
-                ISSUETRACE_WORKSPACE=${CMAKE_CURRENT_BINARY_DIR}/tracked-duration-workspace
-                $<TARGET_FILE:IssueTrace> --verify-tracked-duration-edit
-        )
-        set_tests_properties(issuetrace_tracked_duration_edit_smoke PROPERTIES TIMEOUT 15)
-        add_test(NAME issuetrace_explicit_metadata_save_smoke
-            COMMAND "${CMAKE_COMMAND}" -E env
-                QT_QPA_PLATFORM=offscreen
-                ISSUETRACE_WORKSPACE=${CMAKE_CURRENT_BINARY_DIR}/metadata-save-workspace
-                $<TARGET_FILE:IssueTrace> --verify-explicit-metadata-save
-        )
-        set_tests_properties(issuetrace_explicit_metadata_save_smoke PROPERTIES TIMEOUT 15)
-        add_test(NAME issuetrace_lifecycle_calendar_smoke
-            COMMAND "${CMAKE_COMMAND}" -E env
-                QT_QPA_PLATFORM=offscreen
-                ISSUETRACE_WORKSPACE=${CMAKE_CURRENT_BINARY_DIR}/lifecycle-calendar-workspace
-                $<TARGET_FILE:IssueTrace> --verify-lifecycle-calendar
-        )
-        set_tests_properties(issuetrace_lifecycle_calendar_smoke PROPERTIES TIMEOUT 15)
-        add_test(NAME issuetrace_two_pane_navigation_smoke
-            COMMAND "${CMAKE_COMMAND}" -E env
-                QT_QPA_PLATFORM=offscreen
-                ISSUETRACE_WORKSPACE=${CMAKE_CURRENT_BINARY_DIR}/two-pane-navigation-workspace
-                $<TARGET_FILE:IssueTrace> --verify-two-pane-navigation
-        )
-        set_tests_properties(issuetrace_two_pane_navigation_smoke PROPERTIES TIMEOUT 15)
+        add_executable(issuetrace_ui_smoke tests/ui_smoke.cpp)
+        target_link_libraries(issuetrace_ui_smoke PRIVATE issuetrace_desktop)
+        add_dependencies(issuetrace_ui_smoke issuetrace-cli)
+        function(issuetrace_ui_test name scenario)
+            add_test(NAME issuetrace_${name}_smoke
+                COMMAND issuetrace_ui_smoke --verify-${scenario})
+            set_tests_properties(issuetrace_${name}_smoke PROPERTIES
+                ENVIRONMENT "QT_QPA_PLATFORM=offscreen;ISSUETRACE_TEST_CLI=$<TARGET_FILE:issuetrace-cli>"
+                TIMEOUT 20)
+        endfunction()
+        issuetrace_ui_test(material_import material-import)
+        issuetrace_ui_test(ui_scroll scroll-layout)
+        issuetrace_ui_test(ui_status_refresh status-refresh)
+        issuetrace_ui_test(custom_reminder custom-reminder)
+        issuetrace_ui_test(worklist_sidebar worklist-sidebar)
+        issuetrace_ui_test(team_tasks team-tasks)
+        issuetrace_ui_test(return_evidence return-evidence)
+        issuetrace_ui_test(description_image description-image)
+        issuetrace_ui_test(timeline_edit timeline-edit)
+        issuetrace_ui_test(tracked_duration_edit tracked-duration-edit)
+        issuetrace_ui_test(explicit_metadata_save explicit-metadata-save)
+        issuetrace_ui_test(lifecycle_calendar lifecycle-calendar)
+        issuetrace_ui_test(two_pane_navigation two-pane-navigation)
     endif()
     if(WIN32)
         set(issuetrace_runtime_destination ".")

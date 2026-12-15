@@ -26,6 +26,8 @@ int main() {
     event.accept(1, "A", 15, 30);
     event.setEffort(2, "A", 17, 6);
     event.propose(3, "A", "B", 18, 29);
+    require(event.deadlines(10).earliest() == 29);
+    require(!event.followups(28, 10).offerOverdue && event.followups(29, 10).offerOverdue);
     require(event.followups(30, 10).offerOverdue);
     require(event.followups(30, 10).checkpointOverdue);
     require(event.stages().size() == 1 && event.stages().back().owner == "A");
@@ -41,10 +43,12 @@ int main() {
     require(event.stages()[1].owner == "B" && event.stages()[1].endedAt == 41);
     require(event.stages()[2].owner == "A" && event.stages()[2].endedAt == 45);
     require(!event.followups(100, 10).checkpointOverdue);
+    require(!event.deadlines(10).earliest());
     require(event.conclusion() == "Verified");
 
     Workflow expired("triage", 10);
     expired.propose(0, "reporter", "A", 10, 12);
+    require(expired.deadlines(10).earliest() == 20);
     require(expired.activeOffer(11) != nullptr);
     require(expired.activeOffer(12) == nullptr && !expired.followups(12, 10).offerOverdue);
     rejects([&] { expired.accept(1, "A", 12, 30); });

@@ -2,18 +2,20 @@
 
 Relay 是独立的团队事件箱。它提供团队 Web、JSON API 和 CLI，同一个事件可以由多位成员接力处理。每次状态变更和进展跟随事件写入 SQLite，记录操作者、服务时间与版本。个人 Desk 工作区继续保存在个人设备上。
 
+运行包内请打开 `docs/user-manual.md`，也可阅读[在线用户手册](https://github.com/MengdlMole/IssueTrace/blob/main/docs/user-manual.md)。新团队可直接使用包内 `examples/init_team.py` 生成首次配置。
+
 ## 选择运行包
 
-从 [GitHub Releases](https://github.com/MengdlMole/IssueTrace/releases) 选择 Relay 版本。以下以 `0.4.3` 为例。服务只需在团队选定的主机上运行一份，成员通过浏览器访问。每个 Relay 实例对应一个团队。
+从 [GitHub Releases](https://github.com/MengdlMole/IssueTrace/releases) 选择 Relay 版本。以下以 `1.0.0` 为例。服务只需在团队选定的主机上运行一份，成员通过浏览器访问。每个 Relay 实例对应一个团队。
 
 若版本仍处于草稿阶段，请由有仓库写权限的维护者下载并分发归档及对应的 `.sha256` 文件。
 
 | 服务主机 | 归档 | 运行依赖 |
 |---|---|---|
-| Windows 11 x64 | `IssueTrace-Relay-0.4.3-windows-x86_64.zip` | 系统 UCRT 和 CNG，包内已编译 SQLite |
-| Ubuntu 24.04 x64 | `IssueTrace-Relay-0.4.3-linux-x86_64.tar.gz` | 系统 SQLite 与 OpenSSL 3 |
-| Ubuntu 24.04 arm64 | `IssueTrace-Relay-0.4.3-linux-arm64.tar.gz` | 系统 SQLite 与 OpenSSL 3 |
-| macOS Apple Silicon | `IssueTrace-Relay-0.4.3-macos-arm64.tar.gz` | 系统 SQLite 与 CommonCrypto |
+| Windows 11 x64 | `IssueTrace-Relay-1.0.0-windows-x86_64.zip` | 系统 UCRT 和 CNG，包内已编译 SQLite |
+| Ubuntu 24.04 x64 | `IssueTrace-Relay-1.0.0-linux-x86_64.tar.gz` | 系统 SQLite 与 OpenSSL 3 |
+| Ubuntu 24.04 arm64 | `IssueTrace-Relay-1.0.0-linux-arm64.tar.gz` | 系统 SQLite 与 OpenSSL 3 |
+| macOS Apple Silicon | `IssueTrace-Relay-1.0.0-macos-arm64.tar.gz` | 系统 SQLite 与 CommonCrypto |
 
 启动服务和使用 Web 界面只需表中依赖。使用团队 CLI 时另准备 Python 3.8+。
 
@@ -91,11 +93,7 @@ $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
 try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
 $token = [BitConverter]::ToString($bytes).Replace('-', '').ToLowerInvariant()
 $sha256 = [System.Security.Cryptography.SHA256]::Create()
-try {
-    $hash = [BitConverter]::ToString(
-        $sha256.ComputeHash([Text.Encoding]::ASCII.GetBytes($token))
-    ).Replace('-', '').ToLowerInvariant()
-} finally { $sha256.Dispose() }
+try { $hash = [BitConverter]::ToString($sha256.ComputeHash([Text.Encoding]::ASCII.GetBytes($token))).Replace('-', '').ToLowerInvariant() } finally { $sha256.Dispose() }
 Write-Output "原始令牌 $token"
 Write-Output "配置哈希 $hash"
 Remove-Variable token, hash, bytes
@@ -112,28 +110,24 @@ Remove-Variable token, hash, bytes
 打开 PowerShell，校验、解压并创建数据目录：
 
 ```powershell
-$archive = 'IssueTrace-Relay-0.4.3-windows-x86_64.zip'
+$archive = 'IssueTrace-Relay-1.0.0-windows-x86_64.zip'
 $expected = ((Get-Content -LiteralPath "$archive.sha256" -Raw).Trim() -split '\s+')[0]
 $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
 if ($actual -ne $expected) { throw 'Relay SHA-256 不匹配' }
 Expand-Archive -LiteralPath $archive -DestinationPath .
 
-$app = (Resolve-Path '.\IssueTrace-Relay-0.4.3-windows-x86_64').Path
+$app = (Resolve-Path '.\IssueTrace-Relay-1.0.0-windows-x86_64').Path
 $data = Join-Path $env:LOCALAPPDATA 'IssueTrace\Relay'
 New-Item -ItemType Directory -Path $data -Force | Out-Null
 $members = Join-Path $data 'members.json'
-if (-not (Test-Path -LiteralPath $members)) {
-    Copy-Item -LiteralPath (Join-Path $app 'config.example.json') -Destination $members
-}
+if (-not (Test-Path -LiteralPath $members)) { Copy-Item -LiteralPath (Join-Path $app 'config.example.json') -Destination $members }
 notepad.exe $members
 ```
 
 保存配置后，在同一窗口运行：
 
 ```powershell
-& (Join-Path $app 'bin\issuetrace-relay.exe') `
-    (Join-Path $data 'relay.sqlite3') $members `
-    (Join-Path $app 'share\issuetrace-relay') 8400
+& (Join-Path $app 'bin\issuetrace-relay.exe') (Join-Path $data 'relay.sqlite3') $members (Join-Path $app 'share\issuetrace-relay') 8400
 ```
 
 该窗口保持运行，按 Ctrl+C 停止。在另一窗口用 `Invoke-RestMethod http://127.0.0.1:8400/health` 检查。部署到常开主机时，可在任务计划程序中设为登录时启动，使用同一账号、程序绝对路径和上面四个启动参数。参数有空格时分别用双引号括起。
@@ -151,8 +145,8 @@ sudo apt-get install libsqlite3-0 libssl3t64
 
 ```sh
 case "$(uname -m)" in
-    x86_64) archive=IssueTrace-Relay-0.4.3-linux-x86_64.tar.gz ;;
-    aarch64|arm64) archive=IssueTrace-Relay-0.4.3-linux-arm64.tar.gz ;;
+    x86_64) archive=IssueTrace-Relay-1.0.0-linux-x86_64.tar.gz ;;
+    aarch64|arm64) archive=IssueTrace-Relay-1.0.0-linux-arm64.tar.gz ;;
     *) printf '当前架构没有对应的 Relay 包\n' >&2; exit 1 ;;
 esac
 sha256sum -c "$archive.sha256" && tar -xzf "$archive"
@@ -167,8 +161,7 @@ chmod 600 "$data/members.json"
 编辑 `$data/members.json`，保存后从当前终端启动：
 
 ```sh
-"$app/bin/issuetrace-relay" "$data/relay.sqlite3" \
-  "$data/members.json" "$app/share/issuetrace-relay" 8400
+"$app/bin/issuetrace-relay" "$data/relay.sqlite3" "$data/members.json" "$app/share/issuetrace-relay" 8400
 ```
 
 用另一终端运行 `curl -fsS http://127.0.0.1:8400/health`。安装 `curl` 或使用浏览器即可检查该地址。
@@ -180,15 +173,12 @@ chmod 600 "$data/members.json"
 首次安装时，可以用下列命令准备账号和目录。这里沿用上一节已经填好配置的 `$app` 和 `$data`。已有服务账号或部署目录时，使用其现有配置。
 
 ```sh
-sudo useradd --system --user-group --home-dir /var/lib/issuetrace-relay \
-  --shell /usr/sbin/nologin issuetrace-relay
+sudo useradd --system --user-group --home-dir /var/lib/issuetrace-relay --shell /usr/sbin/nologin issuetrace-relay
 sudo install -d -o issuetrace-relay -g issuetrace-relay -m 0700 /var/lib/issuetrace-relay
 sudo install -d -m 0755 /opt/issuetrace-relay
 sudo cp -a "$app" /opt/issuetrace-relay/current
-sudo install -o issuetrace-relay -g issuetrace-relay -m 0600 \
-  "$data/members.json" /var/lib/issuetrace-relay/members.json
-sudo install -m 0644 "$app/examples/issuetrace-relay.service.example" \
-  /etc/systemd/system/issuetrace-relay.service
+sudo install -o issuetrace-relay -g issuetrace-relay -m 0600 "$data/members.json" /var/lib/issuetrace-relay/members.json
+sudo install -m 0644 "$app/examples/issuetrace-relay.service.example" /etc/systemd/system/issuetrace-relay.service
 ```
 
 如果先做过本机试用并产生了需要保留的事件，停止试用实例后，按[备份、升级和排查](#备份升级和排查)将其数据库备份恢复到服务数据目录。
@@ -207,7 +197,7 @@ sudo journalctl -u issuetrace-relay.service -n 50 --no-pager
 用 `uname -m` 确认是 `arm64`。从终端执行：
 
 ```sh
-archive=IssueTrace-Relay-0.4.3-macos-arm64.tar.gz
+archive=IssueTrace-Relay-1.0.0-macos-arm64.tar.gz
 shasum -a 256 -c "$archive.sha256" && tar -xzf "$archive"
 app="$PWD/${archive%.tar.gz}"
 data="$HOME/Library/Application Support/IssueTrace Relay"
@@ -221,8 +211,7 @@ open -e "$data/members.json"
 保存成员配置后，在原终端启动：
 
 ```sh
-"$app/bin/issuetrace-relay" "$data/relay.sqlite3" \
-  "$data/members.json" "$app/share/issuetrace-relay" 8400
+"$app/bin/issuetrace-relay" "$data/relay.sqlite3" "$data/members.json" "$app/share/issuetrace-relay" 8400
 ```
 
 用另一终端执行 `curl -fsS http://127.0.0.1:8400/health`。需要登录后常驻时，可用 [`io.issuetrace.relay.plist.example`](examples/io.issuetrace.relay.plist.example) 配置 LaunchAgent。将其中的程序和数据路径替换为绝对路径，再保存到 `~/Library/LaunchAgents/io.issuetrace.relay.plist`。示例随当前用户登录启动，日志保存到数据目录。切换到 LaunchAgent 前先停止终端中的实例。
@@ -255,14 +244,11 @@ launchctl print "gui/$(id -u)/io.issuetrace.relay"
 默认只监听服务主机的 `127.0.0.1`。在启动命令末尾加 `--listen IP` 可直连局域网网卡。将示例里的 IP 换成服务器的实际网卡地址，然后在另一台设备打开 `http://192.168.1.50:8400`。
 
 ```powershell
-& (Join-Path $app 'bin\issuetrace-relay.exe') `
-  (Join-Path $data 'relay.sqlite3') $members (Join-Path $app 'share\issuetrace-relay') `
-  8400 --listen 192.168.1.50
+& (Join-Path $app 'bin\issuetrace-relay.exe') (Join-Path $data 'relay.sqlite3') $members (Join-Path $app 'share\issuetrace-relay') 8400 --listen 192.168.1.50
 ```
 
 ```sh
-"$app/bin/issuetrace-relay" "$data/relay.sqlite3" "$data/members.json" \
-  "$app/share/issuetrace-relay" 8400 --listen 192.168.1.50
+"$app/bin/issuetrace-relay" "$data/relay.sqlite3" "$data/members.json" "$app/share/issuetrace-relay" 8400 --listen 192.168.1.50
 ```
 
 如果系统防火墙阻挡访问，需允许获准网段访问该 TCP 端口。`--listen 0.0.0.0` 会监听所有 IPv4 网卡。IPv6 地址直接传给参数，浏览器 URL 使用方括号。直连 HTTP 不加密访问密钥和材料，适用于可信内网。需要加密时使用下文的 HTTPS 反向代理。团队 CLI 通过内网 IP 使用 HTTP 时，加上 `--allow-http --url http://192.168.1.50:8400`。
@@ -299,6 +285,10 @@ caddy run --config Caddyfile --adapter caddyfile
 2. 升级时停止 Relay，将新版解压到另一个程序目录，改用新二进制和对应的 `share/issuetrace-relay`，继续使用原 SQLite 数据库。
 3. 启动后检查 `/health`、成员登录和旧事件详情。恢复时先停机，使用备份数据库和相应版本的程序启动。若回退到旧版，请使用升级前的备份。
 
+使用数据库结构 v4 的构建首次打开旧库时，会在事务内按历史操作生成 `event_current` 表，并建立筛选索引。请预留数据库和 WAL 增长的磁盘空间，等待服务启动完成。若历史操作的修订号不一致，升级会回滚并报告对应事件 ID。请保留原库及错误输出，先核对备份，避免手工修改历史或强行调整 `user_version`。
+
+列表、报表和导出直接读取当前状态。事件详情仍从历史记录还原。每次提交、流转、分类或上传材料时，Relay 在同一事务内写入当前状态和历史。停留时长和跟催按查询时刻计算。不要在 Relay 运行期间直接修改底层数据表。
+
 | 现象 | 检查项 |
 |---|---|
 | 启动提示成员配置无效 | JSON 是否为 UTF-8、占位值是否全部替换、ID 和令牌哈希是否有重复、是否至少保留一位人工成员 |
@@ -319,7 +309,9 @@ caddy run --config Caddyfile --adapter caddyfile
 
 ### 下载材料到本地处理
 
-认领事件后，打开详情页，点击 **下载处理材料**。当前处理人可以下载，结案后由最后一位处理人下载。将 `IssueTrace-Relay-<事件ID>-r<修订号>.zip` 解压到本地工作目录，从 `event.md` 开始处理。在 Obsidian 中直接打开 Markdown，也可以在 Desk 中新建本地事件，再用材料导入入口添加这两个 Markdown 文件。
+认领事件后，打开详情页，点击 **下载处理材料**。当前处理人可以下载，结案后由最后一位处理人下载。使用 Desk 时，选择 **工具 → 导入 Relay 事件…** 并打开原始 ZIP。再次导入新版会追加团队记录，个人笔记不会自动回传。使用 Obsidian 时，将 `IssueTrace-Relay-<事件ID>-r<修订号>.zip` 解压到本地工作目录，从 `event.md` 开始处理。
+
+服务首次启动会在数据库中生成稳定的 `instanceId`，可通过已认证的 `GET /api/v1/capabilities` 查看。更换端口、移动数据库、备份恢复都保留该标识。克隆同一数据库的两个服务会被 Desk 视为同一来源，独立团队请分别初始化数据库。
 
 当前处理人可在详情页的 **处理材料** 选择文件和类型后上传。单文件最多 20 MiB，单事件最多 100 个文件且合计最多 60 MiB。上传会生成一条事件记录并更新修订号。同一团队的成员可以在详情页查看和单独下载材料，接力后材料仍随事件保留。文件与事件一起保存在 SQLite。新版会升级数据库结构，回退旧版时请恢复升级前的数据库备份。
 
@@ -327,7 +319,7 @@ caddy run --config Caddyfile --adapter caddyfile
 
 | 文件或目录 | 内容 |
 |---|---|
-| `manifest.json` | 格式标识 `issuetrace.relay-material`、格式版本 `1`、Relay 事件 ID、修订号、分组和人员 ID、状态、标签、时间和文件映射 |
+| `manifest.json` | 格式标识 `issuetrace.relay-material`、版本 `1`、实例 ID、事件 ID、修订号、分组和人员 ID 及名称、状态、标签、描述、最新进展、结论、时间和文件映射 |
 | `event.md` | 事件信息、描述、最新进展、结论，以及可供本地编辑的「本地补充」章节 |
 | `timeline.md` | 按发生顺序排列的接力阶段、各阶段耗时和操作记录 |
 | `attachment/` | 已上传的截图和普通附件，可继续在本地补充 |
@@ -394,23 +386,49 @@ py -3 .\bin\issuetrace-relay-cli list --followup
 
 ```sh
 ./bin/issuetrace-relay-cli show 42
-printf '%s' '{"type":"claim","revision":0,"checkpointMinutes":120}' |
-  ./bin/issuetrace-relay-cli act 42
+printf '%s' '{"type":"claim","revision":0,"checkpointMinutes":120}' | ./bin/issuetrace-relay-cli act 42
 ```
 
 PowerShell 中的等效操作：
 
 ```powershell
 py -3 .\bin\issuetrace-relay-cli show 42
-@{ type = 'claim'; revision = 0; checkpointMinutes = 120 } |
-    ConvertTo-Json -Compress | py -3 .\bin\issuetrace-relay-cli act 42
+@{ type = 'claim'; revision = 0; checkpointMinutes = 120 } | ConvertTo-Json -Compress | py -3 .\bin\issuetrace-relay-cli act 42
 ```
 
 用完 CLI 后，在 Linux 或 macOS 运行 `unset ISSUETRACE_RELAY_TOKEN`，在 PowerShell 运行 `Remove-Item Env:ISSUETRACE_RELAY_TOKEN`。
 
 API 的成员、分组与标签查询是 `GET /api/v1/context`。事件列表、创建和详情使用 `GET/POST /api/v1/events` 与 `GET /api/v1/events/{id}`。处理操作使用 `POST /api/v1/events/{id}/actions`，传入 `type` 与当前 `revision`。列表返回 `nextBefore` 时可用 `?before=...` 加载下一页。旧客户端仍可提交 `queue`，旧版 CLI 参数 `--queue` 仍可使用。
 
+Desk 通过 `GET /api/v1/capabilities` 的 `inboxViews` 判断收件箱支持情况。`GET /api/v1/events?inbox=available` 列出可公开认领的事件，`inbox=incoming` 列出邀请当前认证成员接手的事件。筛选在分页前执行，仅用于列表。未认领事件的邀请过期后回到公共池。已有处理人的移交逾期仍可接受，接手前责任人不变。
+
+Desk 确认后向 `POST /api/v1/events/{id}/actions` 发送 `type`（`claim` 或 `accept`）、`revision`、`instanceId` 和 `checkpointMinutes`（1 至 43200 分钟）。提交成功后按新版本取回材料。收到 409 时先刷新，核对当前处理人和版本。
+
 列表查询还支持 `q`、`owner`、`tag`、`group`、`status`、`followup=1`、`sort=created|updated|completed` 和 `order=asc|desc`。`dateField` 使用相同的三个时间字段，范围 `from`（含）和 `until`（不含）使用 Unix 秒。若返回 `nextCursor`，保持其他参数一致并传入 `cursor` 获取下一页。处理材料可通过 `GET /api/v1/events/{id}/material` 下载。
+
+当前处理人也可从新版 Desk 的 **工具 → 回传到 Relay… → 在线回传…** 直接预览提交。在线和离线提交使用同一接口，在线模式会在成功后自动请求最新材料。
+
+当 `GET /api/v1/capabilities` 返回 `deskReturn.receipts=true` 时，在线回传可以携带 `Idempotency-Key`（1 到 128 个可见 ASCII 字符）。此时 POST 返回精简回执，包含事件 ID、版本、状态、处理人、提交人 `submittedBy` 和操作 `operation`，移交另带接手人。未带键的旧客户端继续收到完整事件详情。回传键按提交人隔离，与创建事件的键分开。相同事件、原始请求字节和键可取得首次成功回执，换事件或更改内容复用同一键会返回 409。
+
+响应中断时，Desk 用原键请求一次 `GET /api/v1/events/{id}/desk-return/receipt`，只核对结果，不重复提交。查不到本人对应回执时返回 404，此时原请求可能还在处理中。请先核对事件历史。关闭窗口或退出后不会在后台继续查询。
+
+在线移交、结案需要 `GET /api/v1/capabilities` 的 `deskReturn.onlineActionsV2` 声明对应操作。仍使用 `POST /api/v1/events/{id}/desk-return` 和下文的二进制格式。版本 2 的文件头使用 `text` 替代 `progress`，只用于在线操作。以下示例省略附件字节。
+
+```json
+{"schema":"issuetrace.desk-return","version":2,"instanceId":"0123456789abcdef0123456789abcdef","eventId":12,"revision":3,"operation":"propose","recipient":"bob","offerMinutes":1440,"text":"已排查网关，请检查回调","minutes":35,"attachments":[]}
+```
+
+移交须指定有效接手人和 1 至 43200 分钟的跟催期限。交接说明写入进展，接手前原处理人继续负责。结案使用 `operation=complete`，省略 `recipient` 与 `offerMinutes`，`text` 为结论。以回执版本为准，不能假设一次操作只增加一个版本。正文、工时、附件及最终操作在一个事务内提交，失败全部回滚。
+
+网页的 **Desk 回传** 仅向当前处理人展示。打开事件详情，选择可信的 `.itr` 文件，核对预览后提交。选择文件时只在浏览器中读取内容，提交后进展、可选的当前环节总分钟数、每份附件分别生成流水记录，同一事务提交。团队事件变化后需重新下载材料、导入 Desk 并重新生成回传文件。
+
+`POST /api/v1/events/{id}/desk-return` 使用 `application/octet-stream`，正文为原始文件。首行是 UTF-8 JSON（最多 65536 字节，LF 结尾），随后按清单顺序拼接文件原始字节，合计最多 10 MiB。无附件示例为
+
+```json
+{"schema":"issuetrace.desk-return","version":1,"instanceId":"0123456789abcdef0123456789abcdef","eventId":12,"revision":3,"progress":"已复现","minutes":35,"attachments":[]}
+```
+
+附件项形如 `{"name":"trace.log","kind":"log","size":128}`，类型为 `log` 或 `attachment`。进展必填，最多 16 KiB。省略 `minutes` 保留原工时。成功返回最新详情。403 表示无处理权限，409 表示实例、事件或版本不符。超时后先查询详情，勿擅自修改版本重发。
 
 材料上传使用 `POST /api/v1/events/{id}/attachments?kind=attachment&name=<URL 编码的文件名>`，正文为原始字节，`Content-Type` 为 `application/octet-stream`。日志用 `kind=log`。返回更新后的事件详情。按文件下载使用 `GET /api/v1/events/{id}/attachments/{fileId}`。管理员编辑事件分类使用 `POST /api/v1/events/{id}/classification`，JSON 字段为 `revision`、`group` 和 `tags`。
 
@@ -424,6 +442,8 @@ API 的成员、分组与标签查询是 `GET /api/v1/context`。事件列表、
 | `return` | `group` |
 
 ## 构建和打包
+
+创建草稿可在 GitHub Actions 选择 **IssueTrace release drafts**，分支选 `main`，产品选 `relay` 或 `both`。单独手动运行 Relay packages and release 仅打包。
 
 源码构建需要 CMake 3.24+ 和 C++20。Linux 同时需要 SQLite 和 OpenSSL 3 开发库。Windows 使用 MSYS2 UCRT64 的 MinGW-w64，CMake 下载并校验固定的 SQLite 源码。macOS 使用系统 SDK。HTTP 和 JSON 依赖由 CMake 下载并校验固定版本。Relay 代码采用 GPL-3.0-or-later。运行包附带 cpp-httplib、nlohmann/json 和 Markdown 浏览器组件的开源许可。Markdown 使用随包分发的 [markdown-it 15.0.3](https://www.npmjs.com/package/markdown-it/v/15.0.3)。
 

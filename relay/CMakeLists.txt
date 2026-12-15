@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(IssueTraceRelay VERSION 0.4.3 LANGUAGES C CXX)
+project(IssueTraceRelay VERSION 1.0.0 LANGUAGES C CXX)
 
 add_library(issuetrace_relay_workflow STATIC src/workflow.cpp)
 target_compile_features(issuetrace_relay_workflow PUBLIC cxx_std_20)
@@ -16,7 +16,8 @@ if(WIN32)
     target_include_directories(relay_sqlite PUBLIC "${relay_sqlite_SOURCE_DIR}")
     add_library(SQLite3::SQLite3 ALIAS relay_sqlite)
 else()
-    find_package(SQLite3 REQUIRED)
+    # Stored generated columns in schema v4 require SQLite 3.31 or later.
+    find_package(SQLite3 3.31 REQUIRED)
     if(NOT TARGET SQLite3::SQLite3)
         add_library(SQLite3::SQLite3 ALIAS SQLite::SQLite3)
     endif()
@@ -35,7 +36,8 @@ FetchContent_Declare(relay_json
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE SOURCE_SUBDIR unused)
 FetchContent_MakeAvailable(relay_http relay_json)
 
-add_executable(issuetrace-relay src/server.cpp src/event_store.cpp src/material_export.cpp)
+add_executable(issuetrace-relay src/server.cpp src/http_api.cpp
+    src/team_config.cpp src/authentication.cpp src/event_store.cpp src/material_export.cpp)
 target_include_directories(issuetrace-relay SYSTEM PRIVATE
     "${relay_http_SOURCE_DIR}" "${relay_json_SOURCE_DIR}/single_include")
 target_compile_definitions(issuetrace-relay PRIVATE
@@ -57,7 +59,7 @@ install(PROGRAMS cli/issuetrace-relay-cli DESTINATION bin)
 install(DIRECTORY web/ DESTINATION share/issuetrace-relay)
 install(DIRECTORY examples/ DESTINATION examples)
 install(FILES README.md config.example.json "${CMAKE_CURRENT_SOURCE_DIR}/../LICENSE" DESTINATION .)
-install(FILES docs/ai-integration.md DESTINATION docs)
+install(FILES docs/ai-integration.md "${CMAKE_CURRENT_SOURCE_DIR}/../docs/user-manual.md" DESTINATION docs)
 install(FILES integrations/issuetrace_relay_mcp.py DESTINATION integrations)
 install(FILES skills/issuetrace-relay/SKILL.md DESTINATION skills/issuetrace-relay)
 install(FILES "${relay_http_SOURCE_DIR}/LICENSE" DESTINATION licenses RENAME cpp-httplib.txt)

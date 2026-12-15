@@ -23,6 +23,9 @@ qt_version="$("$qt_prefix/bin/qtpaths" --query QT_VERSION)"
 configure_args=(-S "$repo_dir" -B "$build_dir" -G Ninja
   -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0
   -DISSUETRACE_BUILD_DESKTOP=ON -DCMAKE_PREFIX_PATH="$qt_prefix")
+if test -n "${ISSUETRACE_BUNDLE_IDENTIFIER:-}"; then
+  configure_args+=("-DISSUETRACE_BUNDLE_IDENTIFIER=$ISSUETRACE_BUNDLE_IDENTIFIER")
+fi
 xlsxwriter_source="$build_dir/_deps/libxlsxwriter-src"
 if test -f "$cached_xlsxwriter/License.txt"; then
   configure_args+=("-DFETCHCONTENT_SOURCE_DIR_LIBXLSXWRITER=$cached_xlsxwriter")

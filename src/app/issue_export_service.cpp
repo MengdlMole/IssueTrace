@@ -6,6 +6,8 @@
 #include <QDateTime>
 #include <QFile>
 #include <QHash>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QSaveFile>
 
 #include <algorithm>
@@ -193,6 +195,30 @@ void replaceExportFile(const std::filesystem::path& from,
     }
 }
 
+// Never adopt an existing directory without proof of ownership. Older
+// exports and manually created Obsidian notes must survive name collisions.
+std::filesystem::path exportTarget(const std::filesystem::path& base, const std::string& id) {
+    const auto owner = QString::fromStdString(id);
+    const auto data = QJsonDocument(QJsonObject{{"issueId", owner}}).toJson(QJsonDocument::Compact);
+    for (int i = 0; i < 100; ++i) {
+        auto target = base;
+        if (i) target += " (" + id.substr(0, 8) + (i == 1 ? "" : "-" + std::to_string(i)) + ")";
+        const auto marker = target / ".issuetrace.json";
+        if (!std::filesystem::exists(target) && std::filesystem::create_directory(target)) {
+            QSaveFile file(fromNativePath(marker));
+            if (!file.open(QIODevice::WriteOnly) || file.write(data) != data.size() || !file.commit())
+                throw std::runtime_error("无法写入事件导出目录标识");
+            return target;
+        }
+        if (std::filesystem::is_symlink(target) || !std::filesystem::is_regular_file(marker)) continue;
+        QFile file(fromNativePath(marker));
+        if (file.open(QIODevice::ReadOnly) && file.size() <= 4096 &&
+            QJsonDocument::fromJson(file.readAll()).object().value("issueId").toString() == owner)
+            return target;
+    }
+    throw std::runtime_error("同名目录过多，请改用其他导出路径");
+}
+
 void publishExportDirectory(const std::filesystem::path& staging,
                             const std::filesystem::path& target) {
     // Publish files into their final paths instead of renaming the whole
@@ -210,7 +236,14 @@ void publishExportDirectory(const std::filesystem::path& staging,
     // Write Markdown last so a vault never observes a note before its linked
     // images and attachments are present.
     replaceExportFile(staging / u8"事件记录.md", target / u8"事件记录.md");
-    replaceExportFile(staging / u8"事件总结.md", target / u8"事件总结.md");
+    const auto summary = target / u8"事件总结.md";
+    // QFile::copy never replaces a summary, even if created during export.
+    if (!std::filesystem::exists(summary) &&
+        !QFile::copy(fromNativePath(staging / u8"事件总结.md"), fromNativePath(summary)) &&
+        !std::filesystem::is_regular_file(summary))
+        throw std::runtime_error("无法创建事件总结");
+    if (!std::filesystem::is_regular_file(summary))
+        throw std::runtime_error("事件总结路径不是文件");
 }
 
 }  // namespace
@@ -226,10 +259,7 @@ std::filesystem::path IssueExportService::exportMarkdown(
         .toString(QStringLiteral("yyyyMMddHH")).toUtf8().toStdString();
     const auto folderName = safeExportName(creationPrefix + " " +
         (issue.ticket.empty() ? std::string{} : issue.ticket + "-") + issue.title);
-    const auto target = destinationRoot / std::u8string(folderName.begin(), folderName.end());
-    if (std::filesystem::exists(target) && !std::filesystem::is_directory(target)) {
-        throw std::runtime_error("同名导出目标不是目录，请先手动处理");
-    }
+    const auto base = destinationRoot / std::u8string(folderName.begin(), folderName.end());
     const auto temporary = destinationRoot / (".issuetrace-export-" + issue.id + "-" +
         std::to_string(QDateTime::currentMSecsSinceEpoch()));
     try {
@@ -267,7 +297,7 @@ std::filesystem::path IssueExportService::exportMarkdown(
             record << "### " << formatTime(entry.occurredAt) << " · "
                    << timelineTypeLabel(entry.type).toUtf8().toStdString()
                    << "\n\n" << entry.contentMarkdown << "\n\n";
-            for (const auto& attachment : store.listAttachments(entry.id)) {
+            for (const auto& attachment : entry.attachments) {
                 const auto relative = std::filesystem::path(attachment.relativePath);
                 const auto image = attachment.mimeType.starts_with("image/");
                 const auto category = image ? u8"图片" : u8"附件";
@@ -282,6 +312,7 @@ std::filesystem::path IssueExportService::exportMarkdown(
         writeText(temporary / u8"事件记录.md", record.str());
         writeText(temporary / u8"事件总结.md",
                   renderSummary(store, issue, form, summaryTemplate));
+        const auto target = exportTarget(base, issue.id);
         publishExportDirectory(temporary, target);
         std::filesystem::remove_all(temporary);
         return target;

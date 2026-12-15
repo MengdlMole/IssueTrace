@@ -3,6 +3,9 @@
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QFile>
 #include <QFileInfo>
 #include <QMimeDatabase>
@@ -42,9 +45,7 @@ void saveText(const QString& path, const QString& body) {
     }
 }
 
-QString archiveAttachment(const issuetrace::IssueStore& store,
-                          const issuetrace::Attachment& attachment,
-                          const QDir& staging) {
+QString attachmentPath(const issuetrace::IssueStore& store, const issuetrace::Attachment& attachment) {
     const QDir workspace(QString::fromStdU16String(store.workspaceRoot().u16string()));
     const auto relativeSource = utf8(attachment.relativePath);
     static const QRegularExpression storagePath(
@@ -63,6 +64,14 @@ QString archiveAttachment(const issuetrace::IssueStore& store,
         !actualPath.startsWith(attachmentRoot + u'/')) {
         throw std::runtime_error("归档附件缺失或路径不在工作区附件目录内");
     }
+    return actualPath;
+}
+
+QString archiveAttachment(const issuetrace::IssueStore& store,
+                          const issuetrace::Attachment& attachment,
+                          const QDir& staging) {
+    const auto actualPath = attachmentPath(store, attachment);
+    const QFileInfo source(actualPath);
     const auto displayName = utf8(attachment.originalName);
     const QFileInfo display(displayName);
     const auto suffix = source.suffix().toLower();
@@ -92,6 +101,71 @@ QString typeLabel(const std::string& type) {
 }
 
 }  // namespace
+
+QByteArray returnPayload(const issuetrace::IssueStore& store, const QString& issueId,
+                   const QString& progress, const QString& minutes,
+                   const QStringList& ids, qint64 expectedRevision) {
+    const auto key = issueId.toStdString();
+    const auto link = store.relayLink(key);
+    if (!link || !store.findIssue(key) || (expectedRevision >= 0 && expectedRevision != link->revision))
+        throw std::runtime_error("事件未关联 Relay 或版本已变化，请重新打开");
+    if (progress.trimmed().isEmpty() || progress.contains(QChar::Null) || progress.toUtf8().size() > returnTextLimit)
+        throw std::invalid_argument("请填写进展，最多 16 KiB");
+    QJsonObject header{{"schema", "issuetrace.desk-return"}, {"version", 1},
+        {"instanceId", utf8(link->instanceId)}, {"eventId", qint64(link->eventId)},
+        {"revision", qint64(link->revision)}, {"progress", progress}};
+    if (!minutes.isEmpty()) {
+        bool valid = false;
+        const int value = minutes.toInt(&valid);
+        if (!valid || value < 0 || value > 525600) throw std::invalid_argument("工时应为 0 到 525600 分钟");
+        header.insert("minutes", value);
+    }
+    QJsonArray files;
+    QByteArray payload;
+    auto collect = [&](const auto& attachments) {
+        for (const auto& file : attachments) {
+            if (!ids.contains(utf8(file.id))) continue;
+            const auto name = utf8(file.originalName);
+            if (name.trimmed().isEmpty() || name == "." || name == ".." || name.toUtf8().size() > 180 ||
+                name.contains(QRegularExpression(R"([/\\\x00-\x1f\x7f])")))
+                throw std::invalid_argument("附件名不符合 Relay 要求，请先重命名");
+            if (file.byteSize <= 0 || file.byteSize > 10 * 1024 * 1024 - payload.size())
+                throw std::invalid_argument("附件不能为空，合计上限 10 MiB");
+            QFile input(attachmentPath(store, file));
+            if (!input.open(QIODevice::ReadOnly)) throw std::runtime_error("无法读取附件");
+            const auto data = input.read(file.byteSize + 1);
+            if (data.size() != file.byteSize ||
+                QCryptographicHash::hash(data, QCryptographicHash::Sha256).toHex().toStdString() != file.sha256)
+                throw std::runtime_error("附件校验失败");
+            files.append(QJsonObject{{"name", name}, {"size", qint64(data.size())},
+                {"kind", name.endsWith(".log", Qt::CaseInsensitive) ? "log" : "attachment"}});
+            payload.append(data);
+        }
+    };
+    if (ids.size() > 100) throw std::invalid_argument("最多选择 100 个附件");
+    if (!ids.isEmpty()) {
+        collect(store.listDescriptionAttachments(key));
+        for (const auto& row : store.listTimelineEntries(key)) collect(row.attachments);
+    }
+    if (files.size() != ids.size()) throw std::invalid_argument("所选附件重复或不属于当前事件");
+    header.insert("attachments", files);
+    const auto json = QJsonDocument(header).toJson(QJsonDocument::Compact);
+    if (json.size() > 65536) throw std::invalid_argument("请缩短进展或减少附件");
+    return json + '\n' + payload;
+}
+
+void prepareReturn(const issuetrace::IssueStore& store, const QString& issueId,
+                   const QString& destination, const QString& progress, const QString& minutes,
+                   const QStringList& ids, qint64 expectedRevision) {
+    const auto payload = returnPayload(store, issueId, progress, minutes, ids, expectedRevision);
+    QFile output(destination);
+    if (!output.open(QIODevice::WriteOnly | QIODevice::NewOnly, QFileDevice::ReadOwner | QFileDevice::WriteOwner))
+        throw std::runtime_error("无法创建回传文件，请选择未使用的文件名");
+    if (output.write(payload) != payload.size() || !output.flush()) {
+        output.remove();
+        throw std::runtime_error("回传文件写入失败");
+    }
+}
 
 std::filesystem::path nativePath(const QString& path) {
     return std::filesystem::path(path.toStdU16String());
@@ -189,7 +263,7 @@ QString archiveIssue(const issuetrace::IssueStore& store, const QString& issueId
     for (const auto& entry : entries) {
         timeline += QStringLiteral("## %1 · %2\n\n%3\n\n").arg(
             localTime(entry.occurredAt), typeLabel(entry.type), utf8(entry.contentMarkdown));
-        for (const auto& attachment : store.listAttachments(entry.id)) {
+        for (const auto& attachment : entry.attachments) {
             timeline += archiveAttachment(store, attachment, staging);
         }
     }

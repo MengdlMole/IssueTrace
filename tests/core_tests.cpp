@@ -113,6 +113,44 @@ void testIssueStoreCrudAndPersistence() {
     std::int64_t expectedStatusChangedAt{};
     std::int64_t expectedRemindAt{};
     {
+        issuetrace::IssueStore inbox(root / "inbox-test");
+        const issuetrace::RelayLink source{std::string(32, 'a'), 123, 2};
+        issuetrace::IssueDraft draft;
+        draft.title = "收件箱测试";
+        const auto imported = inbox.importRelay(source, draft, "进展", {});
+        const auto lookup = [&] { return inbox.localRelayIssue(source.instanceId, source.eventId); };
+        assert(lookup() && !lookup()->deleted && lookup()->revision == 2);
+        std::vector<std::int64_t> many(501, 999);
+        many.back() = source.eventId;
+        const auto states = inbox.relayInboxStates(source.instanceId, many);
+        assert(states.size() == 1 && states.at(source.eventId).link.issueId == imported.issueId);
+        issuetrace::IssueQuery linked;
+        linked.quickView = "relay";
+        linked.scope = "id";
+        linked.terms = {"#123"};
+        const auto linkedRows = inbox.searchIssues(linked);
+        assert(linkedRows.size() == 1 && linkedRows.front().relayEventId == 123);
+        linked.terms = {"#12"};
+        assert(inbox.searchIssues(linked).empty());
+        for (int index = 0; index < 7; ++index)
+            static_cast<void>(inbox.createTimelineEntry(imported.issueId, "progress",
+                "进展 " + std::to_string(index) + std::string(300, '!')));
+        const auto preview = inbox.previewTimeline(imported.issueId, true);
+        assert(preview.size() == 5 && preview.front().contentMarkdown.starts_with("进展 6"));
+        assert(preview.front().contentMarkdown.size() == 244);
+        assert(preview.back().contentMarkdown.starts_with("进展 2"));
+        assert(!inbox.localRelayIssue(std::string(32, 'b'), source.eventId));
+        inbox.softDeleteIssue(imported.issueId);
+        assert(lookup() && lookup()->deleted);
+        assert(inbox.previewTimeline(imported.issueId, false).empty());
+        inbox.restoreIssue(imported.issueId);
+        assert(lookup() && !lookup()->deleted);
+        inbox.softDeleteIssue(imported.issueId);
+        inbox.permanentlyDeleteIssue(imported.issueId);
+        assert(!lookup());
+    }
+    std::filesystem::remove_all(root / "inbox-test");
+    {
         issuetrace::IssueStore store(root);
         const auto created = store.createIssue("支付接口偶发超时", "张三");
         id = created.id;
@@ -133,6 +171,17 @@ void testIssueStoreCrudAndPersistence() {
             assert(store.listTimelineEntries(id).empty());
             const auto directory = root / "attachments" / id;
             assert(!std::filesystem::exists(directory) || std::filesystem::is_empty(directory));
+            issuetrace::IssueDraft draft;
+            draft.title = "图片失败时整单回滚";
+            rejected = false;
+            try {
+                static_cast<void>(store.createIssue(draft, batch));
+            } catch (const std::invalid_argument&) {
+                rejected = true;
+            }
+            assert(rejected && store.listIssues().size() == 1 && store.listDeletedIssues().empty());
+            for (const auto& file : std::filesystem::recursive_directory_iterator(root / "attachments"))
+                assert(!file.is_regular_file());
         }
         assert(created.status == "pending");
         assert(created.statusChangedAt > 0);
@@ -265,8 +314,12 @@ void testIssueStoreCrudAndPersistence() {
         assert(store.listTimelineEntries(id).size() == 2);
         assert(store.currentProgress(id) == "已定位到连接池耗尽");
         const auto correctedOccurredAt = note.occurredAt - 3'600'000;
+        store.saveEntryDraft(note.id, "未保存的内容");
+        assert(store.entryDrafts().at(note.id) == "未保存的内容");
+        assert(store.listTimelineEntries(id).back().contentMarkdown == "先检查数据库连接数");
         store.updateTimelineEntry(note.id, "progress", "正在检查连接池",
-                                  correctedOccurredAt);
+                                  correctedOccurredAt, note.updatedAt);
+        assert(store.entryDrafts().empty());
         const auto correctedEntry = store.listTimelineEntries(id).back();
         assert(correctedEntry.id == note.id);
         assert(correctedEntry.occurredAt == correctedOccurredAt);
@@ -287,6 +340,21 @@ void testIssueStoreCrudAndPersistence() {
         assert(renamedAttachment.relativePath == attachment.relativePath);
         assert(std::filesystem::exists(root / attachment.relativePath));
 
+        issuetrace::IssueQuery terms;
+        terms.terms = {"连接池截图", "支付接口", "李四"};
+        assert(store.searchIssues(terms).size() == 1);
+        terms.scope = "title";
+        assert(store.searchIssues(terms).empty());
+        terms.terms = {"支付", "超时"};
+        assert(store.searchIssues(terms).size() == 1);
+        terms.scope = "attachment";
+        terms.terms = {"连接池", ".PNG"};
+        assert(store.searchIssues(terms).size() == 1);
+        assert(store.searchIssues(terms).at(0).searchExcerpt.find("连接池") != std::string::npos);
+        terms.scope = "timeline";
+        terms.terms = {"正在检查"};
+        assert(store.searchIssues(terms).at(0).searchExcerpt.find("正在检查") != std::string::npos);
+        assert(store.searchIssues(terms).size() == 1);
         assert(store.searchIssues({"支付接口", "", "", ""}).size() == 1);
         assert(store.searchIssues({"正在检查连接池", "", "", ""}).size() == 1);
         assert(store.searchIssues({"排查截图", "", "", ""}).empty());
@@ -367,6 +435,8 @@ void testIssueStoreCrudAndPersistence() {
         assert(reopened.listTimelineEntries(id).size() == 1);
         const auto entry = reopened.listTimelineEntries(id).front();
         assert(reopened.listAttachments(entry.id).size() == 1);
+        assert(entry.attachments.size() == 1 && entry.attachments.front().id == attachmentId);
+        assert(entry.attachments.front().originalName == "连接池截图.png");
         bool activeTimelinePurgeRejected = false;
         try {
             reopened.permanentlyDeleteTimelineEntry(entry.id);
@@ -378,6 +448,7 @@ void testIssueStoreCrudAndPersistence() {
         reopened.softDeleteTimelineEntry(entry.id);
         assert(reopened.listDeletedTimelineEntries().size() == deletedEntryCount + 1);
         assert(reopened.listDeletedTimelineEntries().front().deletedAt.has_value());
+        assert(reopened.listTimelineEntries(id).empty());
         reopened.restoreTimelineEntry(entry.id);
         assert(reopened.listDeletedTimelineEntries().size() == deletedEntryCount);
         assert(reopened.listTimelineEntries(id).size() == 1);
@@ -388,15 +459,46 @@ void testIssueStoreCrudAndPersistence() {
         const auto disposableAttachment = reopened.addAttachment(
             disposable.id, "temporary.log", "text/plain", "temporary-sha",
             disposableBytes);
+        const auto secondFile = reopened.addAttachment(
+            disposable.id, "second.log", "text/plain", "second-sha", disposableBytes);
+        const auto combined = reopened.listTimelineEntries(id);
+        const auto expectedFiles = reopened.listAttachments(disposable.id);
+        std::size_t streamed = 0;
+        reopened.visitTimeline(id, {}, [&](const auto& row) {
+            const auto& expected = combined.at(streamed++);
+            assert(expected.id == row.id && expected.attachments.size() == row.attachments.size());
+            for (std::size_t i = 0; i < row.attachments.size(); ++i)
+                assert(row.attachments.at(i).id == expected.attachments.at(i).id);
+        });
+        assert(streamed == combined.size());
+        assert(combined.size() == 2 && combined.front().id == disposable.id);
+        assert(combined.front().attachments.size() == 2);
+        assert(reopened.timelineCount(id) == 2);
+        const auto first = reopened.listTimelineEntries(id, 1);
+        const auto secondPage = reopened.listTimelineEntries(id, 1, 1);
+        assert(first.size() == 1 && first.front().attachments.size() == 2);
+        assert(secondPage.size() == 1 && secondPage.front().id == combined.back().id);
+        assert(secondPage.front().attachments.size() == 1);
+        assert(reopened.listTimelineEntries(id, 1, 2).empty());
+        for (std::size_t i = 0; i < expectedFiles.size(); ++i)
+            assert(combined.front().attachments.at(i).id == expectedFiles[i].id);
+        assert(combined.back().attachments.size() == 1);
+        assert(combined.back().attachments.front().id == attachmentId);
         const auto disposablePath = root / disposableAttachment.relativePath;
         assert(std::filesystem::exists(disposablePath));
+        reopened.saveEntryDraft(disposable.id, "编辑中");
+        assert(issuetrace::IssueStore(root).entryDrafts().at(disposable.id) == "编辑中");
         reopened.softDeleteTimelineEntry(disposable.id);
         reopened.permanentlyDeleteTimelineEntry(disposable.id);
+        assert(reopened.entryDrafts().empty());
         assert(reopened.listDeletedTimelineEntries().size() == deletedEntryCount);
         assert(!std::filesystem::exists(disposablePath));
+        assert(!std::filesystem::exists(root / secondFile.relativePath));
 
         reopened.softDeleteAttachment(attachmentId);
         assert(reopened.listAttachments(entry.id).empty());
+        const auto noFiles = reopened.listTimelineEntries(id);
+        assert(noFiles.size() == 1 && noFiles.front().attachments.empty());
         assert(reopened.searchIssues({"连接池截图", "", "", ""}).empty());
         reopened.softDeleteIssue(id);
         assert(reopened.listIssues().empty());
@@ -428,8 +530,16 @@ void testIssueStoreCrudAndPersistence() {
         assert(reopened.listDeletedIssues().size() == 1);
         reopened.restoreIssue(id);
         assert(!reopened.findIssue(id)->timerStartedAt.has_value());
+        reopened.setWorkspaceValue("details." + id, "private");
+        reopened.setWorkspaceValue("return.propose." + id, "暂存移交文字");
+        reopened.saveEntryDraft(reopened.listTimelineEntries(id).front().id, "待清理");
+        reopened.setWorkspaceValue("timeline_draft." + id, "待清理");
         reopened.softDeleteIssue(id);
         reopened.permanentlyDeleteIssue(id);
+        assert(reopened.entryDrafts().empty());
+        assert(!reopened.workspaceValue("timeline_draft." + id));
+        assert(!reopened.workspaceValue("return.propose." + id));
+        assert(!reopened.workspaceValue("details." + id));
         assert(reopened.listDeletedIssues().empty());
         assert(!std::filesystem::exists(root / attachmentRelativePath));
     }
@@ -519,6 +629,116 @@ void testIssueStoreCrudAndPersistence() {
     std::filesystem::remove_all(restoredRoot);
 }
 
+void testQuickDraftIsolation() {
+    const auto root = std::filesystem::temp_directory_path() /
+        ("issuetrace-quick-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    {
+        issuetrace::IssueStore store(root);
+        store.setWorkspaceValue("quick_form", "草稿");
+        const std::string bytes("a\0b", 3);
+        store.addQuickImage({"i", "截图.png", "image/png", bytes});
+        store.addQuickImage({"j", "截图.png", "image/png", bytes});
+        store.removeQuickImage("j");
+        assert(!store.createIssue("来自 CLI").id.empty());
+        assert(store.quickImages().size() == 1 && store.quickImages().front().bytes == bytes);
+        assert(store.workspaceValue("quick_form") == "草稿");
+        store.discardQuickDraft();
+        assert(store.quickImages().empty() && !store.workspaceValue("quick_form"));
+    }
+    std::filesystem::remove_all(root);
+}
+
+void testTimerSwitch() {
+    const auto root = std::filesystem::temp_directory_path() /
+        ("issuetrace-switch-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    {
+        issuetrace::IssueStore store(root);
+        const auto a = store.createIssue("A").id;
+        const auto b = store.createIssue("B").id;
+        const auto c = store.createIssue("C").id;
+        store.startIssueTimer(a);
+        store.startIssueTimer(b);
+        try { store.startIssueTimer("missing", true); assert(false); }
+        catch (const std::runtime_error&) {}
+        assert(store.findIssue(a)->timerStartedAt && store.findIssue(b)->timerStartedAt);
+        store.startIssueTimer(c, true);
+        const auto start = store.findIssue(c)->timerStartedAt;
+        assert(start);
+        for (const auto& other : {a, b}) {
+            assert(!store.findIssue(other)->timerStartedAt);
+            assert(store.listIssueTimeSessions(other).front().endedAt == start);
+        }
+    }
+    std::filesystem::remove_all(root);
+}
+
+void testConflictAndPurgeRecovery() {
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / ("issuetrace-recovery-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::path live, orphan;
+    {
+        issuetrace::IssueStore store(root), other(root);
+        const auto id = store.createIssue("recover").id;
+        const auto row = store.createTimelineEntry(id, "note", "original");
+        other.updateTimelineEntry(row.id, "progress", "new", row.occurredAt, row.updatedAt);
+        store.saveEntryDraft(row.id, "draft");
+        bool rejected = false;
+        try {
+            store.updateTimelineEntry(row.id, "note", "old", row.occurredAt, row.updatedAt);
+        } catch (const std::runtime_error&) { rejected = true; }
+        assert(rejected && store.entryDrafts().at(row.id) == "draft");
+        const auto current = store.listTimelineEntries(id).front();
+        assert(current.contentMarkdown == "new" && current.updatedAt > row.updatedAt);
+        const std::array<unsigned char, 3> bytes{1, 2, 3};
+        const auto file = store.addAttachment(row.id, "test.log", "text/plain", "hash", bytes);
+        live = root / file.relativePath;
+        sqlite3* db = nullptr;
+        const auto dbPath = (root / "issuetrace.db").u8string();
+        assert(sqlite3_open(reinterpret_cast<const char*>(dbPath.c_str()), &db) == SQLITE_OK);
+        const auto sql = [&](const std::string& command) {
+            assert(sqlite3_exec(db, command.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+        };
+        for (const bool whole : {false, true}) {
+            if (whole) store.softDeleteIssue(id);
+            else store.softDeleteTimelineEntry(row.id);
+            sql("BEGIN IMMEDIATE");
+            bool locked = false;
+            try {
+                if (whole) store.permanentlyDeleteIssue(id);
+                else store.permanentlyDeleteTimelineEntry(row.id);
+            } catch (const std::runtime_error& error) {
+                locked = std::string(error.what()).find("locked") != std::string::npos;
+            }
+            sql("ROLLBACK");
+            assert(locked && fs::file_size(live) == bytes.size());
+            // Force a rollback after the cleanup intent was queued.
+            sql("CREATE TRIGGER stop_delete BEFORE DELETE ON attachments BEGIN SELECT RAISE(ABORT,'stop'); END");
+            bool failed = false;
+            try {
+                if (whole) store.permanentlyDeleteIssue(id);
+                else store.permanentlyDeleteTimelineEntry(row.id);
+            } catch (const std::runtime_error&) { failed = true; }
+            sql("DROP TRIGGER stop_delete");
+            assert(failed && fs::exists(live));
+            if (whole) store.restoreIssue(id);
+            else store.restoreTimelineEntry(row.id);
+            assert(store.listAttachments(row.id).size() == 1);
+        }
+        // Simulate shutdown after commit but before unlink. Never unlink a referenced file.
+        orphan = live.parent_path() / "interrupted.log";
+        fs::copy_file(live, orphan);
+        sql("INSERT INTO pending_attachment_deletes VALUES('attachments/" + id + "/interrupted.log'),('" +
+            file.relativePath + "')");
+        sqlite3_close(db);
+    }
+    {
+        issuetrace::IssueStore reopened(root);
+        assert(fs::exists(live) && !fs::exists(orphan));
+    }
+    fs::remove_all(root);
+}
+
 void testPurgedWritesCannotBeReplayed() {
     const auto root = std::filesystem::temp_directory_path() /
         ("issuetrace-purged-writes-" + std::to_string(
@@ -557,7 +777,7 @@ void testHierarchicalGroupFiltering() {
         issuetrace::IssueStore store(root);
         auto parent = store.createIssue("支付域公共事项", "");
         parent.groupName = "支付域";
-        parent.tags = "线上,超时";
+        parent.tags = "线上, 超时"; // Older CLI builds inserted a space after each separator.
         parent.version = "v2.3";
         parent.ticket = "INC-100";
         store.updateIssue(parent);
@@ -586,6 +806,16 @@ void testHierarchicalGroupFiltering() {
         query.ticket = "INC-1";
         assert(store.searchIssues(query).size() == 1);
 
+        query.exactFields = true;
+        assert(store.searchIssues(query).empty());
+        query.version = "v2.3";
+        query.quickView = "unassigned";
+        query.createdRange = true;
+        query.since = parent.createdAt;
+        query.until = parent.createdAt + 1;
+        assert(store.searchIssues(query).size() == 1);
+        query.since++;
+        assert(store.searchIssues(query).empty());
         const auto updatedAt = store.findIssue(parent.id)->updatedAt;
         store.renameIssueGroupPrefix("支付域", "核心系统/支付域");
         assert(store.findIssue(parent.id)->groupName == "核心系统/支付域");
@@ -594,6 +824,70 @@ void testHierarchicalGroupFiltering() {
         query = {};
         query.groupPath = "核心系统";
         assert(store.searchIssues(query).size() == 2);
+        auto other = store.createIssue("无关事件", "");
+        other.groupName = "OpsXAPI123/other";
+        store.updateIssue(other);
+        auto literal = store.createIssue("特殊字符", "");
+        literal.groupName = "Ops_API%/dev";
+        literal.reporter = "张三 111";
+        store.updateIssue(literal);
+        issuetrace::IssueQuery symbols;
+        symbols.terms = {"%", "_"};
+        assert(store.searchIssues(symbols).size() == 1);
+        symbols.reporter = "张三";
+        assert(store.searchIssues(symbols).empty());
+        symbols.reporter = "张三 111";
+        assert(store.searchIssues(symbols).size() == 1);
+        query.groupPath = "Ops_API%";
+        assert(store.searchIssues(query).size() == 1);
+        store.renameIssueGroupPrefix(query.groupPath, "新组", "[\"新组\"]");
+        assert(store.findIssue(other.id)->groupName == other.groupName);
+        assert(store.findIssue(literal.id)->groupName == "新组/dev");
+        assert(store.workspaceValue("group_order.v1") == "[\"新组\"]");
+
+        issuetrace::IssueStore peer(root);
+        const auto baseline = *store.findIssue(parent.id);
+        auto draft = baseline;
+        draft.title = "本地草稿";
+        static_cast<void>(peer.createTimelineEntry(parent.id, "progress", "外部进展"));
+        assert(store.currentProgressByIssue().at(parent.id) == "外部进展");
+        store.updateIssue(draft, &baseline);
+        auto concurrent = *peer.findIssue(parent.id);
+        concurrent.title = "另一窗口";
+        peer.updateIssue(concurrent);
+        bool conflicted = false;
+        try {
+            store.updateIssue(draft, &draft);
+        } catch (const std::runtime_error&) {
+            conflicted = true;
+        }
+        assert(conflicted && store.findIssue(parent.id)->title == concurrent.title);
+
+        store.startIssueTimer(parent.id);
+        const auto running = *store.findIssue(parent.id);
+        auto completed = running;
+        completed.status = "completed";
+        completed.resolvedAt = running.timerStartedAt;
+        sqlite3* database{};
+        const auto dbPath = (root / "issuetrace.db").u8string();
+        assert(sqlite3_open(reinterpret_cast<const char*>(dbPath.c_str()), &database) == SQLITE_OK);
+        assert(sqlite3_exec(database, "CREATE TRIGGER reject_completion BEFORE UPDATE OF status ON issues "
+            "BEGIN SELECT RAISE(ABORT, 'test completion rollback'); END", nullptr, nullptr, nullptr) == SQLITE_OK);
+        bool failed = false;
+        try {
+            store.updateIssue(completed, &running);
+        } catch (const std::runtime_error&) {
+            failed = true;
+        }
+        assert(failed && *peer.findIssue(parent.id) == running);
+        assert(!peer.listIssueTimeSessions(parent.id).front().endedAt);
+        assert(sqlite3_exec(database, "DROP TRIGGER reject_completion", nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_close(database);
+        store.updateIssue(completed, &running);
+        const auto finished = *peer.findIssue(parent.id);
+        assert(!finished.timerStartedAt && finished.status == "completed");
+        const auto session = peer.listIssueTimeSessions(parent.id).front();
+        assert(session.endedAt && finished.trackedMilliseconds == *session.endedAt - session.startedAt);
     }
     std::filesystem::remove_all(root);
 }
@@ -761,6 +1055,9 @@ int main() {
     testSummaryRenderingPreservesManualContent();
     testXlsxExport();
     testIssueStoreCrudAndPersistence();
+    testQuickDraftIsolation();
+    testTimerSwitch();
+    testConflictAndPurgeRecovery();
     testPurgedWritesCannotBeReplayed();
     testHierarchicalGroupFiltering();
     testSchemaMigrationSafety();

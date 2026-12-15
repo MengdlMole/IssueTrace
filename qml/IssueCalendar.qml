@@ -85,7 +85,7 @@ Pane {
             Item { Layout.fillWidth: true }
             Button {
                 objectName: "openTimeDashboardButton"
-                text: "耗时大盘"
+                text: "事件大盘"
                 onClicked: timeDashboard.openForDate(root.selectedDate)
             }
             ComboBox {
@@ -284,6 +284,7 @@ Pane {
 
     TimeDashboardDialog {
         id: timeDashboard
+        onIssueRequested: issueId => root.issueRequested(issueId)
         controller: root.controller
     }
 }

@@ -54,6 +54,7 @@ fi
 cmake -E make_directory "$stage/extracted"
 cmake -E chdir "$stage/extracted" cmake -E tar xf "$archive"
 unpacked="$stage/extracted/$name"
+cmake "-DROOT=$unpacked" -DPRODUCT=Relay -P "$source_dir/../packaging/check-product.cmake"
 python3 "$source_dir/tests/http_smoke.py" "$unpacked/bin/$executable" "$unpacked"
 cmake -E copy "$archive" "$artifacts/"
 cmake -DARTIFACT="$artifacts/$name.$extension" -P "$source_dir/../packaging/generate-archive-checksum.cmake"

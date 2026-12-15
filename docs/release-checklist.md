@@ -16,6 +16,42 @@
 
 Desk 和 Relay 分别记录受测版本、候选包 SHA-256、目标系统和测试结果。GitHub 的版本标签先创建各自的预发布草稿。通过下面适用于各产品的检查后，由发布人确认最终附件并发布稳定版。
 
+## 签名候选包
+
+先核对 GitHub 构建提交、源代码包和候选包的 SHA-256，再把各个候选包解压到空目录。签名工具需要 Python 3.9+、CMake 和对应原生系统。它在输出目录暂存签名与包内测试，检查全部通过后生成归档和校验文件。最终稳定发布使用新的版本号供已安装候选版的 Desk 执行离线升级。
+
+### macOS
+
+在 Apple Silicon Mac 上准备 Developer ID Application 身份和已保存的 `notarytool` 钥匙串配置。Desk 构建时用环境变量 `ISSUETRACE_BUNDLE_IDENTIFIER` 设置发布者控制的 bundle ID，并使用同一 ID 进行签名预检。
+
+```sh
+python3 packaging/finalize-signed-release.py desk macos "$desk_version" \
+  "$desk_candidate" "$signed_output" --bundle-id "$desk_bundle_id" \
+  --identity "$developer_id" --notary-profile "$notary_profile"
+
+python3 packaging/finalize-signed-release.py relay macos "$relay_version" \
+  "$relay_candidate" "$signed_output" \
+  --identity "$developer_id" --notary-profile "$notary_profile"
+```
+
+Desk 保留离线更新兼容的 ZIP。签名工具对主应用、内嵌库、CLI 和更新器签名，并在公证后给主应用装订票据。最终 ZIP 解包后会再次验证票据与更新清单。Relay 使用可挂载的 DMG，磁盘映像公证并装订票据后，从挂载内容执行服务端端到端测试。
+
+### Windows
+
+准备 PowerShell 7、发布者签名服务或证书，以及签名证书的 SHA-256 指纹。配置一个可执行的签名适配器或 PowerShell 脚本，按顺序接收输入和输出两个路径，输出带 RFC 3161 时间戳的 Authenticode 签名文件。适配器可使用开源 `osslsigncode` 接入证书或硬件签名。凭据保存在发布系统的密钥存储中。
+
+```powershell
+py -3 packaging/finalize-signed-release.py desk windows $deskVersion `
+  $deskCandidate $signedOutput --windows-signer $signer `
+  --windows-cert-sha256 $certificateSha256
+
+py -3 packaging/finalize-signed-release.py relay windows $relayVersion `
+  $relayCandidate $signedOutput --windows-signer $signer `
+  --windows-cert-sha256 $certificateSha256
+```
+
+工具在目标系统验证签名信任状态、时间戳和证书指纹，随后重新归档并执行包内测试。Desk 的更新清单包含重新签名后的文件摘要。可以给上述命令追加 `--check`，只检查候选目录及 Desk 清单。
+
 ## 稳定发布硬门槛
 
 ### 产品与身份
@@ -29,6 +65,8 @@ Desk 和 Relay 分别记录受测版本、候选包 SHA-256、目标系统和测
 - [ ] Windows 11 x86_64 原生构建；验证首次启动、中文/长路径、剪贴板图片、拖放附件、托盘通知、XLSX/Markdown 导出和升级回滚；
 - [ ] macOS 13+ arm64 原生构建；完成 Developer ID 签名、公证、Gatekeeper、通知、剪贴板、文件权限和升级回滚验证；
 - [ ] Linux x86_64 和 arm64 以 Ubuntu 24.04 为首批基线；Desk 在目标架构验证 X11 与 Wayland；
+- [ ] 核对四个平台的 Desk 原生 CI 和 Relay 原生 CI，失败时从对应的 `ctest-desk-*` 或 `ctest-relay-*` 下载诊断日志。
+- [ ] 核对解压后的程序、MCP、Skill 和产品边界。Desk 的界面交互由 `issuetrace_ui_smoke` 验证，正式包只通过受支持的健康检查和 CLI 验证。默认便携包测试使用同一包模拟低版本，单独记录真实跨版本升级结果。没有 CLI 的历史包需为升级测试提供 `PREVIOUS_WORKSPACE` 与 `PREVIOUS_EVENT_TITLE`。
 - [ ] 至少执行一次从上一候选版本升级，并验证失败回滚和工作区数据不变；
 - [ ] 使用至少 1,000 条时间线和多种大附件做性能、磁盘空间不足与异常退出测试；
 - [ ] 完成键盘操作、缩放、高对比度和屏幕阅读器基础验收。

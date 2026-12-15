@@ -49,7 +49,7 @@ int main(int argc, char** argv) {
     parser.addVersionOption();
     parser.addPositionalArgument(QStringLiteral("scope"), QStringLiteral("local"));
     parser.addPositionalArgument(QStringLiteral("command"),
-        QStringLiteral("init, create, list, show, record, import, archive, export, export-table, report, serve"));
+        QStringLiteral("init, create, list, show, record, import, import-relay, prepare-return, archive, export, export-table, report, serve"));
     const QCommandLineOption workspace(QStringLiteral("workspace"),
         QStringLiteral("Explicit local workspace path"), QStringLiteral("directory"));
     const QCommandLineOption title(QStringLiteral("title"), QStringLiteral("Event title"),
@@ -73,7 +73,11 @@ int main(int argc, char** argv) {
     const QCommandLineOption group("group", "Group path", "group");
     const QCommandLineOption tag("tag", "Tag (repeatable for creation)", "tag");
     const QCommandLineOption query("query", "Search by title", "text");
-    const QCommandLineOption owner("owner", "Filter by handler", "text");
+    const QCommandLineOption owner("owner", "Set or filter by handler", "text");
+    const QCommandLineOption eventVersion("event-version", "Affected version for event creation", "text");
+    const QCommandLineOption service("service", "Service for event creation", "text");
+    const QCommandLineOption ticket("ticket", "Tracking ticket for event creation", "text");
+    const QCommandLineOption priority("priority", "Creation priority: low, normal, high, urgent", "level");
     const QCommandLineOption status("status", "Filter by status", "status");
     const QCommandLineOption reporter("reporter", "Reporter for event creation", "name");
     const QCommandLineOption dateField("date-field", "created, updated or completed", "field", "created");
@@ -83,9 +87,12 @@ int main(int argc, char** argv) {
     const QCommandLineOption port("port", "Loopback Desk API port", "port", "8410");
     const QCommandLineOption allowCreate("allow-create", "Enable event creation through the Desk API");
     const QCommandLineOption allowRecord("allow-record", "Enable timeline append through the Desk API");
-    parser.addOptions({workspace, title, issue, type, body, standardInput, file, output,
+    const QCommandLineOption minutes("minutes", "Replace current stage total minutes", "minutes");
+    const QCommandLineOption attachment("attachment", "Selected Desk attachment ID, repeatable", "id");
+    parser.addOptions({minutes, attachment, workspace, title, issue, type, body, standardInput, file, output,
                        entry, overviewOnly, content, json, group, tag, query, owner, status,
-                       reporter, dateField, from, until, by, port, allowCreate, allowRecord});
+                       reporter, eventVersion, service, ticket, priority,
+                       dateField, from, until, by, port, allowCreate, allowRecord});
     parser.process(application);
     try {
         const auto args = parser.positionalArguments();
@@ -93,6 +100,9 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("Expected local <command>. See --help");
         }
         const auto command = args[1];
+        if (command != "create" && (parser.isSet(eventVersion) || parser.isSet(service) ||
+                                   parser.isSet(ticket) || parser.isSet(priority)))
+            throw std::invalid_argument("--event-version, --service, --ticket and --priority require local create");
         const auto directory = parser.value(workspace);
         if (directory.trimmed().isEmpty()) throw std::invalid_argument("--workspace is required");
         if (command != QStringLiteral("init") &&
@@ -109,7 +119,7 @@ int main(int argc, char** argv) {
         };
         const QStringList commands{QStringLiteral("init"), QStringLiteral("create"),
             QStringLiteral("list"), QStringLiteral("show"), QStringLiteral("record"),
-            QStringLiteral("import"), QStringLiteral("archive"), QStringLiteral("export"),
+            QStringLiteral("import"), QStringLiteral("import-relay"), QStringLiteral("prepare-return"), QStringLiteral("archive"), QStringLiteral("export"),
             QStringLiteral("export-table"), QStringLiteral("report"), QStringLiteral("serve")};
         if (!commands.contains(command)) throw std::invalid_argument("Unknown local command. See --help");
         issuetrace::IssueStore store(local_materials::nativePath(QFileInfo(directory).absoluteFilePath()));
@@ -126,11 +136,14 @@ int main(int argc, char** argv) {
             if (parser.isSet(standardInput) && parser.isSet(body))
                 throw std::invalid_argument("Choose either --text or --stdin");
             result = local_queries::create(store, {{"title", parser.value(title)}, {"reporter", parser.value(reporter)},
+                {"owner", parser.value(owner)}, {"version", parser.value(eventVersion)},
+                {"service", parser.value(service)}, {"ticket", parser.value(ticket)}, {"priority", parser.value(priority)},
                 {"description", parser.isSet(standardInput) ? readStdin() : parser.value(body)},
                 {"group", parser.value(group)}, {"tags", QJsonArray::fromStringList(parser.values(tag))}});
         } else if (command == QStringLiteral("list")) {
             QJsonArray events;
-            for (const auto& event : local_queries::select(store, filters)) events.append(issueFields(event));
+            const auto asOf = QDateTime::currentMSecsSinceEpoch();
+            for (const auto& event : local_queries::select(store, filters)) events.append(issueFields(event, asOf));
             result.insert(QStringLiteral("events"), events);
         } else if (command == "report" || command == "export-table" || command == "export") {
             const auto events = local_queries::select(store, filters);
@@ -150,6 +163,23 @@ int main(int argc, char** argv) {
             const auto portNumber = parser.value(port).toInt(&ok);
             if (!ok || portNumber < 1 || portNumber > 65535) throw std::invalid_argument("Invalid port");
             return local_queries::serve(store, portNumber, parser.isSet(allowCreate), parser.isSet(allowRecord));
+        } else if (command == "prepare-return") {
+            require(issue);
+            require(output);
+            if (parser.isSet(standardInput) == parser.isSet(body) || parser.isSet(file))
+                throw std::invalid_argument("Choose --text or --stdin and use --attachment for files");
+            local_materials::prepareReturn(store, issueId, parser.value(output),
+                parser.isSet(standardInput) ? readStdin() : parser.value(body),
+                parser.value(minutes), parser.values(attachment));
+            result.insert("path", parser.value(output));
+        } else if (command == "import-relay") {
+            if (parser.values(file).size() != 1 || parser.isSet(issue))
+                throw std::invalid_argument("Use import-relay --file <Relay.zip> without --event");
+            const auto imported = local_materials::importRelayArchive(store, parser.value(file));
+            result.insert("eventId", text(imported.issueId));
+            result.insert("revision", static_cast<qint64>(imported.revision));
+            result.insert("created", imported.created);
+            result.insert("appended", imported.appended);
         } else if (command == QStringLiteral("show")) {
             require(issue);
             result = local_queries::detail(store, issueId, parser.isSet(content));

@@ -179,6 +179,7 @@ foreach ($requiredPayload in @(
     "issuetrace-cli.exe",
     "Qt6Core.dll",
     "plugins\platforms\qwindows.dll",
+    "qml\QtCore\qmldir",
     "qml\QtQuick\qmldir"
 )) {
     if (-not (Test-Path -LiteralPath (Join-Path $stageDir $requiredPayload))) {

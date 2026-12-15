@@ -136,7 +136,11 @@ function eventRow(event) {
     tags.title = event.tags.join("、");
     link.append(tags);
   }
-  if (latest) link.append(node("span", latest, "cell-text compact-update"));
+  if (latest) {
+    const author = event.status !== "completed" && event.latestProgress
+      ? member(event.latestProgress.actor) + " · " : "";
+    link.append(node("span", author + latest, "cell-text compact-update"));
+  }
   const newTab = node("a", "新标签页", "event-new-tab");
   newTab.href = link.href;
   newTab.target = "_blank";
@@ -427,6 +431,99 @@ function renderHistory(history, event) {
   }));
 }
 
+function deskReturnPanel(event) {
+  const box = node("div");
+  const label = node("label", "选择 Desk 回传文件以预览");
+  const input = node("input");
+  input.type = "file";
+  input.accept = ".itr";
+  label.append(input);
+  const preview = node("div");
+  const message = node("p", "", "meta");
+  message.setAttribute("role", "status");
+  const submit = node("button", "确认提交给团队", "primary");
+  submit.disabled = true;
+  box.append(label, preview, message, submit);
+  let pending;
+  input.onchange = async () => {
+    submit.disabled = true;
+    pending = null;
+    preview.replaceChildren();
+    message.textContent = "";
+    const file = input.files[0];
+    if (!file) return;
+    input.disabled = true;
+    try {
+      if (file.size > 10485760 + 65537) throw new Error("回传文件过大");
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const end = bytes.indexOf(10);
+      if (end < 1 || end > 65536) throw new Error("无法读取回传文件头");
+      const data = JSON.parse(new TextDecoder("utf-8", {fatal: true}).decode(bytes.subarray(0, end)));
+      if (data.schema !== "issuetrace.desk-return" || data.version !== 1 ||
+          typeof data.progress !== "string" || !data.progress.trim() ||
+          !Array.isArray(data.attachments) || data.attachments.length > 100 ||
+          ("minutes" in data && (!Number.isInteger(data.minutes) || data.minutes < 0 || data.minutes > 525600)))
+        throw new Error("回传文件格式无效");
+      if (data.eventId !== event.id || data.instanceId !== (await api("/capabilities")).instanceId ||
+          data.revision !== event.revision)
+        throw new Error("来源或版本不符。请刷新详情，下载最新材料并重新导入 Desk。");
+      let offset = end + 1;
+      const progress = node("pre", data.progress);
+      progress.style.whiteSpace = "pre-wrap";
+      progress.style.overflowWrap = "anywhere";
+      preview.append(progress, node("p", "minutes" in data ?
+        "当前环节工时将从 " + event.stages.at(-1).effortMinutes + " 改为 " + data.minutes + " 分钟" : "不修改工时"));
+      for (const item of data.attachments) {
+        if (typeof item.name !== "string" || !["attachment", "log"].includes(item.kind) ||
+            !Number.isSafeInteger(item.size) || item.size <= 0 || item.size > bytes.length - offset)
+          throw new Error("附件清单无效");
+        offset += item.size;
+        preview.append(node("p", item.name + " · " + item.size + " 字节"));
+      }
+      if (offset !== bytes.length) throw new Error("附件长度与清单不符");
+      // Send only the fields shown in this preview and their exact file bytes.
+      const {schema, version, instanceId, eventId, revision, minutes} = data;
+      const header = {schema, version, instanceId, eventId, revision, minutes, progress: data.progress,
+        attachments: data.attachments.map(({name, kind, size}) => ({name, kind, size}))};
+      pending = new Blob([JSON.stringify(header), "\n", bytes.subarray(end + 1)]);
+      submit.disabled = false;
+    } catch (error) {
+      preview.replaceChildren();
+      message.textContent = error.message;
+    } finally { input.disabled = false; }
+  };
+  submit.onclick = async () => {
+    if (!pending) return;
+    const detail = $("detail");
+    if (detail.querySelector("form[data-edited]") &&
+        !window.confirm("提交后将刷新详情，其他表单未保存的内容会丢失。仍要继续吗？")) return;
+    const forms = detail.querySelectorAll("form");
+    forms.forEach(form => { form.inert = true; });
+    input.disabled = submit.disabled = true;
+    try {
+      const response = await fetch("/api/v1/events/" + event.id + "/desk-return", {
+        method: "POST", headers: {"Content-Type": "application/octet-stream"}, body: pending
+      });
+      if ([403, 409].includes(response.status)) throw new Error("处理人或版本已变化，请刷新事件并重新核对。");
+      const updated = await response.json();
+      if (!response.ok) throw new Error(updated.error || "回传失败");
+      listReady = false;
+      if (box.isConnected && event.revision <= updated.revision) {
+        renderEvent(updated);
+        $("detail").prepend(node("p", "已提交 Desk 回传 · r" + updated.revision, "meta"));
+      }
+    } catch (error) {
+      message.textContent = error.message + " 请核对处理记录后再试。";
+    } finally {
+      pending = null;
+      forms.forEach(form => { form.inert = false; });
+      input.value = "";
+      input.disabled = false;
+    }
+  };
+  return box;
+}
+
 function materialPanel(event, onUpload) {
   const panel = node("div", undefined, "material-panel");
   const listing = node("ul", undefined, "material-list");
@@ -573,6 +670,9 @@ function renderEvent(event) {
   const summary = node("section", undefined, "panel detail-summary");
   const title = detailHeading(event.title, summary);
   detail.replaceChildren(summary);
+  detail.oninput = e => {
+    if (e.target.form) e.target.form.dataset.edited = "true";
+  };
   document.title = "#" + event.id + " " + event.title + " · IssueTrace Relay";
   const caption = node("div", undefined, "detail-caption");
   caption.append(node("span", "事件 ID #" + event.id, "event-id"), statusBadge(event.status));
@@ -619,7 +719,11 @@ function renderEvent(event) {
   let pipeline = eventPipeline(event);
   panel(main, "事件流程", pipeline);
   panel(main, "事件描述", event.description ? node("p", event.description, "note") : node("p", "暂无描述", "meta"));
-  if (event.progress) panel(main, "最新进展", progressText(event.progress));
+  if (event.progress) {
+    const label = event.owner && event.currentStageProgress === null ? "此前进展" : "最新进展";
+    panel(main, event.latestProgress ? label + " · " + member(event.latestProgress.actor) : label,
+      progressText(event.progress));
+  }
   if (event.conclusion) panel(main, "事件结论", node("p", event.conclusion, "note"));
   if (event.offer) {
     const offer = node("p", "待 " + member(event.offer.recipient) + " 接手 · 截止 ");
@@ -648,6 +752,8 @@ function renderEvent(event) {
     renderHistory(history, event);
     historyPanel.hidden = !event.history.length;
   };
+  if (event.status === "inProgress" && event.owner === context.actor && context.role !== "super_admin")
+    panel(main, "Desk 回传", deskReturnPanel(event));
   panel(main, "处理材料", materialPanel(event, applyUpdate));
   if (managesTeam()) panel(side, "编辑分组和标签", classificationPanel(event, applyUpdate));
   historyPanel = panel(main, "处理记录", history);

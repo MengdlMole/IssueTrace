@@ -10,14 +10,24 @@ Dialog {
     property var draftIssue: ({})
     property bool dirty: false
     property bool saving: false
+    property var changes: ({})
+    property bool loadingForm: false
+    property bool restored: false
+    property bool loadFailed: false
+    readonly property bool conflict: dirty && draftIssue.formToken !== controller.selectedIssue.formToken
     readonly property int fieldLabelHeight: 22
     readonly property int fieldControlHeight: 40
 
     function setDraftField(id, value) {
+        if (loadingForm || saving || loadFailed || !opened || !draftIssue.id || draftIssue.id !== controller.selectedIssue.id) return
         const updated = Object.assign({}, draftIssue)
         updated[id] = value
         draftIssue = updated
+        const fields = Object.assign({}, changes, {id: updated.id, formToken: updated.formToken})
+        fields[id] = value
+        changes = fields
         dirty = true
+        controller.queueDetailsDraft(updated.id, fields)
     }
     function syncTrackedDurationInputs() {
         const totalMinutes = Math.floor(Number(
@@ -30,16 +40,22 @@ Dialog {
         syncTrackedDurationInputs()
     }
     function reload() {
+        loadingForm = true
+        dirty = restored = loadFailed = false
+        changes = ({})
         reloadTrackedDuration()
-        dirty = false
+        loadingForm = false
     }
-    function progressEntries() {
-        const result = []
-        for (let i = 0; i < controller.timeline.length; ++i) {
-            if (controller.timeline[i].type === "progress")
-                result.push(controller.timeline[i])
-        }
-        return result
+    function restoreForm() {
+        reload()
+        const draft = controller.detailsDraft(draftIssue.id || "")
+        loadFailed = !!draft.loadFailed
+        if (!draft.id || loadFailed) return
+        loadingForm = true
+        changes = draft
+        draftIssue = Object.assign({}, draftIssue, draft)
+        dirty = restored = true
+        loadingForm = false
     }
     function save() {
         if (!dirty || controller.selectedIssue.id === undefined) return true
@@ -51,13 +67,36 @@ Dialog {
         return true
     }
     function discard() {
-        dirty = false
+        if (!controller.discardDetailsDraft(draftIssue.id)) return false
         reload()
-    }
-    // Kept for callers that switch pages or close the application. Metadata is
-    // never committed implicitly; only save() writes the draft to the store.
-    function flush() {
         return true
+    }
+    function flush() {
+        return !dirty || controller.flushDrafts()
+    }
+    function requestClose() {
+        if (dirty) leave.open()
+        else close()
+    }
+    Dialog {
+        id: leave
+        objectName: "leaveDetailsDialog"
+        implicitWidth: 420
+        title: "事件信息尚未保存"
+        modal: true
+        anchors.centerIn: parent
+        contentItem: RowLayout {
+            Button { text: "继续编辑"; onClicked: leave.close() }
+            Button {
+                text: "放弃修改"
+                onClicked: if (root.discard()) { leave.close(); root.close() }
+            }
+            Button {
+                text: "保留草稿并关闭"
+                highlighted: true
+                onClicked: if (root.flush()) { leave.close(); root.close() }
+            }
+        }
     }
 
     title: "编辑事件"
@@ -66,30 +105,26 @@ Dialog {
     width: Math.min(parent.width - 48, 820)
     height: Math.min(parent.height - 48, 720)
     closePolicy: Popup.NoAutoClose
-    onOpened: reload()
+    onOpened: restoreForm()
+    onAboutToHide: { leave.close(); flush() }
+    onClosed: { dirty = false; changes = ({}); draftIssue = ({}) }
 
     Shortcut {
         sequences: [StandardKey.Cancel]
-        enabled: root.opened
-        onActivated: {
-            root.discard()
-            root.close()
-        }
+        enabled: root.opened && !leave.visible && !timeSessionsDialog.visible
+        onActivated: root.requestClose()
     }
 
     footer: DialogButtonBox {
         Button {
-            text: "取消"
-            onClicked: {
-                root.discard()
-                root.close()
-            }
+            text: root.dirty ? "关闭…" : "关闭"
+            onClicked: root.requestClose()
         }
         Button {
             objectName: "saveIssueDetailsButton"
             text: "保存"
             highlighted: true
-            enabled: root.dirty && !root.saving
+            enabled: root.dirty && !root.saving && !root.conflict
             onClicked: if (root.save()) root.close()
         }
     }
@@ -98,6 +133,7 @@ Dialog {
         id: detailsScroll
         anchors.fill: parent
         clip: true
+        enabled: !root.loadFailed
         ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
         ScrollBar.vertical.policy: ScrollBar.AsNeeded
 
@@ -105,6 +141,14 @@ Dialog {
             width: detailsScroll.availableWidth
             spacing: 12
 
+            Label {
+                Layout.fillWidth: true
+                visible: root.restored || root.conflict || root.loadFailed
+                wrapMode: Text.Wrap
+                text: root.loadFailed ? "草稿读取失败，为避免覆盖请关闭后重试。" :
+                      root.conflict ? "事件已在其他窗口修改。请复制草稿内容，放弃草稿后重新核对最新信息。" :
+                      "已恢复未提交的草稿。点击保存后才会更新事件。"
+            }
             EventFormFields {
                 Layout.fillWidth: true
                 Layout.minimumWidth: 0
@@ -134,7 +178,10 @@ Dialog {
                             Image {
                                 Layout.fillWidth: true
                                 Layout.fillHeight: true
-                                source: modelData.url
+                                source: root.visible ? modelData.url : ""
+                                sourceSize: Qt.size(320, 276)
+                                asynchronous: true
+                                cache: true
                                 fillMode: Image.PreserveAspectFit
                                 autoTransform: true
                                 MouseArea {
@@ -204,7 +251,7 @@ Dialog {
                         Layout.maximumHeight: 150
                         clip: true
                         spacing: 6
-                        model: root.progressEntries()
+                        model: root.visible ? root.controller.timeline.filter(row => row.type === "progress") : []
                         delegate: Frame {
                             id: progressFrame
                             required property var modelData
@@ -413,7 +460,9 @@ Dialog {
     Connections {
         target: root.controller
         function onSelectedIssueChanged() {
-            if (!root.opened || (!root.dirty && !root.saving)) root.reload()
+            if (!root.opened || root.saving) return
+            if (root.draftIssue.id !== root.controller.selectedIssue.id) root.close()
+            else if (!root.dirty) root.restoreForm()
         }
     }
 }
