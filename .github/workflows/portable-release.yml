@@ -97,10 +97,15 @@ jobs:
             if [[ "$GITHUB_REF_TYPE" == branch && "$subject" == "release: assemble Desk $release_tag-r"* ]]; then
               revision="${subject#release: assemble Desk $release_tag-r}"
               revision="${revision%% *}"
-              [[ "$revision" =~ ^[1-9][0-9]*$ ]]
+              [[ "$revision" =~ ^[1-9][0-9]*$ ]] || exit 1
               release_tag="$release_tag-r$revision"
             fi
             if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+              if [[ "$GITHUB_REF_NAME" == "$release_tag-r"* ]]; then
+                revision="${GITHUB_REF_NAME#"$release_tag-r"}"
+                [[ "$revision" =~ ^[1-9][0-9]*$ ]] || exit 1
+                release_tag="$GITHUB_REF_NAME"
+              fi
               test "$GITHUB_REF_NAME" = "$release_tag"
             elif [[ "$subject" == "release: prepare Desk $release_tag" ]]; then
               create_tag=true
@@ -402,7 +407,10 @@ jobs:
           GIT_TERMINAL_PROMPT: '0'
         run: |
           set -euo pipefail
-          bash .github/ensure-release-tag.sh "$RELEASE_TAG" "$RELEASE_SOURCE_REF" "$CREATE_TAG"
+          if ! bash .github/ensure-release-tag.sh "$RELEASE_TAG" "$RELEASE_SOURCE_REF" "$CREATE_TAG"; then
+            echo "::error::Could not create or verify $RELEASE_TAG at $RELEASE_SOURCE_REF. Check tag permissions and the source commit."
+            exit 1
+          fi
           notes=(--generate-notes)
           notes_file=".github/release-notes/desk-$RELEASE_TAG.md"
           if [[ -s "$notes_file" ]]; then
