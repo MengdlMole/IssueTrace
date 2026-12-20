@@ -7,6 +7,7 @@
 #include "form_template.hpp"
 #include "issue_export_service.hpp"
 #include "local_materials.hpp"
+#include "html_report.hpp"
 
 #include <QDateTime>
 #include <QBuffer>
@@ -1874,6 +1875,28 @@ void AppController::clearDefaultExportPath() {
     QSettings{}.remove(QStringLiteral("export/defaultPath"));
     emit defaultExportPathChanged();
     setStatus(QStringLiteral("已清除默认导出目录"));
+}
+
+void AppController::exportHtml(const QUrl& destination, bool includeContent) {
+    try {
+        if (!store_ || !destination.isLocalFile()) throw std::runtime_error("请选择本地报告路径");
+        if (searching()) throw std::runtime_error("请等待检索完成");
+        const auto path = destination.toLocalFile();
+        const auto events = store_->searchIssues(managementQuery());
+        const auto& shown = managementModel_.rows();
+        if (!std::equal(events.begin(), events.end(), shown.begin(), shown.end(),
+                [](const auto& issue, const QVariant& row) {
+                    return fromUtf8(issue.id) == row.toMap().value("id").toString();
+                })) {
+            refreshIssues();
+            throw std::runtime_error("事件列表有变化，请核对刷新后的结果再导出");
+        }
+        html_report::write(*store_, events, path, includeContent);
+        setStatus(QStringLiteral("已导出 HTML 报告（%1 项）：%2")
+                      .arg(events.size()).arg(QDir::toNativeSeparators(path)));
+    } catch (const std::exception& error) {
+        setStatus(QStringLiteral("导出失败：") + QString::fromUtf8(error.what()));
+    }
 }
 
 void AppController::exportXlsx(const QUrl& destination) {

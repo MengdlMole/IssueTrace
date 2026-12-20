@@ -1,4 +1,5 @@
 #include "local_materials.hpp"
+#include "html_report.hpp"
 #include "local_queries.hpp"
 
 #include <QCommandLineParser>
@@ -49,7 +50,7 @@ int main(int argc, char** argv) {
     parser.addVersionOption();
     parser.addPositionalArgument(QStringLiteral("scope"), QStringLiteral("local"));
     parser.addPositionalArgument(QStringLiteral("command"),
-        QStringLiteral("init, create, list, show, record, import, import-relay, prepare-return, archive, export, export-table, report, serve"));
+        QStringLiteral("init, create, list, show, record, import, import-relay, prepare-return, archive, export, export-table, export-html, report, serve"));
     const QCommandLineOption workspace(QStringLiteral("workspace"),
         QStringLiteral("Explicit local workspace path"), QStringLiteral("directory"));
     const QCommandLineOption title(QStringLiteral("title"), QStringLiteral("Event title"),
@@ -62,13 +63,13 @@ int main(int argc, char** argv) {
     const QCommandLineOption standardInput(QStringLiteral("stdin"), QStringLiteral("Read record text from stdin"));
     const QCommandLineOption file(QStringLiteral("file"), QStringLiteral("Local attachment, repeatable"),
         QStringLiteral("path"));
-    const QCommandLineOption output(QStringLiteral("output"), QStringLiteral("Archive destination or .xlsx output path"),
+    const QCommandLineOption output(QStringLiteral("output"), QStringLiteral("Archive destination or .xlsx / .html output path"),
         QStringLiteral("path"));
     const QCommandLineOption entry(QStringLiteral("entry"), QStringLiteral("Archive this timeline record, repeatable"),
         QStringLiteral("id"));
     const QCommandLineOption overviewOnly(QStringLiteral("overview-only"),
         QStringLiteral("Archive event overview without timeline records"));
-    const QCommandLineOption content(QStringLiteral("include-content"), QStringLiteral("Include event and record bodies in show"));
+    const QCommandLineOption content(QStringLiteral("include-content"), QStringLiteral("Include bodies in show or latest progress and conclusion in export-html"));
     const QCommandLineOption json(QStringLiteral("json"), QStringLiteral("Emit JSON (default)"));
     const QCommandLineOption group("group", "Group path", "group");
     const QCommandLineOption tag("tag", "Tag (repeatable for creation)", "tag");
@@ -120,7 +121,7 @@ int main(int argc, char** argv) {
         const QStringList commands{QStringLiteral("init"), QStringLiteral("create"),
             QStringLiteral("list"), QStringLiteral("show"), QStringLiteral("record"),
             QStringLiteral("import"), QStringLiteral("import-relay"), QStringLiteral("prepare-return"), QStringLiteral("archive"), QStringLiteral("export"),
-            QStringLiteral("export-table"), QStringLiteral("report"), QStringLiteral("serve")};
+            QStringLiteral("export-table"), QStringLiteral("export-html"), QStringLiteral("report"), QStringLiteral("serve")};
         if (!commands.contains(command)) throw std::invalid_argument("Unknown local command. See --help");
         issuetrace::IssueStore store(local_materials::nativePath(QFileInfo(directory).absoluteFilePath()));
         local_queries::Parameters filters;
@@ -145,6 +146,13 @@ int main(int argc, char** argv) {
             const auto asOf = QDateTime::currentMSecsSinceEpoch();
             for (const auto& event : local_queries::select(store, filters)) events.append(issueFields(event, asOf));
             result.insert(QStringLiteral("events"), events);
+        } else if (command == "export-html") {
+            require(output);
+            const auto events = local_queries::select(store, filters);
+            const auto path = QFileInfo(parser.value(output)).absoluteFilePath();
+            html_report::write(store, events, path, parser.isSet(content));
+            result.insert("path", path);
+            result.insert("total", static_cast<qint64>(events.size()));
         } else if (command == "report" || command == "export-table" || command == "export") {
             const auto events = local_queries::select(store, filters);
             if (command == "report") result = local_queries::report(events, filters);

@@ -979,6 +979,16 @@ int runScenario(QApplication& app, QQuickWindow* window, AppController& controll
                 return false;
             };
             if (!preview(preview, window->contentItem())) return app.exit(10);
+            auto* exportButton = window->findChild<QObject*>("exportHtmlReportButton");
+            if (!exportButton || !exportButton->property("enabled").toBool()) return app.exit(13);
+            QTemporaryDir output;
+            if (!output.isValid()) return app.exit(13);
+            QFile report(output.filePath("events.html"));
+            controller.exportHtml(QUrl::fromLocalFile(report.fileName()), true);
+            if (!report.open(QIODevice::ReadOnly)) return app.exit(13);
+            const auto page = report.readAll();
+            if (!page.contains("核对事件结论") || !page.contains("服务恢复") ||
+                page.contains("时间线结论") || page.contains("@REPORT_DATA@")) return app.exit(13);
             QVariant snapshot;
             if (!QMetaObject::invokeMethod(filters, "snapshot", Q_RETURN_ARG(QVariant, snapshot)) ||
                 !QMetaObject::invokeMethod(filters, "clearAll") || box->property("currentIndex") != 0 ||

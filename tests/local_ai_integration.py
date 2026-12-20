@@ -228,3 +228,29 @@ with tempfile.TemporaryDirectory(prefix="issuetrace-local-ai-") as directory:
     full = command("export", "--query", "CLI sample", "--output", str(root))
     assert full["total"] == 1
     assert note["content"] in (Path(full["archives"][0]) / "时间线.md").read_text(encoding="utf-8")
+
+    # Restrict the snapshot at export, not merely in the browser.
+    title = "值班 </script><b>交接</b>"
+    event = command("create", "--group", "report-only", "--title", title,
+                    "--text", "private description")["event"]
+    command("record", "--event", event["id"], "--type", "progress", "--text", "first progress")
+    command("record", "--event", event["id"], "--type", "progress", "--text", "last progress")
+    def html_rows(name, *args):
+        target = root / name
+        result = command("export-html", "--group", "report-only", "--output", str(target), *args)
+        page = target.read_text(encoding="utf-8")
+        assert result["total"] == 1 and title not in page and "CLI sample" not in page
+        assert "private description" not in page and "first progress" not in page
+        data = json.loads(page.split('<script id="data" type="application/json">')[1].split("</script>")[0])
+        assert len(data["rows"]) == 1 and data["rows"][0]["title"] == title
+        return data["rows"][0]
+    brief = html_rows("概要.html")
+    assert "progress" not in brief and "conclusion" not in brief
+    detailed = html_rows("report.html", "--include-content")
+    assert detailed["progress"] == "last progress" and detailed["conclusion"] == ""
+    saved = (root / "report.html").read_bytes()
+    try:
+        command("export-html", "--output", str(root / "report.html"))
+        raise AssertionError("overwrote previous report")
+    except subprocess.CalledProcessError:
+        assert (root / "report.html").read_bytes() == saved

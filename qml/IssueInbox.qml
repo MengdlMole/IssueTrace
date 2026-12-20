@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Dialogs
 import QtQuick.Layouts
 
 Pane {
@@ -13,6 +14,46 @@ Pane {
     property alias compact: filters.compact
     signal progressRequested(string issueId)
     property string returnToId: ""
+    Dialog {
+        id: reportOptions
+        title: "导出 HTML 事件报告"
+        modal: true
+        anchors.centerIn: parent
+        width: Math.min(root.width - 32, 460)
+        onOpened: includeContent.checked = false
+        contentItem: ColumnLayout {
+            spacing: 10
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: "导出当前筛选的 " + issueList.count + " 个事件。报告可离线筛选、排序和打印。"
+            }
+            CheckBox { id: includeContent; text: "包含最新进展和事件结论正文" }
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: "概要包含标题、处理人、跟踪单和分类等。报告内的筛选只隐藏行，分享前请核对导出范围。"
+                color: root.muted
+            }
+        }
+        footer: DialogButtonBox {
+            Button { text: "取消"; onClicked: reportOptions.close() }
+            Button {
+                text: "选择保存位置…"
+                highlighted: true
+                onClicked: { reportOptions.close(); reportFile.open() }
+            }
+        }
+    }
+    FileDialog {
+        id: reportFile
+        title: "保存 HTML 事件报告"
+        fileMode: FileDialog.SaveFile
+        nameFilters: ["HTML 报告 (*.html)"]
+        defaultSuffix: "html"
+        options: FileDialog.DontConfirmOverwrite
+        onAccepted: root.controller.exportHtml(selectedFile, includeContent.checked)
+    }
     onIssueRequested: issueId => returnToId = issueId
     onProgressRequested: issueId => returnToId = issueId
     onVisibleChanged: {
@@ -494,6 +535,12 @@ Pane {
                             elide: Text.ElideMiddle
                         }
                         Label { text: root.controller.searching ? "检索中…" : issueList.count + " 个结果"; color: root.muted }
+                        QuietButton {
+                            objectName: "exportHtmlReportButton"
+                            text: "导出报告"
+                            enabled: !root.controller.searching && !filters.pending && !filters.invalidDuration && issueList.count > 0
+                            onClicked: reportOptions.open()
+                        }
                         QuietButton {
                             text: root.compact ? "详细视图" : "紧凑视图"
                             onClicked: root.compact = !root.compact

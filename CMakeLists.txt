@@ -160,7 +160,9 @@ if(ISSUETRACE_BUILD_DESKTOP)
     qt_policy(SET QTP0004 NEW)
 
     add_library(issuetrace_local src/app/local_materials.cpp src/app/event_service.cpp
-        src/app/relay_material.cpp)
+        src/app/relay_material.cpp src/app/html_report.cpp)
+    qt_add_resources(issuetrace_local desk_report
+        PREFIX "/desk" BASE resources FILES resources/templates/event-report.html)
     target_include_directories(issuetrace_local PUBLIC src/app)
     target_link_libraries(issuetrace_local PUBLIC issuetrace_core Qt6::Core PRIVATE ZLIB::ZLIB)
     FetchContent_Declare(desk_http

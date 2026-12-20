@@ -12,6 +12,7 @@ ColumnLayout {
     property var tags: []
     property string view: ""
     property bool expanded: false
+    readonly property bool pending: delay.running
     readonly property bool invalidDuration: maximum.value > 0 && maximum.value < minimum.value
     readonly property int advancedCount: [service.choice, version.choice, reporter.choice, owner.choice,
         ticket.text.trim(), minimum.value, maximum.value, days.currentIndex, conclusionBox.currentIndex].filter(v => !!v).length

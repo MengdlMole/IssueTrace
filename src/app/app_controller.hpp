@@ -197,6 +197,7 @@ public:
     Q_INVOKABLE void exportMarkdownToDefault();
     Q_INVOKABLE bool setDefaultExportPath(const QUrl& destination);
     Q_INVOKABLE void clearDefaultExportPath();
+    Q_INVOKABLE void exportHtml(const QUrl& destination, bool includeContent);
     Q_INVOKABLE void exportXlsx(const QUrl& destination);
     Q_INVOKABLE void verifyWorkspace();
     Q_INVOKABLE void backupWorkspace(const QUrl& destination);

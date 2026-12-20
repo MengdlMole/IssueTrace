@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>事件报告 · IssueTrace Desk</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f5f7fa;color:#192d41;font:14px/1.55 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1480px;margin:auto;padding:34px 4vw}
+header,.bar,.controls{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header,.bar{justify-content:space-between}
+h1{margin:2px 0;font-size:27px}h2{margin:0;font-size:16px}
+.brand{font-weight:700;letter-spacing:1.5px;color:#11695e;font-size:12px}
+small,.muted,footer{color:#52677a;font-size:12px}
+button,select,input{background:white;border:1px solid #cdd7df;border-radius:7px;color:inherit;font:inherit;min-height:36px;max-width:100%;padding:6px 10px}
+button,select,summary{cursor:pointer}
+button:hover,select:hover{border-color:#25776b}
+button:focus-visible,select:focus-visible,input:focus-visible,summary:focus-visible{outline:3px solid #65afce}
+.primary{color:white;background:#14695f;border-color:#14695f;font-weight:600}
+.stats{display:grid;grid-template-columns:repeat(5,1fr);gap:12px;margin:24px 0 16px}
+.stat,.panel{background:white;border:1px solid #dfe6eb;border-radius:12px}
+.stat{padding:15px 18px;display:flex;flex-direction:column;gap:6px}
+.stat strong{font-size:clamp(17px,2vw,24px);line-height:1.25}
+.stat:first-child{background:#153e48;color:white}.stat:first-child small{color:#d7edeb}
+.panel{padding:16px;margin-bottom:16px}.controls+.controls{margin-top:10px}
+#query{flex:1 1 220px}select{max-width:min(245px,100%)}.bar{padding:0 3px 12px}
+.list{padding:0;overflow:hidden}.row{display:grid;grid-template-columns:minmax(200px,2.6fr) 0.8fr 1fr 1.1fr 0.9fr 1.15fr;align-items:center;gap:12px;padding:13px 18px}
+.head{background:#eef3f6;color:#466074;font-size:12px;font-weight:600}
+.row>*{min-width:0;overflow-wrap:anywhere}
+details{border-top:1px solid #e4eaef}summary{list-style:none}summary::-webkit-details-marker{display:none}
+summary:hover,details[open] summary{background:#f3f9f8}
+.title{font-weight:600;display:block}.title:before{content:"›";display:inline-block;margin-right:9px;color:#157365;font-size:18px;line-height:1}
+details[open] .title:before{transform:rotate(90deg)}
+.tag{color:#14695f;font-size:12px;display:block;margin:3px 0 0 16px}
+.status{justify-self:start;border-radius:5px;background:#edf1f5;color:#3d556a;padding:3px 8px;font-size:12px}
+.investigating{background:#e4effe;color:#1d5794}.waiting{background:#fff1d7;color:#89510a}.completed{background:#ddf4ec;color:#12654d}
+.more{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px 22px;padding:16px 34px 22px;background:#f8fbfb}
+.more div{white-space:pre-wrap;overflow-wrap:anywhere}.more small{display:block;margin-bottom:3px}.wide{grid-column:span 2}
+#empty{padding:36px;text-align:center}footer{text-align:center;padding:8px}
+@media(max-width:850px){
+main{padding:20px 14px}.stats{grid-template-columns:repeat(2,1fr);gap:7px}.stat{padding:10px}.stat:last-child{grid-column:span 2}
+.head{display:none}summary.row{grid-template-columns:1fr 1fr;gap:7px;padding:12px}.subject{grid-column:span 2}.more{grid-template-columns:1fr 1fr;padding:14px}
+}
+@media print{
+@page{size:landscape;margin:12mm}body,main{background:white;padding:0;font-size:11px}
+.controls,button,.filters,footer,.more{display:none!important}.row{break-inside:avoid;padding:8px;grid-template-columns:2.6fr .8fr 1fr 1.1fr .9fr 1.15fr}
+.head{display:grid}.subject{grid-column:auto}.list{overflow:visible}.stats{grid-template-columns:repeat(5,1fr)}.stat:last-child{grid-column:auto}
+.stat:first-child,.stat:first-child small{background:white;color:inherit}.title:before{display:none}
+}
+</style>
+</head>
+<body>
+<main>
+<header><div><div class="brand">ISSUETRACE / DESK</div><h1>事件报告</h1><div class="muted" id="stamp"></div></div>
+<button class="primary" id="print">打印筛选结果</button></header>
+<noscript>请启用 JavaScript 以查看离线报告。</noscript>
+<section class="stats" aria-label="筛选结果统计">
+<div class="stat"><small>匹配事件</small><strong id="total"></strong></div>
+<div class="stat"><small>未完成</small><strong id="open"></strong></div>
+<div class="stat"><small>已完成</small><strong id="done"></strong></div>
+<div class="stat"><small>已完成但缺结论</small><strong id="missing"></strong></div>
+<div class="stat"><small>累计处理时间</small><strong id="time"></strong></div>
+</section>
+<section class="panel filters" aria-label="报告筛选">
+<div class="controls">
+<input type="search" id="query" aria-label="关键词" placeholder="搜索标题、跟踪单、服务等">
+<select id="status" aria-label="状态"></select><select id="priority" aria-label="优先级"></select>
+<select id="group" aria-label="分组"></select><select id="tags" aria-label="标签"></select>
+<select id="owner" aria-label="处理人"></select><select id="service" aria-label="服务"></select>
+<select id="conclusion" aria-label="结论"><option value="">结论不限</option><option value="yes">有结论</option><option value="no">无结论</option></select>
+</div>
+<div class="controls">
+<select id="date" aria-label="日期字段"><option value="created">创建日期</option><option value="updated">更新日期</option><option value="resolved">解决日期</option></select>
+<input type="date" id="start" aria-label="开始日期">至<input type="date" id="end" aria-label="结束日期">
+<button id="reset">重置筛选</button>
+</div>
+</section>
+<div class="bar"><h2 id="count" aria-live="polite"></h2>
+<div class="controls"><select id="sort" aria-label="排序"><option value="">导出顺序</option><option value="updated">最近更新</option><option value="created">最近创建</option><option value="ms">用时最长</option><option value="priority">优先级最高</option></select></div></div>
+<section class="panel list">
+<div class="row head"><span>事件 / 标签</span><span>状态</span><span>处理人</span><span>分组</span><span>累计用时</span><span>最后更新</span></div>
+<div id="rows"></div><div id="empty" hidden></div>
+</section>
+<div class="bar" id="pages"></div>
+<footer>本地静态快照 · 日期采用导出端本地时间 · 筛选不删除文件中的原始数据</footer>
+</main>
+<script id="data" type="application/json">@REPORT_DATA@</script>
+<script>
+"use strict";
+const get=id=>document.getElementById(id);
+const report=JSON.parse(get("data").textContent);
+const statuses=new Map([["pending","待处理"],["investigating","处理中"],["waiting","等待"],["completed","已完成"]]);
+const priorities=new Map([["urgent","紧急"],["high","高"],["normal","普通"],["low","低"]]);
+const fields=["status","priority","group","tags","owner","service"];
+const labels=["全部状态","全部优先级","全部分组","全部标签","全部处理人","全部服务"];
+const rows=report.rows.map(r=>{
+    r.statusLabel=statuses.get(r.status)||r.status;
+    r.priorityLabel=priorities.get(r.priority)||r.priority;
+    r.owner=r.owner||"未分配";
+    r.group=r.group||"默认分组";
+    r.tags=r.tags.split(",").map(t=>t.trim()).filter(Boolean);
+    r.search=[r.title,r.ticket,r.version,r.group,r.service,r.owner,r.tags.join(" "),r.progress,r.conclusion].join(" ").toLowerCase();
+    return r;
+});
+get("stamp").textContent="生成于 "+report.generated+" · 共 "+rows.length+" 个事件 · "+(report.details?"含最新进展和结论正文":"概要版");
+fields.forEach((key,i)=>{
+    const select=get(key);
+    select.add(new Option(labels[i],""));
+    const values=[...new Set(rows.flatMap(r=>r[key]).filter(Boolean))].sort((a,b)=>a.localeCompare(b,"zh-CN"));
+    for(const v of values) select.add(new Option(key==="status"?statuses.get(v)||v:key==="priority"?priorities.get(v)||v:v,v));
+});
+function node(tag,text,style){
+    const n=document.createElement(tag);
+    if(style)n.className=style;
+    n.textContent=text;
+    return n;
+}
+function duration(ms){
+    const s=Math.floor(ms/1000);
+    return s>=3600?Math.floor(s/3600)+" 时 "+Math.floor(s%3600/60)+" 分":s>=60?Math.floor(s/60)+" 分 "+s%60+" 秒":s+" 秒";
+}
+function card(r){
+    const details=document.createElement("details"),summary=node("summary","","row");
+    const title=node("div","","subject");
+    title.append(node("span",r.title,"title"));
+    if(r.tags.length)title.append(node("span",r.tags.map(t=>"#"+t).join("  "),"tag"));
+    summary.append(title,node("span",r.statusLabel,"status "+(statuses.has(r.status)?r.status:"")),
+        node("span",r.owner),node("span",r.group),node("span",duration(r.ms)),node("span",r.updated.slice(0,16),"muted"));
+    const more=node("div","","more");
+    function field(label,value,wide=false){
+        const cell=node("div","",wide?"wide":"");
+        cell.append(node("small",label),document.createTextNode(value||"—"));
+        more.append(cell);
+    }
+    field("优先级",r.priorityLabel);field("服务",r.service);field("版本",r.version);field("跟踪单",r.ticket);
+    field("创建时间",r.created);field("解决时间",r.resolved||"未解决");field("最后更新",r.updated);field("事件结论",r.hasConclusion?"已填写":"未填写");
+    if(report.details){field("最新进展",r.progress,true);field("结论正文",r.conclusion,true)}
+    details.append(summary,more);
+    return details;
+}
+const size=50;
+let matches=[],page=0;
+function render(printAll=false){
+    const start=printAll?0:page*size;
+    const shown=printAll?matches:matches.slice(start,start+size);
+    get("rows").replaceChildren(...shown.map(card));
+    const pages=get("pages");
+    pages.replaceChildren();
+    if(!printAll&&matches.length>size){
+        function button(title,step,disabled){
+            const b=node("button",title);
+            b.disabled=disabled;
+            b.onclick=()=>{page+=step;render();get("count").scrollIntoView()};
+            return b;
+        }
+        pages.append(button("上一页",-1,page===0),node("span",(page+1)+" / "+Math.ceil(matches.length/size)),button("下一页",1,start+size>=matches.length));
+    }
+}
+function filter(){
+    const terms=get("query").value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const from=get("start").value,to=get("end").value,date=get("date").value,sort=get("sort").value;
+    const conclusion=get("conclusion").value;
+    const active=fields.map(key=>[key,get(key).value]).filter(pair=>pair[1]);
+    matches=rows.filter(r=>{
+        const d=r[date].slice(0,10);
+        if((from||to)&&(!d||from&&d<from||to&&d>to))return false;
+        if(conclusion&&r.hasConclusion!==(conclusion==="yes"))return false;
+        return active.every(([k,v])=>k==="tags"?r.tags.includes(v):r[k]===v)&&terms.every(t=>r.search.includes(t));
+    });
+    if(sort==="priority"){
+        const order=[...priorities.keys()];
+        matches.sort((a,b)=>order.indexOf(a.priority)-order.indexOf(b.priority));
+    }else if(sort)matches.sort((a,b)=>a[sort]<b[sort]?1:a[sort]>b[sort]?-1:0);
+    const done=matches.filter(r=>r.status==="completed");
+    get("total").textContent=matches.length;
+    get("done").textContent=done.length;
+    get("open").textContent=matches.length-done.length;
+    get("missing").textContent=done.filter(r=>!r.hasConclusion).length;
+    get("time").textContent=duration(matches.reduce((sum,r)=>sum+r.ms,0));
+    get("count").textContent="事件明细 · "+matches.length+" / "+rows.length;
+    get("empty").hidden=matches.length>0;
+    get("empty").textContent=from&&to&&from>to?"开始日期不能晚于结束日期":"没有匹配的事件";
+    page=0;
+    render();
+}
+document.querySelectorAll("input,select").forEach(el=>el.addEventListener("input",filter));
+get("reset").onclick=()=>{
+    document.querySelectorAll("input,select").forEach(el=>{if(el.tagName==="SELECT")el.selectedIndex=0;else el.value=""});
+    filter();
+};
+get("print").onclick=()=>window.print();
+window.addEventListener("beforeprint",()=>render(true));
+window.addEventListener("afterprint",()=>render());
+filter();
+</script>
+</body>
+</html>

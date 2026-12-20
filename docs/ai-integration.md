@@ -13,10 +13,11 @@ issuetrace-cli local create --workspace ./workspace --title "核对回调超时"
 issuetrace-cli local list --workspace ./workspace --group "支付" --tag "排查" --from 2026-12-01 --until 2027-01-01
 issuetrace-cli local export --workspace ./workspace --group "支付" --output ./archives
 issuetrace-cli local export-table --workspace ./workspace --tag "排查" --output events.xlsx
+issuetrace-cli local export-html --workspace ./workspace --tag "排查" --output events.html
 issuetrace-cli local report --workspace ./workspace --by month --from 2026-12-01 --until 2027-01-01 --output summary.xlsx
 ```
 
-`export` 在已存在的输出目录中创建一个批次目录，每个事件复用 Desk 的 Markdown 材料归档。可用 `--overview-only` 省略时间线。`export-table` 写事件明细 XLSX。`report` 返回 JSON 汇总，提供 `--output` 时同时写入汇总 XLSX。
+`export` 在已存在的输出目录中创建一个批次目录，每个事件复用 Desk 的 Markdown 材料归档。可用 `--overview-only` 省略时间线。`export-table` 写事件明细 XLSX。`export-html` 写可离线筛选和打印的报告，默认不带进展和结论正文。仅在需要正文时加 `--include-content`。分享范围以导出前的筛选条件为准。`report` 返回 JSON 汇总，提供 `--output` 时同时写入汇总 XLSX。
 
 启动本机 API 前，给服务进程设置独立的随机环境变量 `ISSUETRACE_DESK_TOKEN`。例如在可用 OpenSSL 的终端中运行：
 
