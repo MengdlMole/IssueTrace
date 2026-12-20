@@ -93,6 +93,13 @@ jobs:
           elif [[ "$GITHUB_EVENT_NAME" == push ]]; then
             release_tag="v$version"
             subject="$(git log -1 --format=%s)"
+            # Repackage an already verified build without moving the original public tag.
+            if [[ "$GITHUB_REF_TYPE" == branch && "$subject" == "release: assemble Desk $release_tag-r"* ]]; then
+              revision="${subject#release: assemble Desk $release_tag-r}"
+              revision="${revision%% *}"
+              [[ "$revision" =~ ^[1-9][0-9]*$ ]]
+              release_tag="$release_tag-r$revision"
+            fi
             if [[ "$GITHUB_REF_TYPE" == tag ]]; then
               test "$GITHUB_REF_NAME" = "$release_tag"
             elif [[ "$subject" == "release: prepare Desk $release_tag" ]]; then
@@ -108,8 +115,13 @@ jobs:
               source_ref="$(jq -er .head_sha <<<"$run")"
               [[ "$source_ref" =~ ^[0-9a-f]{40}$ ]]
               if [[ "$(jq -r .head_branch <<<"$run")" == main ]]; then
-                fetch_release_ref "$source_ref"
-                test "$(git log -1 --format=%s "$source_ref")" = "release: prepare Desk $release_tag"
+                if [[ "$release_tag" == *-r* ]]; then
+                  test "$(jq -r .conclusion <<<"$run")" = success
+                  [[ "$(jq -r .head_commit.message <<<"$run")" == "ci: verify Desk packages"* ]]
+                else
+                  fetch_release_ref "$source_ref"
+                  test "$(git log -1 --format=%s "$source_ref")" = "release: prepare Desk $release_tag"
+                fi
                 create_tag=true
               else
                 bash .github/ensure-release-tag.sh "$release_tag" "$source_ref" false

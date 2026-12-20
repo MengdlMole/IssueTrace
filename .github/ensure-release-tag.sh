@@ -5,7 +5,8 @@ tag=${1:?}
 sha=${2:?}
 create=${3:?}
 repo=${GITHUB_REPOSITORY:?}
-[[ "$tag" =~ ^(relay-)?v[0-9]+\.[0-9]+\.[0-9]+$ && "$sha" =~ ^[0-9a-f]{40}$ ]]
+[[ "$tag" =~ ^(relay-)?v[0-9]+\.[0-9]+\.[0-9]+$ || "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-r[1-9][0-9]*$ ]]
+[[ "$sha" =~ ^[0-9a-f]{40}$ ]]
 ref="refs/tags/$tag"
 existing=$(gh api "repos/$repo/git/matching-refs/tags/$tag" | jq -r --arg ref "$ref" '.[] | select(.ref == $ref) | .ref')
 if [[ -z "$existing" && "$create" == true ]]; then
