@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(IssueTrace VERSION 3.0.0 LANGUAGES C CXX)
+project(IssueTrace VERSION 3.1.0 LANGUAGES C CXX)
 
 # Placeholder identity for development archives. A stable release must override
 # this with an identifier controlled by the publisher.
@@ -394,6 +394,8 @@ if(ISSUETRACE_BUILD_DESKTOP)
         issuetrace_ui_test(timeline_edit timeline-edit)
         issuetrace_ui_test(tracked_duration_edit tracked-duration-edit)
         issuetrace_ui_test(explicit_metadata_save explicit-metadata-save)
+        issuetrace_ui_test(detail_typing detail-typing)
+        issuetrace_ui_test(management_conclusion management-conclusion)
         issuetrace_ui_test(lifecycle_calendar lifecycle-calendar)
         issuetrace_ui_test(two_pane_navigation two-pane-navigation)
     endif()

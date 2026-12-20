@@ -14,7 +14,7 @@ ColumnLayout {
     property bool expanded: false
     readonly property bool invalidDuration: maximum.value > 0 && maximum.value < minimum.value
     readonly property int advancedCount: [service.choice, version.choice, reporter.choice, owner.choice,
-        ticket.text.trim(), minimum.value, maximum.value, days.currentIndex].filter(v => !!v).length
+        ticket.text.trim(), minimum.value, maximum.value, days.currentIndex, conclusionBox.currentIndex].filter(v => !!v).length
     signal requested(var filters)
     spacing: 9
 
@@ -63,7 +63,8 @@ ColumnLayout {
         groupPath = f.group
         tags = f.tags ? f.tags.split(",") : []
         for (const [box, value] of [[scope, f.scope], [priority, f.priority],
-                                   [statusBox, f.status], [days, f.days]])
+                                   [statusBox, f.status], [days, f.days],
+                                   [conclusionBox, f.conclusion || ""]])
             box.currentIndex = Math.max(0, box.indexOfValue(value))
         dateField.currentIndex = f.dateField === "created" ? 1 : 0
         service.choice = f.service
@@ -84,6 +85,7 @@ ColumnLayout {
     function snapshot() {
         return {sort: sort, compact: compact, text: search.text, scope: scope.currentValue, view: view,
             status: statusBox.currentValue, priority: priority.currentValue,
+            conclusion: conclusionBox.currentValue,
             group: groupPath, tags: tags.join(","), exactFields: true,
             service: service.choice, version: version.choice, ticket: ticket.text,
             reporter: reporter.choice, assignee: owner.choice,
@@ -95,7 +97,7 @@ ColumnLayout {
         ticket.clear()
         service.choice = version.choice = reporter.choice = owner.choice = ""
         priority.currentIndex = statusBox.currentIndex = scope.currentIndex = 0
-        days.currentIndex = dateField.currentIndex = 0
+        days.currentIndex = dateField.currentIndex = conclusionBox.currentIndex = 0
         minimum.value = maximum.value = 0
         tags = []
         groupPath = view = ""
@@ -110,7 +112,7 @@ ColumnLayout {
         function add(label, clear) { result.push({label: label, clear: clear}) }
         if (search.text.trim()) add(scope.currentText + " · " + search.text.trim(), () => search.clear())
         if (groupPath) add(groupPath === "__default__" ? "默认分组" : groupPath, () => groupPath = "")
-        for (const box of [statusBox, priority])
+        for (const box of [statusBox, priority, conclusionBox])
             if (box.currentIndex > 0) add(box.currentText, () => box.currentIndex = 0)
         for (const box of [owner, reporter, service, version])
             if (box.choice) add(box.caption + " · " + box.choice, () => box.choice = "")
@@ -395,8 +397,18 @@ ColumnLayout {
                     onValueModified: delay.restart()
                 }
             }
+            ComboBox {
+                id: conclusionBox
+                objectName: "managementConclusionFilter"
+                Layout.fillWidth: true
+                Accessible.name: "事件结论"
+                model: [{label:"结论不限",value:""}, {label:"有结论",value:"present"},
+                        {label:"无结论",value:"missing"}]
+                textRole: "label"; valueRole: "value"
+                onActivated: bar.apply()
+            }
             Label {
-                Layout.columnSpan: 4
+                Layout.columnSpan: 3
                 Layout.fillWidth: true
                 horizontalAlignment: Text.AlignRight
                 text: bar.invalidDuration ? "最小处理时长不能大于最大值" : "处理时长范围 · 分钟，0 表示不限"

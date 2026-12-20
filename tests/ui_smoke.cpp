@@ -955,6 +955,79 @@ int runScenario(QApplication& app, QQuickWindow* window, AppController& controll
                 app.exit(0);
                     });
             });
+    } else if (arguments.contains(QStringLiteral("--verify-management-conclusion"))) {
+        if (!controller.createQuickIssue("核对事件结论", "") ||
+            !controller.addTimelineEntry("conclusion", "时间线结论")) return 9;
+        QTimer::singleShot(150, &app, [&app, window, &controller] {
+            auto* filters = window->findChild<QObject*>("managementFilters");
+            auto* box = window->findChild<QObject*>("managementConclusionFilter");
+            const auto select = [box](int index) {
+                return box && box->setProperty("currentIndex", index) &&
+                    QMetaObject::invokeMethod(box, "activated", Q_ARG(int, index));
+            };
+            if (!filters || !select(2) || controller.issues().size() != 1) return app.exit(9);
+            auto issue = controller.selectedIssue();
+            issue["conclusion"] = "服务恢复\n  已验证";
+            if (!controller.saveIssue(issue) || !controller.issues().isEmpty() ||
+                !select(1) || controller.issues().size() != 1) return app.exit(9);
+            QApplication::processEvents();
+            const auto preview = [](auto&& self, QQuickItem* item) -> bool {
+                if (item->objectName() == "managementConclusionPreview" && item->isVisible())
+                    return item->property("text").toString() == "结论 · 服务恢复 已验证";
+                for (auto* child : item->childItems())
+                    if (self(self, child)) return true;
+                return false;
+            };
+            if (!preview(preview, window->contentItem())) return app.exit(10);
+            QVariant snapshot;
+            if (!QMetaObject::invokeMethod(filters, "snapshot", Q_RETURN_ARG(QVariant, snapshot)) ||
+                !QMetaObject::invokeMethod(filters, "clearAll") || box->property("currentIndex") != 0 ||
+                !QMetaObject::invokeMethod(filters, "restore", Q_ARG(QVariant, snapshot)) ||
+                box->property("currentIndex") != 1) return app.exit(11);
+            issue = controller.selectedIssue();
+            issue["conclusion"] = "";
+            app.exit(controller.saveIssue(issue) && controller.issues().isEmpty() &&
+                     select(2) && controller.issues().size() == 1 ? 0 : 12);
+        });
+    } else if (arguments.contains(QStringLiteral("--verify-detail-typing"))) {
+        controller.createQuickIssue("Typing", "", "");
+        for (int i = 0; i < 60; ++i)
+            if (!controller.addTimelineEntry("progress", QString::number(i))) return 9;
+        auto* details = window->findChild<QObject*>("eventDetailsDialog");
+        if (!details || !QMetaObject::invokeMethod(details, "open")) return 9;
+        QTimer::singleShot(150, &app, [&app, &controller, details] {
+            auto* description = details->findChild<QQuickItem*>("event-form-description");
+            auto* conclusion = details->findChild<QQuickItem*>("issueConclusionEditor");
+            if (!description || !conclusion) return app.exit(9);
+            const auto id = controller.selectedIssue().value("id").toString();
+            const auto logs = QStringLiteral("处理日志 request=0123456789abcdef status=200\n").repeated(3000);
+            const auto insert = [](QQuickItem* item, int at, const QString& text) {
+                return QMetaObject::invokeMethod(item, "insert", Q_ARG(int, at), Q_ARG(QString, text));
+            };
+            description->forceActiveFocus();
+            if (!insert(description, 0, logs)) return app.exit(9);
+            QApplication::processEvents();
+            conclusion->forceActiveFocus();
+            QElapsedTimer timer;
+            timer.start();
+            for (int i = 0; i < 200; ++i)
+                if (!insert(conclusion, i, "字")) return app.exit(9);
+            QTextStream(stdout) << "200 edits with long description: " << timer.elapsed() << " ms\n";
+            const auto draft = controller.detailsDraft(id);
+            if (draft.value("original_problem") != logs || draft.value("conclusion") != QString(200, QChar(u'字')) ||
+                !controller.selectedIssue().value("conclusion").toString().isEmpty() ||
+                !controller.flushDrafts() || controller.detailsDraft(id) != draft ||
+                !QMetaObject::invokeMethod(details, "close") || !QMetaObject::invokeMethod(details, "open") ||
+                description->property("text") != logs || conclusion->property("text") != draft.value("conclusion"))
+                return app.exit(9);
+            description->forceActiveFocus();
+            if (!insert(description, static_cast<int>(logs.size()), "补充") ||
+                !QMetaObject::invokeMethod(details, "save") ||
+                controller.selectedIssue().value("original_problem").toString() != logs + "补充" ||
+                controller.selectedIssue().value("conclusion") != draft.value("conclusion") ||
+                !controller.detailsDraft(id).isEmpty()) return app.exit(9);
+            app.exit(0);
+        });
     } else if (arguments.contains(QStringLiteral("--verify-explicit-metadata-save"))) {
         controller.createQuickIssue(QStringLiteral("历史人员样本"),
                                     QStringLiteral("张三 111"),
@@ -1006,19 +1079,15 @@ int runScenario(QApplication& app, QQuickWindow* window, AppController& controll
                 const auto initialDescriptionWidth = widthOf(descriptionEditor);
                 const auto initialConclusionWidth = widthOf(conclusionEditor);
                 const auto longText = QString(4096, QLatin1Char('W'));
-                const auto longFieldsEdited = details &&
-                    QMetaObject::invokeMethod(
-                        details, "setDraftField",
-                        Q_ARG(QVariant, QVariant(QStringLiteral("title"))),
-                        Q_ARG(QVariant, QVariant(longText))) &&
-                    QMetaObject::invokeMethod(
-                        details, "setDraftField",
-                        Q_ARG(QVariant, QVariant(QStringLiteral("original_problem"))),
-                        Q_ARG(QVariant, QVariant(longText))) &&
-                    QMetaObject::invokeMethod(
-                        details, "setDraftField",
-                        Q_ARG(QVariant, QVariant(QStringLiteral("conclusion"))),
-                        Q_ARG(QVariant, QVariant(longText)));
+                const auto editText = [details](const QString& name, const QString& text) {
+                    auto* input = details->findChild<QQuickItem*>(name);
+                    if (!input) return false;
+                    input->forceActiveFocus();
+                    return input->setProperty("text", text) && input->property("text") == text;
+                };
+                const auto longFieldsEdited = editText("event-form-title", longText) &&
+                    editText("event-form-description", longText) &&
+                    editText("issueConclusionEditor", longText);
                 QApplication::processEvents();
                 const auto dialogWidth = details
                     ? details->property("width").toDouble() : 0.0;
@@ -1052,18 +1121,14 @@ int runScenario(QApplication& app, QQuickWindow* window, AppController& controll
                 const auto twoColumnFieldsAligned =
                     fieldsAreAligned(reporter, priority) &&
                     fieldsAreAligned(createdAt, resolvedAt);
-                const auto editTitle = details && QMetaObject::invokeMethod(
-                    details, "setDraftField",
-                    Q_ARG(QVariant, QVariant(QStringLiteral("title"))),
-                    Q_ARG(QVariant, QVariant(QStringLiteral("  用户输入 保留  "))));
+                const auto editTitle = editText("event-form-title", QStringLiteral("  用户输入 保留  "));
                 const auto backendUnchanged =
                     controller.selectedIssue().value(QStringLiteral("reporter")).toString() ==
                         QStringLiteral("旧提出人") &&
                     controller.selectedIssue().value(QStringLiteral("assignee")).toString() ==
                         QStringLiteral("旧处理人");
                 controller.selectIssue(targetId);
-                const auto draft = details
-                    ? details->property("draftIssue").toMap() : QVariantMap{};
+                const auto draft = controller.detailsDraft(targetId);
                 const auto draftPreserved =
                     draft.value(QStringLiteral("reporter")).toString() ==
                         QStringLiteral("张三 111") &&

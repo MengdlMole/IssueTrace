@@ -391,5 +391,10 @@ jobs:
         run: |
           set -euo pipefail
           bash .github/ensure-release-tag.sh "$RELEASE_TAG" "$RELEASE_SOURCE_REF" "$CREATE_TAG"
+          notes=(--generate-notes)
+          notes_file=".github/release-notes/desk-$RELEASE_TAG.md"
+          if [[ -s "$notes_file" ]]; then
+            notes=(--notes "$(cat "$notes_file")")
+          fi
           cd release-assets
-          bash ../.github/draft-release.sh "$RELEASE_TAG" "IssueTrace Desk $RELEASE_TAG" --generate-notes
+          bash ../.github/draft-release.sh "$RELEASE_TAG" "IssueTrace Desk $RELEASE_TAG" "${notes[@]}"

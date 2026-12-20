@@ -232,6 +232,7 @@ signals:
                      const QString& message);
 
 private:
+    bool writeDrafts(issuetrace::IssueStore::DraftWrite mode);
     void runRelayImport(std::function<issuetrace::RelayImportResult(issuetrace::IssueStore&)> operation);
     void startMaterialJob(bool importing,
                           std::function<QString(issuetrace::IssueStore&)> operation,

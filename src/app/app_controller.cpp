@@ -146,7 +146,9 @@ qint64 parseLocalTimestamp(const QString& value, const char* fieldName) {
 }  // namespace
 
 AppController::AppController(QObject* parent) : QObject(parent) {
-    connect(&drafts_.timer, &QTimer::timeout, this, &AppController::flushDrafts);
+    connect(&drafts_.timer, &QTimer::timeout, this, [this] {
+        writeDrafts(issuetrace::IssueStore::DraftWrite::Try);
+    });
     activeQuery_.sort = "updated_desc";
     loadDefaultFormTemplate();
     defaultExportPath_ = QSettings{}
@@ -1659,8 +1661,12 @@ void AppController::queueReturnDraft(const QString& id, const QString& operation
 }
 
 bool AppController::flushDrafts() {
+    return writeDrafts(issuetrace::IssueStore::DraftWrite::Wait);
+}
+
+bool AppController::writeDrafts(issuetrace::IssueStore::DraftWrite mode) {
     try {
-        drafts_.flush(store_.get());
+        drafts_.flush(store_.get(), mode);
         return true;
     } catch (const std::exception& e) {
         setStatus(QStringLiteral("编辑草稿未保存，请检查工作区：") + QString::fromUtf8(e.what()));
@@ -1718,6 +1724,9 @@ void AppController::filterIssues(const QVariantMap& filters) {
     query.scope = field("scope");
     query.sort = field("sort");
     query.quickView = field("view");
+    const auto conclusion = field("conclusion");
+    if (conclusion == "present") query.hasConclusion = true;
+    else if (conclusion == "missing") query.hasConclusion = false;
     query.staleDays = query.quickView == "stale" ? 7 : 0;
     query.exactFields = filters.value("exactFields").toBool();
     query.minimumTrackedMinutes = std::max(0, filters.value("minimum").toInt());

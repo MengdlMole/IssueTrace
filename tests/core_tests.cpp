@@ -780,9 +780,11 @@ void testHierarchicalGroupFiltering() {
         parent.tags = "线上, 超时"; // Older CLI builds inserted a space after each separator.
         parent.version = "v2.3";
         parent.ticket = "INC-100";
+        parent.conclusion = "  已验证\n恢复正常";
         store.updateIssue(parent);
         auto child = store.createIssue("支付回调事项", "");
         child.groupName = "支付域/回调";
+        child.conclusion = " \n\t　";
         child.tags = "线上";
         store.updateIssue(child);
         static_cast<void>(store.createIssue("未分组事项", ""));
@@ -790,6 +792,13 @@ void testHierarchicalGroupFiltering() {
         issuetrace::IssueQuery query;
         query.groupPath = "支付域";
         assert(store.searchIssues(query).size() == 2);
+        query.hasConclusion = true;
+        auto matches = store.searchIssues(query);
+        assert(matches.size() == 1 && matches.front().id == parent.id);
+        query.hasConclusion = false;
+        matches = store.searchIssues(query);
+        assert(matches.size() == 1 && matches.front().id == child.id);
+        query.hasConclusion.reset();
         query.groupPath = "支付域/回调";
         assert(store.searchIssues(query).size() == 1);
         query.groupPath = "__default__";

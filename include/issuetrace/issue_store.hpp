@@ -123,6 +123,7 @@ struct IssueQuery {
     std::vector<std::string> terms;
     std::string scope;
     std::string quickView;
+    std::optional<bool> hasConclusion;
     std::int64_t since{}, until{};
     bool createdRange{}, exactFields{};
     bool operator==(const IssueQuery&) const = default;
@@ -265,7 +266,10 @@ public:
     void saveEntryDraft(const std::string& entryId, const std::string& json);
     [[nodiscard]] std::optional<std::string> workspaceValue(
         const std::string& key) const;
-    void saveDraftBatch(const std::unordered_map<std::string, std::string>& drafts);
+    enum class DraftWrite { Wait, Try };
+    // Try returns false only when another writer owns the database.
+    [[nodiscard]] bool saveDraftBatch(const std::unordered_map<std::string, std::string>& drafts,
+                                      DraftWrite mode = DraftWrite::Wait);
     void setWorkspaceValue(const std::string& key, const std::string& value);
     [[nodiscard]] std::optional<std::string> activeFormTemplateJson() const;
     void publishFormTemplate(const std::string& templateId, int version,

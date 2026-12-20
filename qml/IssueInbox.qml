@@ -662,6 +662,7 @@ Pane {
                                     }
                                 }
                                 Label {
+                                    id: searchMatch
                                     readonly property string snippet: root.excerpt(issueCard.issue)
                                     visible: !!snippet
                                     Layout.fillWidth: true
@@ -669,6 +670,20 @@ Pane {
                                     textFormat: Text.StyledText
                                     text: root.highlight(snippet)
                                     color: root.muted
+                                    elide: Text.ElideRight
+                                    maximumLineCount: 1
+                                }
+                                Label {
+                                    objectName: "managementConclusionPreview"
+                                    readonly property string summary: (issueCard.issue.conclusion || "").trim()
+                                    visible: !!summary && !searchMatch.snippet.startsWith("结论 · ")
+                                    Layout.fillWidth: true
+                                    Layout.minimumWidth: 0
+                                    textFormat: Text.PlainText
+                                    text: visible ? "结论 · " + summary.slice(0, 160).replace(/\s+/g, " ") +
+                                                    (summary.length > 160 ? "…" : "") : ""
+                                    color: root.muted
+                                    font.pixelSize: 13
                                     elide: Text.ElideRight
                                     maximumLineCount: 1
                                 }

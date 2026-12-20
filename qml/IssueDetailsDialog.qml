@@ -20,14 +20,13 @@ Dialog {
 
     function setDraftField(id, value) {
         if (loadingForm || saving || loadFailed || !opened || !draftIssue.id || draftIssue.id !== controller.selectedIssue.id) return
-        const updated = Object.assign({}, draftIssue)
-        updated[id] = value
-        draftIssue = updated
-        const fields = Object.assign({}, changes, {id: updated.id, formToken: updated.formToken})
-        fields[id] = value
-        changes = fields
+        // Editors own their live text. Replacing the snapshot on every keystroke
+        // would rebind all fields, including long descriptions and conclusions.
+        if (changes[id] === value) return
+        if (!dirty) changes = {id: draftIssue.id, formToken: draftIssue.formToken}
+        changes[id] = value
         dirty = true
-        controller.queueDetailsDraft(updated.id, fields)
+        controller.queueDetailsDraft(draftIssue.id, changes)
     }
     function syncTrackedDurationInputs() {
         const totalMinutes = Math.floor(Number(
@@ -52,7 +51,7 @@ Dialog {
         loadFailed = !!draft.loadFailed
         if (!draft.id || loadFailed) return
         loadingForm = true
-        changes = draft
+        changes = Object.assign({}, draft)
         draftIssue = Object.assign({}, draftIssue, draft)
         dirty = restored = true
         loadingForm = false
@@ -60,7 +59,7 @@ Dialog {
     function save() {
         if (!dirty || controller.selectedIssue.id === undefined) return true
         saving = true
-        const saved = controller.saveIssue(draftIssue)
+        const saved = controller.saveIssue(Object.assign({}, draftIssue, changes))
         saving = false
         if (!saved) return false
         reload()

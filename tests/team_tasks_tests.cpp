@@ -2,6 +2,9 @@
 #include "local_materials.hpp"
 
 #include <QCoreApplication>
+#include <QElapsedTimer>
+#include <QDebug>
+#include <QEventLoop>
 #include <QTemporaryDir>
 #include <sqlite3.h>
 #include <cassert>
@@ -49,6 +52,30 @@ int main(int argc, char** argv) {
     const auto sql = [&](const char* command) {
         assert(sqlite3_exec(db, command, nullptr, nullptr, nullptr) == SQLITE_OK);
     };
+    // Isolate the timer retry from the transaction rollback test below.
+    DraftBuffer retry;
+    QEventLoop loop;
+    QObject::connect(&retry.timer, &QTimer::timeout, &loop, [&] {
+        retry.flush(&store, issuetrace::IssueStore::DraftWrite::Try);
+        loop.quit();
+    });
+    retry.queueForm("details.retry", {{"title", "输入中"}});
+    sql("BEGIN IMMEDIATE");
+    QElapsedTimer elapsed;
+    elapsed.start();
+    retry.flush(&store, issuetrace::IssueStore::DraftWrite::Try);
+    qInfo() << "Autosave with concurrent writer:" << elapsed.elapsed() << "ms";
+    assert(elapsed.elapsed() < 1000 && retry.timer.isActive());
+    assert(retry.read(store, "details.retry").contains("输入中"));
+    assert(!store.workspaceValue("details.retry"));
+    retry.queueForm("details.retry", {{"title", "最新输入"}});
+    sql("ROLLBACK");
+    QTimer::singleShot(3000, &loop, &QEventLoop::quit);
+    loop.exec();
+    assert(!retry.timer.isActive());
+    assert(store.workspaceValue("details.retry") == retry.read(store, "details.retry").toStdString());
+    assert(retry.read(store, "details.retry").contains("最新输入"));
+
     sql("CREATE TABLE draft_probe(n INTEGER); INSERT INTO draft_probe VALUES(0);"
         "CREATE TRIGGER fail_draft BEFORE INSERT ON metadata BEGIN "
         "UPDATE draft_probe SET n=n+1;"

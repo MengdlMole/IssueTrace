@@ -32,6 +32,7 @@ namespace issuetrace {
 namespace {
 
 constexpr int kSchemaVersion = 10;
+constexpr int kBusyTimeoutMs = 3000;
 constexpr auto restoreRollbackPrefix = ".restore-rollback-";
 
 std::string pathUtf8(const std::filesystem::path& path) {
@@ -807,7 +808,7 @@ public:
         }
         std::optional<std::filesystem::path> preMigrationBackup;
         try {
-            sqlite3_busy_timeout(db_, 3000);
+            sqlite3_busy_timeout(db_, kBusyTimeoutMs);
             execute(db_, "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; "
                          "PRAGMA synchronous=NORMAL; PRAGMA secure_delete=ON;");
             const auto existingVersion = existingSchemaVersion(db_);
@@ -1387,6 +1388,12 @@ static std::vector<StoredIssue> queryIssues(sqlite3* database, const IssueQuery&
         sql += "AND i.status<>'completed' ";
     if (query.quickView == "unassigned") sql += "AND trim(i.assignee)='' ";
     if (query.quickView == "running") sql += "AND i.timer_started_at IS NOT NULL ";
+    if (query.hasConclusion.has_value()) {
+        // Match the card's JavaScript trim(), including full-width spaces and pasted line breaks.
+        sql += "AND trim(i.conclusion,char(9,10,11,12,13,32,160,5760,8192,8193,8194,8195,"
+               "8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,65279))";
+        sql += *query.hasConclusion ? "<>'' " : "='' ";
+    }
     if (query.quickView == "relay") sql += "AND EXISTS(SELECT 1 FROM relay_links WHERE issue_id=i.id) ";
 
     // Long terms use the trigram index. One- and two-character fragments
@@ -2624,9 +2631,20 @@ std::optional<std::string> IssueStore::workspaceValue(
     return std::nullopt;
 }
 
-void IssueStore::saveDraftBatch(const std::unordered_map<std::string, std::string>& drafts) {
-    if (drafts.empty()) return;
-    execute(impl_->db_, "BEGIN IMMEDIATE");
+bool IssueStore::saveDraftBatch(const std::unordered_map<std::string, std::string>& drafts,
+                                DraftWrite mode) {
+    if (drafts.empty()) return true;
+    if (mode == DraftWrite::Try) {
+        // The UI timer must not wait for another writer. Restore the normal
+        // timeout immediately after acquiring (or failing to acquire) the lock.
+        sqlite3_busy_timeout(impl_->db_, 0);
+        const int rc = sqlite3_exec(impl_->db_, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr);
+        sqlite3_busy_timeout(impl_->db_, kBusyTimeoutMs);
+        if (rc == SQLITE_BUSY) return false;
+        if (rc != SQLITE_OK) throw std::runtime_error(sqlite3_errmsg(impl_->db_));
+    } else {
+        execute(impl_->db_, "BEGIN IMMEDIATE");
+    }
     try {
         constexpr std::string_view entry = "entry_edit.";
         for (const auto& [key, value] : drafts) {
@@ -2634,6 +2652,7 @@ void IssueStore::saveDraftBatch(const std::unordered_map<std::string, std::strin
             else setWorkspaceValue(key, value);
         }
         execute(impl_->db_, "COMMIT");
+        return true;
     } catch (...) {
         sqlite3_exec(impl_->db_, "ROLLBACK", nullptr, nullptr, nullptr);
         throw;

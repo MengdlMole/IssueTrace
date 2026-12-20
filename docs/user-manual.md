@@ -1,6 +1,6 @@
 # IssueTrace 用户使用手册
 
-适用版本为 Desk 3.0.0 和 Relay 1.0.0。两个程序独立安装、独立升级。只记录个人事件，下载 Desk 即可。只处理团队事件，管理员部署一份 Relay，其他人用浏览器即可。需要保留个人排查笔记再选择性回传时，同时使用两者。
+适用版本为 Desk 3.1.0 和 Relay 1.0.0。两个程序独立安装、独立升级。只记录个人事件，下载 Desk 即可。只处理团队事件，管理员部署一份 Relay，其他人用浏览器即可。需要保留个人排查笔记再选择性回传时，同时使用两者。
 
 | 要做的事 | 从哪里开始 |
 |---|---|
@@ -22,17 +22,17 @@
 
 | 平台 | Desk 便携包 | Relay 服务包 |
 |---|---|---|
-| Windows 11 x64 | `IssueTrace-3.0.0-windows-x86_64-dev.zip` | `IssueTrace-Relay-1.0.0-windows-x86_64.zip` |
-| macOS Apple Silicon | `IssueTrace-3.0.0-macos-arm64-dev.zip` | `IssueTrace-Relay-1.0.0-macos-arm64.tar.gz` |
-| Linux x64 | `IssueTrace-3.0.0-linux-x86_64-dev.tar.gz` | `IssueTrace-Relay-1.0.0-linux-x86_64.tar.gz` |
-| Linux ARM64 | `IssueTrace-3.0.0-linux-arm64-dev.tar.gz` | `IssueTrace-Relay-1.0.0-linux-arm64.tar.gz` |
+| Windows 11 x64 | `IssueTrace-3.1.0-windows-x86_64-dev.zip` | `IssueTrace-Relay-1.0.0-windows-x86_64.zip` |
+| macOS Apple Silicon | `IssueTrace-3.1.0-macos-arm64-dev.zip` | `IssueTrace-Relay-1.0.0-macos-arm64.tar.gz` |
+| Linux x64 | `IssueTrace-3.1.0-linux-x86_64-dev.tar.gz` | `IssueTrace-Relay-1.0.0-linux-x86_64.tar.gz` |
+| Linux ARM64 | `IssueTrace-3.1.0-linux-arm64-dev.tar.gz` | `IssueTrace-Relay-1.0.0-linux-arm64.tar.gz` |
 
 在下载目录校验文件。以下以 Desk 为例，校验 Relay 时替换文件名。校验失败请停止解压，重新获取匹配版本的压缩包和摘要。
 
 Windows
 
 ```powershell
-$archive = 'IssueTrace-3.0.0-windows-x86_64-dev.zip'
+$archive = 'IssueTrace-3.1.0-windows-x86_64-dev.zip'
 if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne ((Get-Content "$archive.sha256" -Raw).Trim() -split '\s+')[0]) { throw 'SHA-256 不一致' }
 Expand-Archive -LiteralPath $archive -DestinationPath .
 ```
@@ -40,15 +40,15 @@ Expand-Archive -LiteralPath $archive -DestinationPath .
 macOS
 
 ```bash
-shasum -a 256 -c IssueTrace-3.0.0-macos-arm64-dev.zip.sha256
-ditto -x -k IssueTrace-3.0.0-macos-arm64-dev.zip .
+shasum -a 256 -c IssueTrace-3.1.0-macos-arm64-dev.zip.sha256
+ditto -x -k IssueTrace-3.1.0-macos-arm64-dev.zip .
 ```
 
 Linux x64，ARM64 用户把文件名中的 `x86_64` 换成 `arm64`。
 
 ```bash
-sha256sum -c IssueTrace-3.0.0-linux-x86_64-dev.tar.gz.sha256
-tar -xzf IssueTrace-3.0.0-linux-x86_64-dev.tar.gz
+sha256sum -c IssueTrace-3.1.0-linux-x86_64-dev.tar.gz.sha256
+tar -xzf IssueTrace-3.1.0-linux-x86_64-dev.tar.gz
 ```
 
 保留整个解压目录，Windows 双击 `IssueTrace.exe`，macOS 打开 `IssueTrace.app`。Linux 在解压后的根目录执行启动脚本。
@@ -95,6 +95,7 @@ tar -xzf IssueTrace-3.0.0-linux-x86_64-dev.tar.gz
 ## 3. 查找、统计、复盘
 
 - **事件管理**　左侧选择分组，按层级展开。拖到另一分组内会连同子分组移动，拖到行间可调整顺序。点击卡片上的标签增加或取消筛选，换组前留意仍生效的筛选条件。
+- **事件结论**　卡片显示详情中已保存的结论，长内容缩为一行。在「更多筛选」中选择「有结论」或「无结论」，可与分组、状态等组合并保存为视图。只有空白或仅在时间线添加结论记录的事件，仍归入「无结论」。
 - **检索**　按 Ctrl/⌘+F，尝试输入 `退款 "回调超时"`。可以限定标题、时间线、附件名或事件 ID，再叠加处理人、状态、服务、版本、优先级、日期和工时范围。附件只检索文件名。可保存常用筛选或设为当前工作区的默认视图。
 - **快速查看**　展开卡片查看用时和最近五条摘要，选择「只看进展」聚焦阶段结果。点写进展可直接进入编辑区。连续筛选时等待「检索中」消失后再核对结果。
 - **时间线**　默认显示最新 100 条。点击「加载更早记录」继续。类型和关键词筛选覆盖全部历史，每次载入 100 条匹配记录。清空筛选回到原来的浏览范围。
